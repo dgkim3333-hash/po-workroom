@@ -27,7 +27,7 @@ from workroom.customers import (
     CUSTOMER_FILE, CustomerError, find_address, load_customers, plain_name, save_address, short_from_english, short_name,
 )
 from workroom.excel_out import is_locked
-from workroom.extraction import Extraction, Unreadable, load_extraction
+from workroom.extraction import SHORT_KEY, Extraction, Unreadable, load_extraction
 from workroom.juso import has_hangul, two_lines
 from workroom.markup import part_key
 from workroom.numbers import EXCEL_DIGITS, exact, significant_digits
@@ -207,10 +207,19 @@ def planned_short(ex: Extraction) -> str | None:
 
     T&C 묶음 · PO누적에 고객표와 같은 약칭이 들어가도록, 고객표에 저장하기 전에(PO 정리 앞부분에서) 부른다.
     """
+    given = english_short(ex)
+    if given:
+        return given
     found = _english_address(ex)
     if found is None or found[4]:
         return None
-    return short_from_english(found[0]) or plain_name(ex.customer)
+    return short_from_english(found[0]) or None     # 영문 상호가 없으면 한글 이름으로 만들지 않는다(24.14)
+
+
+def english_short(ex: Extraction) -> str:
+    """추출 JSON 의 고객영문약칭(사용자가 T&C 이력에서 고른 영어 이름). 비었거나 한글이 섞이면 빈 글자."""
+    text = " ".join(ex.extra.get(SHORT_KEY, "").split())
+    return "" if not text or has_hangul(text) else text
 
 
 def remember_address(data: Path, ex: Extraction) -> list[str]:
@@ -222,13 +231,19 @@ def remember_address(data: Path, ex: Extraction) -> list[str]:
     if find_address(table, ex.customer) is not None:
         return []
     found = _english_address(ex)
-    if found is None:
-        return []
+    given = english_short(ex)
+    if found is None or found[4]:
+        if not given or short_name(load_customers(table), ex.customer) is not None:
+            return found[4] if found else []
+        try:     # 주소는 없지만 고른 영어 이름은 기억해 다음 PO 부터 묻지 않게(24.14)
+            saved = save_address(table, ex.customer, "", "", "", "영어 이름만 입력, 주소 확인 필요", given)
+        except CustomerError as e:
+            return (found[4] if found else []) + [f"고객표에 영어 이름을 저장하지 못했습니다: {e}. 고객표를 닫아 두면 다음에 저장합니다"]
+        return (found[4] if found else []) + [f"고객표에 '{ex.customer}' 의 영어 이름 '{saved}' 를 저장했습니다(주소는 아직 없음). "
+                                              "다음 PO 부터는 묻지 않고 이 이름을 씁니다"]
     name, line1, line2, source, warn = found
-    if warn:
-        return warn
     try:
-        saved = save_address(table, ex.customer, name, line1, line2, f"자동 입력({source}), 확인 필요")
+        saved = save_address(table, ex.customer, name, line1, line2, f"자동 입력({source}), 확인 필요", given)
     except CustomerError as e:
         return [f"고객표에 주소를 저장하지 못했습니다: {e}. 고객표를 닫아 두면 다음에 저장합니다"]
     return [f"고객표에 '{saved}' 의 주소를 저장했습니다(출처: {source}). "

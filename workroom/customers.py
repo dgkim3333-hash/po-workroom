@@ -122,8 +122,11 @@ def short_from_english(name: str) -> str:
     return text.upper()
 
 
-def save_address(path: Path, customer: str, name: str, line1: str, line2: str, note: str) -> str:
-    """고객표에 주소를 적는다. 그 고객의 줄이 있으면 그 줄에, 없으면 새 줄에. 이미 주소가 있으면 건드리지 않는다. 약칭을 돌려준다."""
+def save_address(path: Path, customer: str, name: str, line1: str, line2: str, note: str, new_short: str = "") -> str:
+    """고객표에 주소를 적는다. 그 고객의 줄이 있으면 그 줄에, 없으면 새 줄에. 이미 주소가 있으면 건드리지 않는다. 약칭을 돌려준다.
+
+    새 줄의 약칭은 new_short(주면), 아니면 영문 상호에서 만든다. line1 이 비면 약칭 · 고객명만 적는다(영문 상호 · 주소는 비움).
+    """
     from workroom.excel_out import is_locked
     path = Path(path)
     if is_locked(path):
@@ -163,13 +166,14 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
             return short
         row_no = same[0]
     else:
-        short = short_from_english(name) or plain_name(customer)
+        short = new_short or short_from_english(name) or plain_name(customer)
         row_no = (used[-1] if used else 1) + 1
         ws.cell(row_no, at[SHORT_COLUMN], short)
         ws.cell(row_no, at[KEYWORD_COLUMN], plain_name(customer))
-    ws.cell(row_no, at[NAME_COLUMN], name or customer)
-    ws.cell(row_no, at[LINE1_COLUMN], line1)
-    ws.cell(row_no, at[LINE2_COLUMN], line2 or None)
+    if line1:
+        ws.cell(row_no, at[NAME_COLUMN], name or customer)
+        ws.cell(row_no, at[LINE1_COLUMN], line1)
+        ws.cell(row_no, at[LINE2_COLUMN], line2 or None)
     ws.cell(row_no, at[NOTE_COLUMN], note or None)
     temp = path.with_name(path.name + ".tmp")
     try:

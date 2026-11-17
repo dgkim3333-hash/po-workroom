@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from workroom.backup import backup_copy
-from workroom.cidn import has_shipments, planned_short, remember_address
+from workroom.cidn import english_short, has_shipments, planned_short, remember_address
 from workroom.compute import check, compute, digit_problems, settle_vat
 from workroom.config import KEYIN_OUT, PO_IN, TC_OUT, ConfigError, Settings, data_folder, load_settings, with_old_copy
 from workroom.customers import CUSTOMER_FILE, CustomerError, load_customers, short_name
@@ -15,7 +15,8 @@ from workroom.excel_out import (
     LedgerError, append_ledger, check_ledger, file1_rows, file2_rows, headers, is_locked, ledger_markup_rows, ledger_po_rows,
     money_headers, remove_ledger_rows, write_table,
 )
-from workroom.extraction import FREIGHT_KEY, SITE_KEY, ExtractionError, Unreadable, load_extraction
+from workroom.extraction import FREIGHT_KEY, SHORT_KEY, SITE_KEY, ExtractionError, Unreadable, load_extraction
+from workroom.juso import has_hangul
 from workroom.markup import MARKUP_FILE, MarkupError, load_categories, load_markup, part_key
 from workroom.numbers import show_money
 from workroom.records import (
@@ -185,6 +186,15 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
         reasons.append(f"{MARKUP_FILE} 에 같은 품목이 다른 율로 여러 줄 있습니다: {'; '.join(result.conflicts)}. "
                        "한 가지 율로 맞춘 뒤 다시 실행하세요")
     reasons += digit_problems(result)
+    known = short_name(customers, ex.customer)
+    short = known or planned_short(ex) or (ex.customer.strip() if not has_hangul(ex.customer) else None)
+    if short is None:     # 공장 · 회사 시스템은 영어만 쓰므로 한글 고객 이름으로 만들지 않는다(설계 24.14)
+        reasons.append(f"T&C · 키인 파일 · {ACCUM_FILE} 에 넣을 고객 영어 이름이 없습니다('{ex.customer}'). 공장 · 회사 시스템은 영어만 "
+                       f"쓰므로 한글로 만들지 않았습니다. T&C 이력에서 이 고객을 부르던 영어 이름을 추출 JSON 의 {SHORT_KEY} 칸에 "
+                       f"적어 다시 실행하세요(고객표에 기억되어 다음부터는 묻지 않습니다)")
+    elif has_hangul(short):
+        reasons.append(f"{CUSTOMER_FILE} 의 약칭 '{short}' 에 한글이 있습니다. 공장 · 회사 시스템은 영어만 쓰므로 그 약칭을 영어로 고친 뒤 "
+                       "다시 실행하세요")
     if reasons:
         return _finish(data, now, Outcome(CHECK, ex.po_no, reasons, result.zero_parts), ex.source, ex.fingerprint, ex.customer)
 
@@ -223,25 +233,27 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
             write_table(file2, settings.file2.sheet, headers(settings.file2, False), file2_rows(result, settings.file2, now),
                         money_headers(settings.file2))
             written.append(file2)
-        short = short_name(customers, ex.customer) or planned_short(ex)   # 새 고객은 고객표에 저장할 약칭으로(24.3)
-        if short is not None and short_name(customers, ex.customer) is None:
-            notes.append(f"새 고객이라 T&C 묶음 · {ACCUM_FILE} 의 고객 이름을 '{short}'(영문 상호에서 만든 약칭, 고객표에도 같은 "
-                         f"약칭으로 저장)로 넣었습니다. T&C 이력에서 다른 이름을 써 왔으면 {CUSTOMER_FILE} 의 약칭과 T&C 파일의 그 칸을 "
-                         "고치세요")
-        if short is None:
-            notes.append(f"{CUSTOMER_FILE} 에 '{ex.customer}' 에 맞는 줄이 없어 T&C 묶음의 고객 이름을 PO 에 적힌 대로 넣었습니다. "
+        if known is None and english_short(ex):
+            notes.append(f"새 고객이라 T&C 묶음 · 키인 파일 · {ACCUM_FILE} 의 고객 이름을 고른 영어 이름 '{short}' 로 넣었습니다")
+        elif known is None and planned_short(ex):    # 새 고객은 고객표에 저장할 약칭으로(24.3)
+            notes.append(f"새 고객이라 T&C 묶음 · 키인 파일 · {ACCUM_FILE} 의 고객 이름을 '{short}'(영문 상호에서 만든 약칭, 고객표에도 "
+                         f"같은 약칭으로 저장)로 넣었습니다. T&C 이력에서 다른 이름을 써 왔으면 {CUSTOMER_FILE} 의 약칭을 고친 뒤 "
+                         "「PO번호 다시 처리해 줘」라고 하세요")
+        elif known is None:
+            notes.append(f"{CUSTOMER_FILE} 에 '{ex.customer}' 에 맞는 줄이 없어 고객 이름을 PO 에 적힌 영어 이름 그대로 넣었습니다. "
                          f"{CUSTOMER_FILE} 에 약칭을 더하면 다음부터 약칭으로 들어갑니다")
-        write_tc_block(tc_file, settings.tc.sheet, result, now, short or ex.customer,
+        write_tc_block(tc_file, settings.tc.sheet, result, now, short,
                        load_categories(data / MARKUP_FILE), settings.tc.rate)
         written.append(tc_file)
         keyin_label = KEYIN_NAME.format(PO번호=safe_name(ex.po_no))
-        new_rows = rows_for_po(result, factory, keyin_label, short or ex.customer)
+        new_rows = rows_for_po(result, factory, keyin_label, short)
         tp_use, tp_notes = use_waiting_tp(data, new_rows, now.date())   # 아직 쓰지 않은 TP 가운데 이 PO 에 맞는 것
         notes.extend(tp_notes)
         if tp_use:
             for row in new_rows:
                 row.tp = tp_use.doc.q_no
-        missing_codes = write_keyin(keyin_file, result, factory, tp_use.fill if tp_use else None, now)
+        missing_codes = write_keyin(keyin_file, result, factory, tp_use.fill if tp_use else None, now,
+                                    short)
         written.append(keyin_file)
         if missing_codes:
             notes.append(f"공장코드 없음: {', '.join(missing_codes)} ({len(missing_codes)}개). 키인 파일의 그 칸에 「공장코드 없음」이라고 "

@@ -170,3 +170,26 @@ def test_read_history_handles_messy_rows_like_the_real_file(work):  # noqa: F811
     put_codes(data)
     with pytest.raises(HistoryError, match="정확한 값을 알 수 없는"):
         register_po(data, "ACME-PO-55", NOW)
+
+
+def test_customer_names_counts_pos_per_name_newest_first(work):  # noqa: F811  (24.14)
+    from workroom.tc_history import customer_names
+    repo, data = work
+    rows = history_rows() + [["", datetime(2026, 5, 1), "BETA COOLING", "B-1", "THERMAL", None, "VTS-CDU-300", "", 9700, 0.03,
+                              None, None, 1, None, None, None, None, None]]
+    put_history(data, rows)
+    names = customer_names(read_history(latest_history_file(data)))
+    assert [(n.name, n.count, str(n.last)) for n in names] == [("BETA COOLING", 1, "2026-05-01"), ("ACME", 3, "2026-04-09")]
+
+
+def test_cli_history_customers(work, capsys):  # noqa: F811
+    repo, data = work
+    put_history(data)
+    code, out = run(capsys, "--repo", str(repo), "history-customers")
+    assert code == 0 and out.startswith("결과: 고객 이름 1개") and "ACME | PO 3건 | 마지막 2026-04-09" in out
+
+
+def test_cli_history_customers_without_file(work, capsys):  # noqa: F811
+    repo, data = work
+    code, out = run(capsys, "--repo", str(repo), "history-customers")
+    assert code == 0 and out.startswith("결과: T&C 이력 파일이 없습니다")

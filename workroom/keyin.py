@@ -88,14 +88,16 @@ def _num(ws, row: int, col: int, value: Decimal) -> None:
 
 
 def write_keyin(path: Path, result: Result, factory: dict[str, FactoryCode], tp: "TpFill | None",
-                now: datetime) -> list[str]:
-    """키인 파일을 쓰고, 공장코드가 없는 고객 품목코드(PO 에 적힌 대로, 중복 없이)를 돌려준다."""
+                now: datetime, customer: "str | None" = None) -> list[str]:
+    """키인 파일을 쓰고, 공장코드가 없는 고객 품목코드(PO 에 적힌 대로, 중복 없이)를 돌려준다.
+
+    customer: 맨 위 「고객」 칸에 적을 이름 — T&C 묶음 · PO누적과 같은 약칭(24.13). 없으면 PO 에 적힌 대로."""
     ex = result.ex
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = KEYIN_SHEET
     ws["A1"], ws["A1"].font = TITLE, Font(bold=True, size=14)
-    for r, (name, value) in enumerate((("PO번호", ex.po_no), ("고객", ex.customer), ("발주일", ex.date),
+    for r, (name, value) in enumerate((("PO번호", ex.po_no), ("고객", customer or ex.customer), ("발주일", ex.date),
                                        ("TP", tp.label if tp else None)), start=2):
         ws.cell(r, 1).value = name
         ws.cell(r, 1).font = Font(bold=True)

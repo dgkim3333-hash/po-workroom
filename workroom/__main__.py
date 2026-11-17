@@ -20,9 +20,11 @@
   memo-path <고객명>       그 고객의 고객메모 파일 경로
   history-find <공장서류추출JSON> ...   PO누적에 없는 공장 서류의 PO 를 T&C이력 폴더의 T&C 파일에서 찾기(후보만 보여 줌)
   history-register <PO번호>   T&C 이력의 그 PO 를 PO누적에 올리기(T&C 묶음 · 키인 파일 없음). 그 뒤 공장 서류를 다시 넣으면 고객 CI · DN 을 만든다
+  history-customers       T&C이력 파일의 고객 이름 목록(PO 수 · 마지막 날짜). 처음 보는 고객의 영어 이름을 고를 때
   freight-code <고객명> [코드]   그 고객이 고른 운임 코드와 마크업표의 운송 코드 목록 / 코드를 주면 고객메모에 기억
   customers-import <CIDN파일> [--short "영문 상호=약칭" ...] [--write]   CIDN 숨은 시트(Sheet1)로 고객표 만들기·더하기(--write 없으면 미리보기)
   customer-address <고객명>  그 고객의 영문 주소가 이미 있는지(주소 있음 … / 주소 없음)
+  keyin-customer [--write]   이미 만든 키인 파일의 「고객」 칸을 같은 PO 의 T&C 묶음 고객 이름과 견줌(--write 면 다른 것만 백업 후 고침)
   customers-list          고객표의 약칭 · 영문 상호 · 주소 1 목록(처음 보는 고객이 이미 있는 회사인지 볼 때)
   customer-link <약칭> <고객명>   그 고객명을 고객표의 그 약칭 줄에 잇기(백업 후)
   cidn <PO번호> [--qty 품목코드=수량 ...]   고객 CI · DN 엑셀과 PDF(수량을 안 적으면 남은 수량 전부)
@@ -98,12 +100,15 @@ def _parser() -> argparse.ArgumentParser:
     hfind.add_argument("extractions", nargs="+")
     hreg = sub.add_parser("history-register")
     hreg.add_argument("po_no")
+    sub.add_parser("history-customers")
     freight = sub.add_parser("freight-code")
     freight.add_argument("customer")
     freight.add_argument("code", nargs="?")
     address = sub.add_parser("customer-address")
     address.add_argument("customer")
     sub.add_parser("customers-list")
+    kc = sub.add_parser("keyin-customer")
+    kc.add_argument("--write", action="store_true")
     link = sub.add_parser("customer-link")
     link.add_argument("short")
     link.add_argument("customer")
@@ -439,6 +444,20 @@ def _run(args) -> int:
             return 0
         print("주소 없음")
         return 0
+    if args.command == "keyin-customer":
+        from workroom.keyin_sync import sync_customers
+        rows = sync_customers(data_folder(repo), now, write=args.write)
+        count = lambda status: sum(r.status == status for r in rows)
+        if args.write:
+            print(f"결과: 바꿈 {count('바꿈')}개 · 같음 {count('같음')}개 · 못 고침 {len(rows) - count('바꿈') - count('같음')}개")
+        else:
+            print(f"결과: 미리보기 — 바꿀 것 {count('바꿀 것')}개 · 같음 {count('같음')}개. 파일은 바꾸지 않았습니다. 고치려면 --write 를 붙이세요")
+        print("PO번호 | 키인 고객 칸 | T&C 고객 이름 | 상태")
+        for r in rows:
+            print(f"{r.po_no} | {r.keyin_name} | {r.tc_name} | {r.status}")
+        if any(r.status == "엑셀에 열려 있음" for r in rows):
+            print("엑셀에 열린 키인 파일은 고치지 않았습니다. 닫고 다시 하세요")
+        return 0
     if args.command == "customers-list":
         from workroom.customers import CUSTOMER_FILE, list_customers
         rows = list_customers(data_folder(repo) / CUSTOMER_FILE)
@@ -485,6 +504,22 @@ def _run(args) -> int:
         from workroom.about import report
         for line in report(repo, now.date()):
             print(line)
+        return 0
+    if args.command == "history-customers":
+        from workroom.tc_history import HISTORY_DIR, HistoryError, customer_names, latest_history_file, read_history
+        data = data_folder(repo)
+        path = latest_history_file(data)
+        if path is None:
+            print(f"결과: T&C 이력 파일이 없습니다. 회사 공용 폴더의 T&C 이력 파일을 {data / HISTORY_DIR} 에 복사해 넣으세요")
+            return 0
+        try:
+            names = customer_names(read_history(path))
+        except HistoryError as e:
+            print(f"결과: T&C 이력을 읽지 못했습니다: {e}")
+            return 1
+        print(f"결과: 고객 이름 {len(names)}개 (T&C이력 파일: {path.name})")
+        for item in names:
+            print(f"{item.name} | PO {item.count}건 | 마지막 {item.last or '-'}")
         return 0
     if args.command == "history-find":
         from workroom.factory_codes import customers_for

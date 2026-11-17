@@ -250,6 +250,8 @@ def test_no_known_real_codes_in_repo_text():
     needles = ["0130" + "A0A", "Q4662" + "77", "PUR20" + "26", "에너" + "스터", "ENER" + "STER", "LAP-" + "TRN", "LPP-" + "TRN",
                "PW0" + "66-", "BMW" + "17-", "신한" + "은행"]
     bad = [(p.name, n) for p in text_files() for n in needles if n in p.read_text(encoding="utf-8", errors="ignore")]
+    words = re.compile(r"(E" + r"ON|이" + r"온)")     # 실제 고객 약칭 · 이름(XEON 같은 글자 안은 괜찮음)
+    bad += [(p.name, m.group(0)) for p in text_files() for m in words.finditer(p.read_text(encoding="utf-8", errors="ignore"))]
     assert bad == []
 
 

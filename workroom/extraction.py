@@ -16,7 +16,8 @@ STATE_UNREADABLE = "읽지 못함"
 ADDRESS_KEYS = ("고객주소", "고객영문명", "고객영문주소1", "고객영문주소2", "주소출처")   # CI · DN 주소 칸에 쓰는 것
 SITE_KEY = "현장"     # PO 파일 이름에서 뽑은 현장 이름 → T&C 묶음 PJT/USD 첫 줄
 FREIGHT_KEY = "운임코드"   # PO 아래쪽 금액만 적힌 운임을 넣은 품목 코드(설계 24.2)
-EXTRA_KEYS = ("납기", "납품처", "담당", SITE_KEY, FREIGHT_KEY) + ADDRESS_KEYS
+SHORT_KEY = "고객영문약칭"   # 고객표에 없는 고객의 T&C · 키인 · PO누적 고객 이름(영어, T&C 이력에서 써 온 이름 · 설계 24.14)
+EXTRA_KEYS = ("납기", "납품처", "담당", SITE_KEY, FREIGHT_KEY, SHORT_KEY) + ADDRESS_KEYS
 REQUIRED_TEXT = ("PO번호", "발주일_원문", "고객명", "통화")
 STYLES = {"1,234.56": US, "1.234,56": EU}  # 숫자표기 칸에 적는 값
 LINE_KEYS = ("파트넘버", "품명", "수량", "단가", "금액")
@@ -44,6 +45,7 @@ SCHEMA_EXAMPLE = {
     "담당": "",
     "현장": "",
     "운임코드": "",
+    "고객영문약칭": "",
     "고객주소": "",
     "고객영문명": "",
     "고객영문주소1": "",

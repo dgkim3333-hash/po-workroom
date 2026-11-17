@@ -148,6 +148,30 @@ def read_history(path: Path) -> list[HistoryPo]:
     return [p for p in found if p.lines]
 
 
+@dataclass
+class CustomerName:
+    name: str
+    count: int
+    last: "date | None"
+
+
+def customer_names(pos: list[HistoryPo]) -> list[CustomerName]:
+    """T&C 이력의 고객 이름(글자 그대로)마다 PO 수와 마지막 날짜. 마지막 날짜가 최근인 것부터(설계 24.14).
+
+    처음 보는 고객의 영어 이름을 고를 때, 회사가 이미 써 온 이름이 있는지 보려고 쓴다.
+    """
+    seen: dict[str, CustomerName] = {}
+    for po in pos:
+        name = " ".join(po.customer.split())
+        if not name:
+            continue
+        item = seen.setdefault(name, CustomerName(name, 0, None))
+        item.count += 1
+        if po.date is not None and (item.last is None or po.date > item.last):
+            item.last = po.date
+    return sorted(seen.values(), key=lambda c: (c.last or date.min, c.count), reverse=True)
+
+
 def _keys(part: str) -> set[str]:
     """T&C 품목 칸 글자에서 비교 열쇠들(「코드 -- 공장번호」처럼 덧붙인 글이 있어도 코드를 찾는다)."""
     keys = {item_code(part)}
