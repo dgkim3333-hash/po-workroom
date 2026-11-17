@@ -1,0 +1,389 @@
+"""고객표.xlsx: PO 에 적힌 고객 이름 → T&C 에 적는 짧은 이름(약칭), 그리고 CI · DN 에 넣는 영문 상호 · 주소.
+
+첫 시트 1행 머리글에 '약칭' 과 '고객명에 들어가는 글자'. PO 고객명 안에 그 글자가 들어 있으면 그 약칭을 쓴다
+(대소문자 무시, 여러 줄이 맞으면 글자가 긴 쪽). 표가 없거나 맞는 줄이 없으면 PO 의 고객명을 그대로 쓰고 알린다.
+'영문 상호' · '주소 1' · '주소 2' · '확인' 열은 없어도 된다(옛 고객표). 프로그램이 새 고객의 주소를 넣을 때 열을 더한다.
+"""
+import io
+import os
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import openpyxl
+from openpyxl.styles import Font
+
+from workroom.backup import backup_copy
+
+CUSTOMER_FILE = "고객표.xlsx"
+SHORT_COLUMN = "약칭"
+KEYWORD_COLUMN = "고객명에 들어가는 글자"
+NAME_COLUMN, LINE1_COLUMN, LINE2_COLUMN, NOTE_COLUMN = "영문 상호", "주소 1", "주소 2", "확인"
+ALL_COLUMNS = [SHORT_COLUMN, KEYWORD_COLUMN, NAME_COLUMN, LINE1_COLUMN, LINE2_COLUMN, NOTE_COLUMN]
+# 가짜 예시. 친구가 자기 고객으로 바꾼다
+EXAMPLE_ROWS = [["ACME", "ACME", "ACME COOLING CO., LTD", "1, Sample-ro, Sample-gu,", "Seoul", None],
+                ["ACME", "에이씨엠이", None, None, None, None]]
+_COMPANY_MARKS = re.compile(r"\(주\)|㈜|주식회사|\(유\)|유한회사")
+_COMPANY_TAIL = re.compile(r"[\s,]*\b(co\.?,?\s*ltd\.?|corporation|corp\.?|inc\.?|limited|ltd\.?|co\.?)\s*$", re.I)
+
+
+class CustomerError(Exception):
+    """고객표를 쓸 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
+
+
+@dataclass
+class Address:
+    short: str   # 약칭
+    name: str    # 영문 상호
+    line1: str
+    line2: str
+    note: str    # 확인 칸(프로그램이 넣은 주소라 사람이 한 번 봐야 할 때 글자가 있다)
+
+
+def _norm(text) -> str:
+    return unicodedata.normalize("NFC", str(text)).strip().casefold()
+
+
+def _read(path: Path) -> tuple[list[str], list[tuple]]:
+    """머리글과 그 아래 줄들."""
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(Path(path).read_bytes()), data_only=True)
+    except Exception as e:
+        raise CustomerError(f"{CUSTOMER_FILE} 를 열지 못했습니다(엑셀 통합 문서 .xlsx 인지 확인): {e}") from None
+    try:
+        rows = list(wb.worksheets[0].iter_rows(values_only=True))
+    finally:
+        wb.close()
+    header = [str(v).strip() if v is not None else "" for v in (rows[0] if rows else [])]
+    if SHORT_COLUMN not in header or KEYWORD_COLUMN not in header:
+        raise CustomerError(f"{CUSTOMER_FILE} 첫 줄(머리글)에 '{SHORT_COLUMN}' 와 '{KEYWORD_COLUMN}' 열이 있어야 합니다.")
+    return header, rows[1:]
+
+
+def _cell(row, at: int | None) -> str:
+    if at is None or at >= len(row) or row[at] is None:
+        return ""
+    return str(row[at]).strip()
+
+
+def _table(header: list[str], rows: list[tuple]) -> list[tuple[str, str]]:
+    short_at, key_at = header.index(SHORT_COLUMN), header.index(KEYWORD_COLUMN)
+    return [(_norm(_cell(row, key_at)), _cell(row, short_at)) for row in rows
+            if _cell(row, short_at) and _norm(_cell(row, key_at))]
+
+
+def load_customers(path: Path) -> list[tuple[str, str]]:
+    """[(글자(비교용), 약칭)]. 파일이 없으면 빈 목록."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    return _table(*_read(path))
+
+
+def short_name(table: list[tuple[str, str]], customer: str) -> str | None:
+    """고객명에 맞는 약칭. 없으면 None."""
+    name = _norm(customer)
+    hits = [(len(key), short) for key, short in table if key in name]
+    return max(hits)[1] if hits else None
+
+
+def find_address(path: Path, customer: str) -> Address | None:
+    """그 고객의 영문 상호 · 주소. 같은 약칭의 줄 가운데 주소가 적힌 줄을 쓴다. 없으면 None."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    header, rows = _read(path)
+    short = short_name(_table(header, rows), customer)
+    if short is None:
+        return None
+    at = {column: header.index(column) if column in header else None for column in ALL_COLUMNS}
+    for row in rows:
+        if _cell(row, at[SHORT_COLUMN]) == short and _cell(row, at[NAME_COLUMN]) and _cell(row, at[LINE1_COLUMN]):
+            return Address(short, _cell(row, at[NAME_COLUMN]), _cell(row, at[LINE1_COLUMN]), _cell(row, at[LINE2_COLUMN]),
+                           _cell(row, at[NOTE_COLUMN]))
+    return None
+
+
+def plain_name(customer: str) -> str:
+    """(주) · 주식회사 같은 꾸밈을 뗀 고객 이름."""
+    return " ".join(_COMPANY_MARKS.sub(" ", unicodedata.normalize("NFC", customer)).split())
+
+
+def short_from_english(name: str) -> str:
+    """영문 상호에서 Co., Ltd 같은 꼬리를 떼고 대문자로(예: Acme Cooling Co., Ltd. → ACME COOLING)."""
+    text = name.strip()
+    while True:
+        cut = _COMPANY_TAIL.sub("", text).strip(" ,")
+        if cut == text or not cut:
+            break
+        text = cut
+    return text.upper()
+
+
+def save_address(path: Path, customer: str, name: str, line1: str, line2: str, note: str) -> str:
+    """고객표에 주소를 적는다. 그 고객의 줄이 있으면 그 줄에, 없으면 새 줄에. 이미 주소가 있으면 건드리지 않는다. 약칭을 돌려준다."""
+    from workroom.excel_out import is_locked
+    path = Path(path)
+    if is_locked(path):
+        raise CustomerError(f"{CUSTOMER_FILE} 가 엑셀에 열려 있습니다. 닫아 두면 다음에 저장합니다")
+    if path.exists():
+        try:
+            wb = openpyxl.load_workbook(path)
+        except Exception as e:
+            raise CustomerError(f"{CUSTOMER_FILE} 를 열지 못했습니다(엑셀 통합 문서 .xlsx 인지 확인): {e}") from None
+        ws = wb.worksheets[0]
+    else:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "고객표"
+        ws.append([SHORT_COLUMN, KEYWORD_COLUMN])
+    header = [str(c.value).strip() if c.value is not None else "" for c in ws[1]]
+    if SHORT_COLUMN not in header or KEYWORD_COLUMN not in header:
+        raise CustomerError(f"{CUSTOMER_FILE} 첫 줄(머리글)에 '{SHORT_COLUMN}' 와 '{KEYWORD_COLUMN}' 열이 있어야 합니다.")
+    for column in ALL_COLUMNS:
+        if column not in header:
+            header.append(column)
+            ws.cell(1, len(header), column).font = Font(bold=True)
+    at = {column: header.index(column) + 1 for column in ALL_COLUMNS}
+
+    def text(row_no: int, column: str) -> str:
+        value = ws.cell(row_no, at[column]).value
+        return str(value).strip() if value is not None else ""
+
+    used = [r for r in range(2, ws.max_row + 1) if any(ws.cell(r, c).value not in (None, "") for c in range(1, len(header) + 1))]
+    table = [(_norm(text(r, KEYWORD_COLUMN)), text(r, SHORT_COLUMN)) for r in used
+             if text(r, SHORT_COLUMN) and _norm(text(r, KEYWORD_COLUMN))]
+    short = short_name(table, customer)
+    if short is not None:
+        same = [r for r in used if text(r, SHORT_COLUMN) == short]
+        if any(text(r, LINE1_COLUMN) for r in same):
+            wb.close()
+            return short
+        row_no = same[0]
+    else:
+        short = short_from_english(name) or plain_name(customer)
+        row_no = (used[-1] if used else 1) + 1
+        ws.cell(row_no, at[SHORT_COLUMN], short)
+        ws.cell(row_no, at[KEYWORD_COLUMN], plain_name(customer))
+    ws.cell(row_no, at[NAME_COLUMN], name or customer)
+    ws.cell(row_no, at[LINE1_COLUMN], line1)
+    ws.cell(row_no, at[LINE2_COLUMN], line2 or None)
+    ws.cell(row_no, at[NOTE_COLUMN], note or None)
+    temp = path.with_name(path.name + ".tmp")
+    try:
+        wb.save(temp)
+        os.replace(temp, path)
+    except OSError as e:
+        temp.unlink(missing_ok=True)
+        raise CustomerError(f"{CUSTOMER_FILE} 에 쓰지 못했습니다: {e}") from None
+    finally:
+        wb.close()
+    return short
+
+
+def write_example_customers(path: Path) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "고객표"
+    ws.append(ALL_COLUMNS)
+    for row in EXAMPLE_ROWS:
+        ws.append(row)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for letter, width in zip("ABCDEF", (16, 32, 34, 44, 34, 30)):
+        ws.column_dimensions[letter].width = width
+    ws.freeze_panes = "A2"
+    wb.save(path)
+
+
+PARTNER_SHEET = "Sheet1"
+PARTNER_COLUMNS = ("partner name", "address 1", "address 2")
+CHECK_NOTE = "약칭 확인 필요"
+
+
+@dataclass
+class ImportReport:
+    added: list[str] = field(default_factory=list)       # 새로 넣은(넣을) 영문 상호
+    same: list[str] = field(default_factory=list)        # 이미 있고 주소도 같음
+    different: list[str] = field(default_factory=list)   # 이미 있는데 주소가 다름(바꾸지 않음)
+    kept: list[str] = field(default_factory=list)        # 예시 줄이 아니라 살린 줄(약칭)
+    backup: Path | None = None
+    rows: list[tuple[str, str, str, str, str]] = field(default_factory=list)   # 넣을 줄: 약칭 · 영문 상호 · 주소 1 · 주소 2 · 확인
+
+
+def read_partners(cidn_file: Path) -> list[tuple[str, str, str]]:
+    """CIDN 엑셀의 숨은 시트 Sheet1(partner name · address 1 · address 2)의 줄. 읽기만 한다."""
+    cidn_file = Path(cidn_file)
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(cidn_file.read_bytes()), data_only=True)
+    except Exception as e:
+        raise CustomerError(f"{cidn_file.name} 를 열지 못했습니다(엑셀 통합 문서 .xlsx 인지 확인): {e}") from None
+    try:
+        if PARTNER_SHEET not in wb.sheetnames:
+            raise CustomerError(f"{cidn_file.name} 에 '{PARTNER_SHEET}' 시트가 없습니다(숨겨진 시트). 회사 CIDN 양식 파일이 맞는지 확인하세요")
+        rows = list(wb[PARTNER_SHEET].iter_rows(values_only=True))
+    finally:
+        wb.close()
+    head = [_norm(v) if v is not None else "" for v in (rows[0] if rows else [])][:3]
+    if head != [column for column in PARTNER_COLUMNS]:
+        raise CustomerError(f"{cidn_file.name} 의 '{PARTNER_SHEET}' 시트 첫 줄이 '{' · '.join(PARTNER_COLUMNS)}' 이어야 합니다")
+    out, seen = [], set()
+    for row in rows[1:]:
+        name, line1, line2 = (_cell(row, i) for i in range(3))
+        if name and _norm(name) not in seen:
+            seen.add(_norm(name))
+            out.append((name, line1, line2))
+    return out
+
+
+def _is_example(values: list) -> bool:
+    return values in [[v if v else None for v in row] for row in EXAMPLE_ROWS]
+
+
+def _old_rows(path: Path) -> list[list]:
+    """기존 고객표의 줄을 ALL_COLUMNS 순서로. 빈 줄은 뺀다."""
+    header, rows = _read(path)
+    at = [header.index(c) if c in header else None for c in ALL_COLUMNS]
+    out = [[_cell(row, i) or None for i in at] for row in rows]
+    return [r for r in out if any(r)]
+
+
+def import_partners(table: Path, cidn_file: Path, shorts: dict[str, str], now: datetime, backup_dir: Path,
+                    dry_run: bool) -> ImportReport:
+    """CIDN 숨은 시트의 주소로 고객표를 만들거나 새 영문 상호만 더한다. 이미 있는 주소는 바꾸지 않는다.
+
+    고객표가 없거나 가짜 예시 줄이 들어 있으면 예시 줄을 버리고 새로 만든다(예시가 아닌 줄은 살린다).
+    """
+    table = Path(table)
+    partners = read_partners(cidn_file)
+    unknown = [name for name in shorts if _norm(name) not in {_norm(p[0]) for p in partners}]
+    if unknown:
+        raise CustomerError("--short 의 영문 상호가 CIDN 숨은 시트에 없습니다: " + ", ".join(unknown))
+    given = {_norm(name): short for name, short in shorts.items()}
+    old = _old_rows(table) if table.exists() else []
+    replace = not old or any(_is_example(r) for r in old)
+    keep = [r for r in old if not _is_example(r)]
+    report = ImportReport()
+    if replace:
+        report.kept = list(dict.fromkeys(r[0] or r[2] for r in keep if r[0] or r[2]))
+    existing = {_norm(r[2]): r for r in keep if r[2]}
+    owner: dict[str, str] = {}              # 약칭 → 그 약칭의 영문 상호(같은 약칭에 다른 회사를 잇지 않으려고)
+    for r in keep:
+        if r[0] and r[2]:
+            owner.setdefault(_norm(r[0]), r[2])
+    new_rows = []
+    for name, line1, line2 in partners:
+        have = existing.get(_norm(name))
+        if have is not None:
+            (report.same if (have[3] or "") == line1 and (have[4] or "") == line2 else report.different).append(name)
+            continue
+        short = given.get(_norm(name))
+        note = None if short else CHECK_NOTE
+        short = short or short_from_english(name) or name
+        taken = owner.get(_norm(short))
+        if taken is not None and _norm(taken) != _norm(name):
+            raise CustomerError(f"약칭 '{short}' 은(는) 이미 '{taken}' 의 약칭입니다. 같은 약칭이면 '{name}' 의 서류에 다른 회사의 "
+                                f"상호 · 주소가 들어갑니다. --short \"{name}=다른 약칭\" 으로 다른 약칭을 주세요(아무것도 바꾸지 않았습니다)")
+        owner[_norm(short)] = name
+        keyword = short_from_english(name) or short
+        report.added.append(name)
+        report.rows.append((short, name, line1, line2, note or ""))
+        new_rows.append([short, keyword, name, line1, line2 or None, note])
+        if _norm(keyword) != _norm(short):               # short_name 은 「글자가 들어 있으면」 맞추므로 약칭 글자 줄을 하나 더
+            new_rows.append([short, short, None, None, None, None])
+    if dry_run or (not replace and not new_rows):
+        return report
+    from workroom.excel_out import is_locked
+    if is_locked(table):
+        raise CustomerError(f"{CUSTOMER_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 하세요")
+    if table.exists():
+        report.backup = backup_copy(table, backup_dir, now)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "고객표"
+    ws.append(ALL_COLUMNS)
+    for row in (keep if replace else old) + new_rows:
+        ws.append(row)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for letter, width in zip("ABCDEF", (16, 32, 34, 44, 34, 30)):
+        ws.column_dimensions[letter].width = width
+    ws.freeze_panes = "A2"
+    temp = table.with_name(table.name + ".tmp")
+    try:
+        wb.save(temp)
+        os.replace(temp, table)
+    except OSError as e:
+        temp.unlink(missing_ok=True)
+        raise CustomerError(f"{CUSTOMER_FILE} 에 쓰지 못했습니다: {e}") from None
+    finally:
+        wb.close()
+    return report
+
+
+def list_customers(table: Path) -> list[Address]:
+    """고객표의 약칭마다 주소가 적힌 줄 하나. 표가 없으면 빈 목록."""
+    table = Path(table)
+    if not table.exists():
+        return []
+    header, rows = _read(table)
+    at = {column: header.index(column) if column in header else None for column in ALL_COLUMNS}
+    out, seen = [], set()
+    for row in rows:
+        short = _cell(row, at[SHORT_COLUMN])
+        if short and _norm(short) not in seen and _cell(row, at[NAME_COLUMN]) and _cell(row, at[LINE1_COLUMN]):
+            seen.add(_norm(short))
+            out.append(Address(short, _cell(row, at[NAME_COLUMN]), _cell(row, at[LINE1_COLUMN]), _cell(row, at[LINE2_COLUMN]),
+                               _cell(row, at[NOTE_COLUMN])))
+    return out
+
+
+def link_name(table: Path, short: str, keyword: str, now: datetime, backup_dir: Path) -> None:
+    """그 약칭으로 「고객명에 들어가는 글자」 줄을 하나 더한다(이미 있으면 그대로). 없는 약칭이면 CustomerError."""
+    from workroom.excel_out import is_locked
+    table, keyword = Path(table), keyword.strip()
+    if not keyword:
+        raise CustomerError("고객명에 들어가는 글자가 비어 있습니다")
+    if not table.exists():
+        raise CustomerError(f"{CUSTOMER_FILE} 가 없습니다. 먼저 고객표를 만드세요")
+    header, rows = _read(table)
+    short_at, key_at = header.index(SHORT_COLUMN), header.index(KEYWORD_COLUMN)
+    mine = [_cell(row, short_at) for row in rows if _norm(_cell(row, short_at)) == _norm(short)]
+    if not mine:
+        raise CustomerError(f"고객표에 약칭 '{short}' 이(가) 없습니다")
+    if any(_norm(_cell(row, short_at)) == _norm(short) and _norm(_cell(row, key_at)) == _norm(keyword) for row in rows):
+        return
+    name_at = header.index(NAME_COLUMN) if NAME_COLUMN in header else None
+    names = list(dict.fromkeys(_cell(row, name_at) for row in rows
+                               if _norm(_cell(row, short_at)) == _norm(short) and _cell(row, name_at)))
+    if len({_norm(n) for n in names}) > 1:
+        raise CustomerError(f"고객표에서 약칭 '{short}' 에 영문 상호가 둘 이상 있습니다({', '.join(names)}). 어느 회사인지 정할 수 없어 "
+                            f"잇지 않았습니다. {CUSTOMER_FILE} 에서 약칭을 회사마다 다르게 고친 뒤 다시 하세요")
+    other = next((_cell(row, short_at) for row in rows if _norm(_cell(row, key_at)) == _norm(keyword)
+                  and _cell(row, short_at) and _norm(_cell(row, short_at)) != _norm(short)), None)
+    if other is not None:
+        raise CustomerError(f"'{keyword}' 는 이미 고객표의 약칭 '{other}' 에 이어져 있습니다. 같은 글자를 두 회사에 이으면 서류에 "
+                            f"어느 회사 주소가 들어갈지 알 수 없어 잇지 않았습니다. 어느 회사인지 확인해 주세요")
+    if is_locked(table):
+        raise CustomerError(f"{CUSTOMER_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 하세요")
+    try:
+        wb = openpyxl.load_workbook(table)
+    except Exception as e:
+        raise CustomerError(f"{CUSTOMER_FILE} 를 열지 못했습니다(엑셀 통합 문서 .xlsx 인지 확인): {e}") from None
+    try:
+        ws = wb.worksheets[0]
+        row_no = max((r for r in range(2, ws.max_row + 1) if any(c.value not in (None, "") for c in ws[r])), default=1) + 1
+        ws.cell(row_no, short_at + 1, mine[0])
+        ws.cell(row_no, key_at + 1, keyword)
+        backup_copy(table, backup_dir, now)
+        temp = table.with_name(table.name + ".tmp")
+        try:
+            wb.save(temp)
+            os.replace(temp, table)
+        except OSError as e:
+            temp.unlink(missing_ok=True)
+            raise CustomerError(f"{CUSTOMER_FILE} 에 쓰지 못했습니다: {e}") from None
+    finally:
+        wb.close()

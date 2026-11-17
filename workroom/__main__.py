@@ -1,0 +1,615 @@
+"""PO 작업실 명령. 쓰는 법: uv run python -m workroom <명령>
+
+  init --data <폴더>      데이터 폴더 준비(설치 때)
+  pending                 처리할 PDF 목록(JSON: 읽을파일 · 추출파일 경로 포함) + 「대기 n건」
+  process <추출JSON>       PO 한 건 처리. 첫 줄 「결과: 성공|확인필요|보류|건너뜀」
+  reprocess <PO번호>       그 PO 를 다시 처리하게 정리
+  tp-pending              읽을 Approved TP PDF 목록(JSON: 읽을파일 · 추출파일 경로 포함) + 「대기 n건」
+  tp-apply <TP추출JSON> [--allow-expired]   TP 한 건을 키인 파일 · PO누적에 넣기(유효기간 지난 TP 는 사용자 확인 뒤 --allow-expired). 첫 줄 「결과: 넣음|아직 쓰지 않음|확인필요|건너뜀」
+  factory-pending         읽을 공장 CI · DN · PL PDF 목록(JSON: 읽을파일 · 추출파일 경로 포함) + 「대기 n건」
+  factory-apply <공장서류추출JSON> ...   이번에 들어온 공장 서류 모두로 고객 CI · DN 을 만들고 PO누적을 고침. 첫 줄 「결과: 만듦|일부만 만듦|확인필요|건너뜀」
+  factory-done <공장서류추출JSON 또는 PDF> ... [--note 글]   공장 서류로 못 만들어 cidn 으로 손으로 만든 서류를 「손으로 처리함」으로 기록(다시 쓰지 않음)
+  ledger-sync <PO번호>     PO누적의 출하 · 남은 수량 · 상태를 출하기록대로 다시 맞춤
+  check-markup            마크업표 점검
+  check-factory           공장코드표 점검
+  markup-add 코드=율[:분류] ... [--source 출처]   마크업표에 없는 품목을 새 줄로 넣기(있는 값은 바꾸지 않음, 넣기 전 백업)
+  factory-add 고객코드=공장코드[:사양코드] ... [--source 출처]   공장코드표에 없는 품목을 넣고 키인 파일 · PO누적의 빈 칸도 채우기(있는 값은 바꾸지 않음, 백업 후)
+  cidn-cancel <PO번호>     마지막 회차 CI · DN 취소(주소 등을 고쳐 다시 만들 때)
+  tc-fill <PO번호> [--eopf 값] [--osc 값] [--sales 값] [--replace]   T&C 묶음의 빈칸 채우기(주문을 등록한 뒤)
+  about                   프로그램 정보(어느 판인지 · 자료 폴더 · 설정). 작업지시서에 붙인다
+  memo-path <고객명>       그 고객의 고객메모 파일 경로
+  history-find <공장서류추출JSON> ...   PO누적에 없는 공장 서류의 PO 를 T&C이력 폴더의 T&C 파일에서 찾기(후보만 보여 줌)
+  history-register <PO번호>   T&C 이력의 그 PO 를 PO누적에 올리기(T&C 묶음 · 키인 파일 없음). 그 뒤 공장 서류를 다시 넣으면 고객 CI · DN 을 만든다
+  freight-code <고객명> [코드]   그 고객이 고른 운임 코드와 마크업표의 운송 코드 목록 / 코드를 주면 고객메모에 기억
+  customers-import <CIDN파일> [--short "영문 상호=약칭" ...] [--write]   CIDN 숨은 시트(Sheet1)로 고객표 만들기·더하기(--write 없으면 미리보기)
+  customer-address <고객명>  그 고객의 영문 주소가 이미 있는지(주소 있음 … / 주소 없음)
+  customers-list          고객표의 약칭 · 영문 상호 · 주소 1 목록(처음 보는 고객이 이미 있는 회사인지 볼 때)
+  customer-link <약칭> <고객명>   그 고객명을 고객표의 그 약칭 줄에 잇기(백업 후)
+  cidn <PO번호> [--qty 품목코드=수량 ...]   고객 CI · DN 엑셀과 PDF(수량을 안 적으면 남은 수량 전부)
+  pc-setup                PC 준비(기본 MCP 서버 · 전역 지침 · 붙여 넣을 Claude 지침)
+  samples --out <폴더>     가짜 ACME PO PDF 만들기(개발용)
+"""
+import argparse
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from workroom.config import ConfigError, data_folder
+from workroom.cidn import CidnError
+from workroom.customers import CustomerError
+from workroom.factory_codes import FACTORY_FILE, FactoryError, load_factory
+from workroom.markup import MARKUP_FILE, MarkupError, load_markup
+from workroom.keyin import KeyinError
+from workroom.factory_docs import FactoryDocError
+from workroom.po_ledger import LedgerError
+from workroom.tp import TpError
+from workroom.tc_block import TcFillError
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="workroom", description="PO 작업실")
+    parser.add_argument("--repo", default=str(REPO), help=argparse.SUPPRESS)
+    sub = parser.add_subparsers(dest="command", required=True)
+    init = sub.add_parser("init")
+    init.add_argument("--data", required=True)
+    sub.add_parser("pending")
+    process = sub.add_parser("process")
+    process.add_argument("extraction")
+    reprocess = sub.add_parser("reprocess")
+    reprocess.add_argument("po_no")
+    sub.add_parser("tp-pending")
+    tpa = sub.add_parser("tp-apply")
+    tpa.add_argument("extraction")
+    tpa.add_argument("--allow-expired", action="store_true")
+    sub.add_parser("factory-pending")
+    fa = sub.add_parser("factory-apply")
+    fa.add_argument("extractions", nargs="+")
+    fd = sub.add_parser("factory-done")
+    fd.add_argument("paths", nargs="+")
+    fd.add_argument("--note", default="")
+    sync = sub.add_parser("ledger-sync")
+    sync.add_argument("po_no")
+    sub.add_parser("check-markup")
+    sub.add_parser("check-factory")
+    add = sub.add_parser("markup-add")
+    add.add_argument("entries", nargs="+", metavar="코드=율[:분류]")
+    add.add_argument("--source", default="직접 입력")
+    fadd = sub.add_parser("factory-add")
+    fadd.add_argument("entries", nargs="+", metavar="고객코드=공장코드[:사양코드]")
+    fadd.add_argument("--source", default="직접 입력")
+    cidn = sub.add_parser("cidn")
+    cidn.add_argument("po_no")
+    cidn.add_argument("--qty", nargs="*", default=None, metavar="품목코드=수량")
+    cancel = sub.add_parser("cidn-cancel")
+    cancel.add_argument("po_no")
+    fill = sub.add_parser("tc-fill")
+    fill.add_argument("po_no")
+    fill.add_argument("--eopf")
+    fill.add_argument("--osc")
+    fill.add_argument("--sales")
+    fill.add_argument("--replace", action="store_true")
+    sub.add_parser("about")
+    memo = sub.add_parser("memo-path")
+    memo.add_argument("customer")
+    hfind = sub.add_parser("history-find")
+    hfind.add_argument("extractions", nargs="+")
+    hreg = sub.add_parser("history-register")
+    hreg.add_argument("po_no")
+    freight = sub.add_parser("freight-code")
+    freight.add_argument("customer")
+    freight.add_argument("code", nargs="?")
+    address = sub.add_parser("customer-address")
+    address.add_argument("customer")
+    sub.add_parser("customers-list")
+    link = sub.add_parser("customer-link")
+    link.add_argument("short")
+    link.add_argument("customer")
+    imp = sub.add_parser("customers-import")
+    imp.add_argument("cidn_file")
+    imp.add_argument("--short", action="append", default=[], metavar="영문 상호=약칭")
+    imp.add_argument("--write", action="store_true")
+    setup = sub.add_parser("pc-setup")
+    setup.add_argument("--only", nargs="+", default=None, metavar="서버이름")
+    samples = sub.add_parser("samples")
+    samples.add_argument("--out", required=True)
+    return parser
+
+
+def _money(value) -> str:
+    """천 단위 콤마. 소수 자리는 있는 그대로(반올림 없음)."""
+    whole, _, frac = format(value, "f").partition(".")
+    return f"{int(whole):,}" + (f".{frac}" if frac else "")
+
+
+def _factory_add(repo: Path, args, now: datetime) -> int:
+    from workroom import excel_out
+    from workroom.config import ACCUM_DIR, KEYIN_OUT
+    from workroom.factory_codes import add_codes, parse_factory_entry
+    from workroom.keyin import fill_factory, read_keyin
+    from workroom.markup import item_code
+    from workroom.po_ledger import ACCUM_FILE, ledger_path, read_ledger, update_ledger
+    data = data_folder(repo)
+    entries = [parse_factory_entry(text) for text in args.entries]
+    keys = {item_code(customer) for customer, _, _ in entries}
+    factory_path = data / FACTORY_FILE
+    before = load_factory(factory_path)       # 고쳐야 할 표면 여기서 멈춘다
+    # ① 고칠 파일이 하나라도 엑셀에 열려 있으면 아무것도 바꾸지 않는다
+    will_change: list[Path] = []
+    if any(key not in before for key in keys):
+        will_change.append(factory_path)
+    keyin_files = []
+    keyin_dir = data / KEYIN_OUT
+    for path in sorted(keyin_dir.glob("키인_*.xlsx")) if keyin_dir.is_dir() else []:
+        try:
+            rows = read_keyin(path).rows
+        except Exception:
+            continue                           # 읽을 수 없는 키인 파일은 건드리지 않는다
+        if any(not row.factory and item_code(row.part) in keys for row in rows):
+            keyin_files.append(path)
+    will_change += keyin_files
+    ledger_file = ledger_path(data)
+    if ledger_file.exists() and any(not row.factory and item_code(row.part) in keys for row in read_ledger(data)):
+        will_change.append(ledger_file)
+    locked = [path.name for path in will_change if excel_out.is_locked(path)]
+    if locked:
+        print("엑셀에 열려 있는 파일이 있어 아무것도 바꾸지 않았습니다: " + ", ".join(locked) + ". 닫고 다시 하세요")
+        return 1
+    # ② 공장코드표
+    report = add_codes(factory_path, entries, args.source, now, data / "백업")
+    table = load_factory(factory_path)
+    shown = {customer: (factory + (f" / {spec}" if spec else "")) for customer, factory, spec in entries}
+    if report.added:
+        print(f"넣음 {len(report.added)}개: " + ", ".join(f"{c} ({shown[c]})" for c in report.added))
+        print(f"백업: 백업\\{report.backup.name}" if report.backup else "백업: 없음(새로 만든 표)")
+        print("넣은 줄의 확인 칸에 표시를 남겼습니다. 값이 맞으면 공장코드표에서 그 칸을 지우세요")
+    else:
+        print("새로 넣은 품목이 없습니다")
+    if report.same:
+        print("이미 있어 그대로 둠: " + ", ".join(report.same))
+    if report.different:
+        print("이미 있는데 값이 다릅니다. 바꾸지 않았습니다: " + ", ".join(report.different)
+              + f". 표의 값이 틀렸으면 {FACTORY_FILE} 를 엑셀에서 직접 고치세요")
+    # ③ 키인 파일
+    fixed = []
+    for path in keyin_files:
+        parts = fill_factory(path, table, data / "백업", now)
+        if parts:
+            fixed.append(f"{path.name} ({', '.join(parts)})")
+    if fixed:
+        print("키인 파일을 고쳤습니다: " + ", ".join(fixed))
+    # ④ PO누적
+    if ledger_file in will_change:
+        from workroom.factory_codes import factory_for
+        count = 0
+
+        def fill(rows):
+            nonlocal count
+            for row in rows:
+                found = factory_for(table, row.part) if not row.factory else None
+                if found is not None:
+                    row.factory, row.spec = found.factory, found.spec
+                    count += 1
+            return rows
+
+        update_ledger(data, now, fill)
+        print(f"{ACCUM_FILE}: {count}줄의 공장 품목코드 · 사양 코드를 채웠습니다")
+    return 0
+
+
+def _run(args) -> int:
+    repo = Path(args.repo)
+    now = datetime.now().replace(microsecond=0)
+    if args.command == "init":
+        from workroom.init_data import init_workroom
+        print(init_workroom(repo, Path(args.data)))
+        return 0
+    if args.command == "pending":
+        from workroom.config import PO_IN
+        from workroom.locks import open_files_line
+        from workroom.records import old_inbox_pdfs, pending, prepare_reading
+        data = data_folder(repo)
+        if (line := open_files_line(data, "po")):
+            print(line)
+        rows = []
+        for p in pending(data, now.date()):
+            copy, target = prepare_reading(data, p.path, p.fingerprint)   # 읽기 쉬운 이름의 사본과 추출 JSON 자리
+            rows.append({"파일": str(p.path), "원본파일": p.path.name, "지문": p.fingerprint, "이전상태": p.previous,
+                         "읽을파일": str(copy), "추출파일": str(target)})
+        items = rows
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        if not (data / PO_IN).is_dir():
+            print(f"알림: {PO_IN} 폴더가 없습니다. init 을 다시 실행하세요")
+        old = old_inbox_pdfs(data)
+        if old:
+            print(f"알림: 옛 입력 폴더에 PDF {len(old)}개가 있습니다. PO입력 으로 옮겨 주세요")
+        print(f"대기 {len(items)}건")
+        return 0
+    if args.command == "process":
+        from workroom.flow import run_one
+        flow = run_one(repo, Path(args.extraction), now)
+        outcome = flow.outcome
+        print(f"결과: {outcome.status}")
+        if outcome.po_no:
+            print(f"PO번호: {outcome.po_no}")
+        for reason in outcome.reasons:
+            print(f"사유: {reason}")
+        for note in outcome.notes:
+            print(f"알림: {note}")
+        if outcome.files:
+            print("만든 파일: " + ", ".join(p.name for p in outcome.files))
+        return 0
+    if args.command == "tp-pending":
+        from workroom.config import TP_IN
+        from workroom.records import prepare_reading
+        from workroom.locks import open_files_line
+        from workroom.tp import pending_tps
+        data = data_folder(repo)
+        if (line := open_files_line(data, "tp")):
+            print(line)
+        rows = []
+        for p in pending_tps(data):
+            copy, target = prepare_reading(data, p.path, p.fingerprint)
+            rows.append({"파일": str(p.path), "원본파일": p.path.name, "지문": p.fingerprint, "이전상태": p.previous,
+                         "읽을파일": str(copy), "추출파일": str(target)})
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        if not (data / TP_IN).is_dir():
+            print(f"알림: {TP_IN} 폴더가 없습니다. init 을 다시 실행하세요")
+        print(f"대기 {len(rows)}건")
+        return 0
+    if args.command == "tp-apply":
+        from workroom.records import drop_reading
+        from workroom.tp import USED, apply_tp
+        data = data_folder(repo)
+        outcome = apply_tp(data, Path(args.extraction), now, args.allow_expired)
+        print(f"결과: {outcome.state}")
+        if outcome.q_no:
+            print(f"Q 번호: {outcome.q_no}")
+        if outcome.po_no:
+            print(f"PO번호: {outcome.po_no}")
+        if outcome.state == USED:
+            print(f"키인 파일: {outcome.keyin} (PO누적의 TP 칸에도 {outcome.q_no} 를 넣었습니다. 이전 판은 백업 폴더)")
+            print(f"근거: {outcome.reason}")
+        elif outcome.reason:
+            print(f"사유: {outcome.reason}")
+        for note in outcome.notes or []:
+            print(f"알림: {note}")
+        if outcome.waiting is not None:
+            print("TP 가 아직 없는 PO: " + (", ".join(outcome.waiting) if outcome.waiting else "없음"))
+        if outcome.fingerprint:
+            drop_reading(data, outcome.fingerprint)      # 다 쓴 읽기용 PDF 사본(추출 JSON 은 남긴다)
+        return 0
+    if args.command == "factory-pending":
+        from workroom.config import FACTORY_IN
+        from workroom.factory_docs import pending_factory
+        from workroom.locks import open_files_line
+        from workroom.records import prepare_reading
+        data = data_folder(repo)
+        if (line := open_files_line(data, "factory")):
+            print(line)
+        rows = []
+        for p in pending_factory(data):
+            copy, target = prepare_reading(data, p.path, p.fingerprint)
+            rows.append({"파일": str(p.path), "원본파일": p.path.name, "지문": p.fingerprint, "이전상태": p.previous,
+                         "읽을파일": str(copy), "추출파일": str(target)})
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        if not (data / FACTORY_IN).is_dir():
+            print(f"알림: {FACTORY_IN} 폴더가 없습니다. init 을 다시 실행하세요")
+        print(f"대기 {len(rows)}건")
+        return 0
+    if args.command == "factory-apply":
+        from workroom.factory_docs import apply_factory
+        result = apply_factory(repo, [Path(p) for p in args.extractions], now)
+        print(f"결과: {result.state}")
+        for made in result.made:
+            print(f"PO번호: {made.po_no}")
+            if made.pl_only:
+                print(f"고객 PL: {made.pl_xlsx}, {made.pl_pdf} ({made.round_no}회차 CI · DN 의 PL, CI · DN · 남은 수량은 그대로)")
+                continue
+            print(f"만든 파일: {made.xlsx}, {made.pdf} ({made.round_no}회차)")
+            if made.pl_xlsx:
+                print(f"고객 PL: {made.pl_xlsx}, {made.pl_pdf}")
+            if made.left:
+                print("남은 수량: " + ", ".join(f"{part} {format(qty, 'f')}" for part, qty in made.left.items()))
+            else:
+                print("남은 수량: 없음(출하 완료)")
+            for note in made.notes:
+                print(f"알림: {note}")
+        for what, reason in result.checks:
+            print(f"확인필요: {what} — {reason}")
+        for name in result.skipped:
+            print(f"건너뜀: {name} (이미 만든 서류)")
+        for note in result.notes:
+            print(f"알림: {note}")
+        return 0
+    if args.command == "factory-done":
+        from workroom.factory_docs import HAND, mark_by_hand
+        done, skipped = mark_by_hand(repo, [Path(p) for p in args.paths], now, args.note.strip())
+        print(f"결과: {HAND} {len(done)}건")
+        for name in done:
+            print(f"기록: {name} — 다시 넣어도 고객 CI · DN 을 또 만들지 않습니다")
+        for text in skipped:
+            print(f"건너뜀: {text}")
+        return 0
+    if args.command == "ledger-sync":
+        from workroom.po_ledger import ACCUM_FILE, resync_po
+        rows = resync_po(data_folder(repo), now, args.po_no)
+        if not rows:
+            print(f"결과: 바꾼 것 없음 — {ACCUM_FILE} 에 PO {args.po_no} 의 줄이 없습니다")
+            return 0
+        print(f"결과: {ACCUM_FILE} 의 PO {args.po_no} {len(rows)}줄을 출하기록대로 맞췄습니다(이전 판: 백업 폴더)")
+        for row in rows:
+            print(f"  {row.part}: 출하 {format(row.shipped, 'f')} · 남은 {format(row.left, 'f')} · {row.status}")
+        return 0
+    if args.command == "reprocess":
+        from workroom.process import reprocess
+        print(reprocess(repo, args.po_no, now))
+        return 0
+    if args.command == "check-markup":
+        table = load_markup(data_folder(repo) / MARKUP_FILE)
+        print(f"마크업표 정상: 파트 {len(table)}개")
+        return 0
+    if args.command == "check-factory":
+        table = load_factory(data_folder(repo) / FACTORY_FILE)
+        print(f"공장코드표 정상: 품목 {len(table)}개")
+        return 0
+    if args.command == "markup-add":
+        from workroom.markup import add_parts, parse_entry
+        data = data_folder(repo)
+        entries = [parse_entry(text) for text in args.entries]
+        rates = {part: rate for part, rate, _ in entries}
+        note = f"자동 입력({args.source}) {now:%Y-%m-%d}, 확인 필요"
+        report = add_parts(data / MARKUP_FILE, entries, note, now, data / "백업")
+        show = lambda part: f"{part} ({format(rates[part], 'f')}%)"
+        if report.added:
+            print(f"마크업표에 {len(report.added)}개를 넣었습니다: " + ", ".join(show(p) for p in report.added))
+            print(f"백업: 백업\\{report.backup.name}")
+            print("넣은 줄의 확인 칸에 표시를 남겼습니다. 값이 맞으면 마크업표에서 그 칸을 지우세요")
+        else:
+            print("새로 넣은 품목이 없습니다")
+        if report.no_category:
+            print("알림: FS Category 없이 넣었습니다: " + ", ".join(report.no_category)
+                  + ". 분류를 알게 되면 마크업표에서 채우세요")
+        if report.new_category:
+            print("알림: 처음 보는 분류(오타?): " + ", ".join(report.new_category)
+                  + ". 맞는 새 분류면 그대로 두고, 오타면 마크업표에서 고치세요")
+        if report.same:
+            print("이미 있어 그대로 둠: " + ", ".join(report.same))
+        if report.different:
+            print("이미 있는데 값이 다릅니다. 바꾸지 않았습니다: " + ", ".join(report.different)
+                  + ". 표의 값이 틀렸으면 마크업표를 엑셀에서 직접 고치세요")
+        return 0
+    if args.command == "factory-add":
+        return _factory_add(repo, args, now)
+    if args.command == "cidn":
+        from workroom.cidn import make_cidn
+        from workroom.numbers import AmountError, parse_amount
+        quantities = None
+        if args.qty is not None:
+            quantities = {}
+            for item in args.qty:
+                code, sep, qty = item.rpartition("=")
+                try:
+                    quantities[code.strip()] = parse_amount(qty) if sep and code.strip() else None
+                except AmountError:
+                    quantities[code.strip()] = None
+                if quantities[code.strip()] is None:
+                    print(f"수량은 품목코드=수량 모양으로 적어야 합니다(예: --qty 01234567=6): '{item}'")
+                    return 1
+        result = make_cidn(repo, args.po_no, quantities, now)
+        plan = result.plan
+        print(f"CI · DN 을 만들었습니다: {result.xlsx.name}, {result.pdf.name} ({result.round_no}회차)")
+        print(f"품목 {len(plan.lines)}줄 · 공급가액 {_money(plan.subtotal)} · 부가세 {_money(plan.vat)} · 합계 {_money(plan.total)}")
+        for line in plan.lines:
+            print(f"  {line.part} × {format(line.qty, 'f')}")
+        for note in result.notes:
+            print(f"알림: {note}")
+        return 0
+    if args.command == "tc-fill":
+        from workroom.config import load_settings, with_old_copy
+        from workroom.process import RUN_LOG, _append_text, _stamp, output_paths
+        from workroom.tc_block import fill_refs
+        data = data_folder(repo)
+        settings = load_settings(data)
+        tc_file = output_paths(data, settings, args.po_no)[4]
+        if not tc_file.exists() and len(with_old_copy(tc_file, data)) > 1:
+            tc_file = with_old_copy(tc_file, data)[1]   # 옛 출력 폴더에 만든 T&C 묶음
+        report = fill_refs(tc_file, settings.tc.sheet, args.eopf, args.osc, args.sales, args.replace)
+        if report.written:
+            print(f"{tc_file.name} 에 넣었습니다: " + ", ".join(f"{k}={v}" for k, v in report.written.items()))
+            _append_text(data / RUN_LOG, f"{_stamp(now)} T&C칸 {args.po_no} " + " ".join(report.written))
+        else:
+            print(f"{tc_file.name}: 새로 넣은 칸이 없습니다")
+        if report.kept:
+            print("이미 다른 값이 있어 바꾸지 않았습니다: " + ", ".join(f"{k}(지금 값 {v})" for k, v in report.kept.items())
+                  + ". 바꾸려면 같은 명령 끝에 --replace 를 붙이세요")
+        return 0
+    if args.command == "cidn-cancel":
+        from workroom.cidn import cancel_last_cidn
+        print(cancel_last_cidn(repo, args.po_no, now))
+        return 0
+    if args.command == "customer-address":
+        from workroom.customers import CUSTOMER_FILE, find_address
+        data = data_folder(repo)
+        found = find_address(data / CUSTOMER_FILE, args.customer)
+        if found is not None:
+            print("주소 있음: " + " / ".join(part for part in (found.name, found.line1, found.line2) if part))
+            return 0
+        print("주소 없음")
+        return 0
+    if args.command == "customers-list":
+        from workroom.customers import CUSTOMER_FILE, list_customers
+        rows = list_customers(data_folder(repo) / CUSTOMER_FILE)
+        print("약칭 | 영문 상호 | 주소 1")
+        for row in rows:
+            print(f"{row.short} | {row.name} | {row.line1}")
+        print(f"결과: 고객 {len(rows)}곳")
+        return 0
+    if args.command == "customer-link":
+        from workroom.customers import CUSTOMER_FILE, link_name, plain_name
+        data = data_folder(repo)
+        keyword = plain_name(args.customer)
+        link_name(data / CUSTOMER_FILE, args.short, keyword, now, data / "백업")
+        print(f"결과: '{keyword}' 이(가) 고객표의 '{args.short}' 에 이어졌습니다. 다음부터 이 이름이면 그 주소를 씁니다")
+        return 0
+    if args.command == "customers-import":
+        from workroom.customers import CUSTOMER_FILE, import_partners
+        shorts = {}
+        for item in args.short:
+            name, sep, short = item.partition("=")
+            if not sep or not name.strip() or not short.strip():
+                raise CustomerError(f"--short 는 \"영문 상호=약칭\" 모양으로 적으세요: {item}")
+            shorts[name.strip()] = short.strip()
+        data = data_folder(repo)
+        report = import_partners(data / CUSTOMER_FILE, Path(args.cidn_file), shorts, now, data / "백업", dry_run=not args.write)
+        if args.write:
+            print(f"결과: 고객표를 만들었습니다 (새로 {len(report.added)}개 · 이미 있고 같음 {len(report.same)}개 · "
+                  f"이미 있는데 주소 다름 {len(report.different)}개 · 살린 줄 {len(report.kept)}개)")
+            if report.backup:
+                print(f"백업: 백업\\{report.backup.name}")
+        else:
+            print("결과: 미리보기")
+            print("약칭 | 영문 상호 | 주소 1 | 주소 2 | 확인")
+            for row in report.rows:
+                print(" | ".join(row))
+            print(f"새로 넣을 것 {len(report.added)}개 · 이미 있고 같음 {len(report.same)}개 · 이미 있는데 주소 다름 {len(report.different)}개"
+                  f" · 살릴 줄 {len(report.kept)}개. 파일은 바꾸지 않았습니다. 넣으려면 --write 를 붙이세요")
+        if report.different:
+            print("이미 있는데 주소가 다릅니다. 바꾸지 않았습니다: " + ", ".join(report.different) + ". 고객표를 엑셀에서 직접 고치세요")
+        if report.kept:
+            print("예시가 아니라 살린 줄(약칭): " + ", ".join(report.kept))
+        return 0
+    if args.command == "about":
+        from workroom.about import report
+        for line in report(repo, now.date()):
+            print(line)
+        return 0
+    if args.command == "history-find":
+        from workroom.factory_codes import customers_for
+        from workroom.markup import item_code as _item_code
+        from workroom.factory_docs import FactoryDocError, group_docs, load_factory_doc
+        from workroom.po_ledger import read_ledger
+        from workroom.tc_history import HISTORY_DIR, HistoryError, find_candidates, latest_history_file, read_history, registered_keys
+        data = data_folder(repo)
+        path = latest_history_file(data)
+        if path is None:
+            print(f"{HISTORY_DIR} 폴더에 T&C 파일이 없습니다. 회사 공용 폴더의 T&C 이력 파일을 {data / HISTORY_DIR} 에 복사해 넣으세요")
+            return 1
+        try:
+            docs = [load_factory_doc(Path(p)) for p in args.extractions]
+            shipments = group_docs(docs)
+            factory = load_factory(data / FACTORY_FILE)
+            pos = read_history(path)
+        except (FactoryDocError, HistoryError) as e:
+            print(f"찾지 못함: {e}")
+            return 1
+        print(f"T&C이력 파일: {path.name} (바뀐 날 {datetime.fromtimestamp(path.stat().st_mtime):%Y-%m-%d})")
+        open_parts = {_item_code(row.part) for row in read_ledger(data) if row.left > 0}
+        needs: dict = {}
+        unknown = []
+        for shipment in shipments:
+            for code, qty in shipment.lines.items():
+                found = customers_for(factory, code)
+                if not found:
+                    unknown.append(code)
+                    continue
+                key = tuple(entry.customer for entry in found)     # 공장 품목코드 하나 → 고객 품목코드(하나 또는 여럿)
+                needs[key] = needs.get(key, 0) + qty
+        if unknown:
+            print(f"공장코드표에 없는 공장 품목코드: {', '.join(dict.fromkeys(unknown))} — 캡처로 공장코드를 넣은 뒤 다시 하세요")
+        needs = {codes: qty for codes, qty in needs.items() if not any(_item_code(c) in open_parts for c in codes)}
+        if not needs:
+            print("후보 없음: 이 공장 서류의 품목은 PO누적에 이미 남은 수량이 있습니다. 「공장 CI 왔어」로 그대로 만드세요")
+            return 0
+        candidates = find_candidates(pos, needs, registered_keys(data))
+        print("찾은 품목: " + ", ".join(f"{' 또는 '.join(codes)} {qty}개" for codes, qty in needs.items()))
+        if not candidates:
+            print("후보 없음: T&C 이력에서 이 품목 · 수량을 모두 담은 PO 를 찾지 못했습니다. 최신 T&C 파일인지 확인하거나 손으로 처리하세요")
+            return 0
+        for po in candidates:
+            items = ", ".join(f"{line.part}×{line.qty}" for line in po.lines)
+            print(f"후보: {po.po_no} | {po.customer} | {po.date or '날짜 없음'} | {po.site} | {po.eopf} | 품목 {items} | {po.sheet} {po.row}번째 줄")
+        return 0
+    if args.command == "history-register":
+        from workroom.tc_history import HistoryError, register_po
+        from workroom.po_ledger import LedgerError as AccumError
+        try:
+            message = register_po(data_folder(repo), args.po_no, now)
+        except (HistoryError, AccumError) as e:
+            print(f"결과: 등록하지 않음 — {e}")
+            return 1
+        print(f"결과: 등록 — {message}")
+        print("다음: 「공장 CI 왔어」를 다시 하면 이 PO 로 고객 CI · DN · PL 을 만듭니다")
+        return 0
+    if args.command == "freight-code":
+        from workroom.freight import FreightError, remember, remembered, transport_codes
+        from workroom.markup import show_rate
+        data = data_folder(repo)
+        if args.code:
+            try:
+                code = remember(data, args.customer, args.code, now)
+            except FreightError as e:
+                print(f"결과: 기억하지 않음 — {e}")
+                return 1
+            print(f"결과: '{args.customer}' 의 운임 코드를 {code} 로 기억했습니다(고객메모). 다음부터 묻지 않고 이 코드로 넣습니다")
+            return 0
+        print(f"기억한 운임 코드: {remembered(data, args.customer) or '없음'}")
+        try:
+            codes = transport_codes(data / MARKUP_FILE)
+        except MarkupError as e:
+            print(f"운송 코드를 읽지 못했습니다: {e}")
+            return 1
+        if not codes:
+            print(f"운송 코드 없음: {MARKUP_FILE} 에 코드에 TRN 이 든 품목이 없습니다")
+        for t in codes:
+            print(f"운송 코드: {t.code} | {show_rate(t.rate)}% | {t.category}".rstrip())
+        return 0
+    if args.command == "memo-path":
+        from workroom.records import memo_path
+        print(memo_path(data_folder(repo), args.customer))
+        return 0
+    if args.command == "pc-setup":
+        import os
+        from workroom.pcsetup import JUSO_KEY_FILE, KEY_LABEL, run
+        only = set(args.only) if args.only else None
+        try:
+            key_file = data_folder(repo) / JUSO_KEY_FILE
+        except ConfigError:
+            key_file = None
+        ask = [name for name in ("firecrawl", "juso-eng") if only is None or name in only]
+        if key_file is not None and key_file.is_file() and "juso-eng" in ask:
+            ask.remove("juso-eng")                          # 데이터 폴더에 적어 둔 주소 승인키를 쓴다
+        keys = {}
+        if ask and sys.stdin is not None and sys.stdin.isatty():   # 사람이 직접 실행할 때만 묻는다. 입력한 글자는 화면에 보이지 않는다
+            import getpass
+            print("키를 묻습니다. 붙여 넣고 Enter 를 누르세요(글자는 보이지 않습니다). 없으면 Enter 만 누릅니다.")
+            for name in ask:
+                keys[name] = getpass.getpass(f"  {KEY_LABEL[name]}: ")
+        for line in run(repo, dict(os.environ), Path.home(), now, keys=keys, key_file=key_file, only=only):
+            print(line)
+        return 0
+    if args.command == "samples":
+        from workroom.samples import make_samples
+        for path in make_samples(Path(args.out)):
+            print(path)
+        return 0
+    return 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    args = _parser().parse_args(argv)
+    try:
+        return _run(args)
+    except (ConfigError, MarkupError, FactoryError, FactoryDocError, LedgerError, CustomerError, CidnError, TcFillError, TpError,
+            KeyinError) as e:
+        print(str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

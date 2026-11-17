@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(uv run python -m workroom *)",
+      "mcp__juso-eng__korean_address_to_english"
+    ]
+  }
+}

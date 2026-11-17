@@ -1,0 +1,454 @@
+"""Approved TP: 공장이 승인한 단가 서류를 읽어 키인 파일의 유로 칸과 PO누적의 TP 칸에 넣는다(23.4 · 23.6).
+
+Claude 는 TP PDF 를 TP 추출 JSON 으로 옮겨 적기만 한다(글자 그대로, 계산 없음). 단가 · 맞추기 · 쓰기는 모두 여기서 한다.
+TP 서류에는 줄 합계만 있다. 단가는 합계 ÷ 수량을 소수 3자리로 반올림한 값이다(반올림 금지의 유일한 예외, 이 모듈의 unit_price 에만 있다).
+"""
+import csv
+import io
+import json
+from collections import Counter
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+
+from workroom.config import KEYIN_OUT, TP_IN
+from workroom.excel_out import is_locked
+from workroom.extraction import STATE_READ, STATE_UNREADABLE, STYLES, ExtractionError, _check_ambiguous
+from workroom.factory_codes import spec_key
+from workroom.keyin import KeyinError, TpFill, fill_tp
+from workroom.markup import item_code
+from workroom.numbers import AmountError, exact, parse_amount, show_money
+from workroom.po_ledger import ACCUM_FILE, LedgerRow, ledger_path, read_ledger, update_ledger
+from workroom.records import Pending, fingerprint, work_names
+
+TP_RECORD = "TP기록.csv"
+TP_COLUMNS = ["처리일시", "원본파일", "원본지문", "상태", "PO번호", "사유"]
+USED, WAIT, CHECK = "넣음", "아직 쓰지 않음", "확인필요"
+SKIPPED = "건너뜀"
+_STEP = Decimal("0.001")
+
+# 스킬 문서(references/tp-rules.md)에 그대로 싣는 예시. 키가 곧 정본 모양이다(가짜 값).
+TP_SCHEMA_EXAMPLE = {
+    "원본파일": "ACME_TP_Q000001.pdf",
+    "원본지문": "0" * 64,
+    "읽기상태": "읽음",
+    "읽지못한이유": "",
+    "SPR번호": "SPR000001",
+    "Q번호": "Q000001",
+    "요청일": "2026-11-10",
+    "유효기간": "2026-12-10",
+    "통화": "EUR",
+    "숫자표기": "1,234.56",
+    "품목": [
+        {"공장사양코드": "ACMEMODEL1/A", "수량": "12", "정가": "12,000.00", "승인계수": "0.80", "승인TP": "96,192"},
+    ],
+    "승인TP합계": "96,192",
+    "메모": "",
+}
+
+
+class TpError(Exception):
+    """TP 를 읽거나 쓸 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
+
+
+class TpUnreadable(TpError):
+    def __init__(self, source: str, fingerprint_: str, reason: str):
+        super().__init__(f"TP 를 읽지 못했습니다: {reason}")
+        self.source, self.fingerprint, self.reason = source, fingerprint_, reason
+
+
+@dataclass
+class TpLine:
+    spec: str        # 공장 사양 코드(서류에 적힌 그대로)
+    qty: Decimal
+    total: Decimal   # 승인 TP 줄 합계
+
+
+@dataclass
+class TpDoc:
+    source: str
+    fingerprint: str
+    spr: str
+    q_no: str
+    requested: date
+    valid_until: date
+    lines: list[TpLine]
+    subtotal: "Decimal | None" = None   # 서류의 승인 TP 합계(Subtotal Approved TP) 글자 그대로. 옛 추출 파일에는 없다
+
+
+@dataclass
+class TpMatch:
+    po_no: "str | None"
+    reason: str
+    state: str = WAIT    # po_no 가 있으면 넣음, 없으면 아직 쓰지 않음(맞는 PO 없음) 또는 확인필요
+    full: "list[str] | None" = None    # 모두 맞는 PO 들(둘 이상일 때 어느 것인지 알리려고)
+
+
+def unit_price(total: Decimal, qty: Decimal) -> tuple[Decimal, bool]:
+    """합계 ÷ 수량을 소수 3자리로 반올림(ROUND_HALF_UP). 둘째 값은 반올림으로 값이 달라졌나."""
+    q = total / qty
+    r = q.quantize(_STEP, rounding=ROUND_HALF_UP)
+    return r, r != q
+
+
+def _text(data: dict, key: str, required: bool = True) -> str:
+    value = data.get(key, "")
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise TpError(f"TP 추출 파일의 '{key}' 가 글자가 아닙니다")
+    value = value.strip()
+    if required and not value:
+        raise TpError(f"TP 추출 파일에 '{key}' 가 없습니다")
+    return value
+
+
+def _day(data: dict, key: str) -> date:
+    text = _text(data, key)
+    if len(text) == 10:
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            pass
+    raise TpError(f"{key} '{text}' 는 YYYY-MM-DD 모양의 있는 날짜여야 합니다")
+
+
+def load_tp(path: Path) -> TpDoc:
+    """TP 추출 JSON 을 읽어 검사한다. 모양이 틀리면 TpError, 읽지 못한 TP 면 TpUnreadable."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        raise TpError(f"TP 추출 파일이 JSON 이 아닙니다: {e}") from None
+    if not isinstance(data, dict):
+        raise TpError("TP 추출 파일이 JSON 객체({ … })가 아닙니다")
+    source = _text(data, "원본파일")
+    print_ = _text(data, "원본지문")
+    if len(print_) != 64 or any(c not in "0123456789abcdef" for c in print_):
+        raise TpError("원본지문은 tp-pending 에 나온 64자 지문을 그대로 적어야 합니다")
+    state = _text(data, "읽기상태")
+    if state == STATE_UNREADABLE:
+        raise TpUnreadable(source, print_, _text(data, "읽지못한이유", required=False) or "이유가 적혀 있지 않습니다")
+    if state != STATE_READ:
+        raise TpError(f"읽기상태는 '{STATE_READ}' 또는 '{STATE_UNREADABLE}' 이어야 합니다: '{state}'")
+    style = STYLES.get(_text(data, "숫자표기"))
+    if style is None:
+        raise TpError("숫자표기는 '1,234.56'(콤마 천 단위 · 점 소수) 또는 '1.234,56'(점 천 단위 · 콤마 소수)이어야 합니다")
+    spr, q_no = _text(data, "SPR번호", required=False), _text(data, "Q번호")
+    requested, valid_until = _day(data, "요청일"), _day(data, "유효기간")
+    raw_lines = data.get("품목")
+    if not isinstance(raw_lines, list) or not raw_lines:
+        raise TpError("TP 추출 파일에 품목이 1줄도 없습니다")
+    lines: list[TpLine] = []
+    seen: list[str] = []
+    for no, raw in enumerate(raw_lines, start=1):
+        where = f"{no}번째 품목"
+        if not isinstance(raw, dict):
+            raise TpError(f"{where} 모양이 틀렸습니다")
+        spec = _text(raw, "공장사양코드")
+        numbers = {}
+        for key in ("수량", "승인TP"):
+            if key not in raw:
+                raise TpError(f"{where}에 '{key}' 가 없습니다")
+            try:
+                numbers[key] = parse_amount(raw[key], style)
+            except AmountError as e:
+                raise TpError(f"{where} {key}: {e}") from None
+            seen.append(raw[key].strip())
+        if numbers["수량"] == 0:
+            raise TpError(f"{where}: 수량이 0 입니다")
+        lines.append(TpLine(spec, numbers["수량"], numbers["승인TP"]))
+    subtotal = None
+    raw_total = data.get("승인TP합계")
+    if raw_total not in (None, ""):
+        try:
+            subtotal = parse_amount(raw_total, style)
+        except AmountError as e:
+            raise TpError(f"승인TP합계: {e}") from None
+        seen.append(str(raw_total).strip())
+    try:
+        _check_ambiguous(seen, style)
+    except ExtractionError as e:
+        raise TpError(str(e)) from None
+    return TpDoc(source, print_, spr, q_no, requested, valid_until, lines, subtotal)
+
+
+def subtotal_notes(tp: TpDoc) -> list[str]:
+    """키인 파일 TP 합계에 관한 알림(설계 24.9). TP 금액 · 합계는 서류 글자 그대로 쓰고 프로그램이 만들지 않는다."""
+    line_sum = exact(lambda: sum((line.total for line in tp.lines), Decimal(0)))
+    if tp.subtotal is None:
+        return [f"TP 추출 파일에 서류 합계(승인TP합계)가 없어 키인 파일 TP 합계에 줄 금액을 더한 {show_money(line_sum)} 를 적었습니다. "
+                "TP 서류의 합계와 같은지 확인하세요"]
+    if line_sum != tp.subtotal:
+        return [f"TP 서류의 줄 금액 합 {show_money(line_sum)} 와 서류 합계 {show_money(tp.subtotal)} 가 다릅니다(서류가 줄 금액을 "
+                f"반올림해 적은 것으로 보입니다). 키인 파일 TP 합계에는 서류 합계 {show_money(tp.subtotal)} 를 그대로 적었습니다. "
+                "시스템에는 서류에 적힌 값을 넣으세요"]
+    return []
+
+
+# ---- 맞추기 ----
+def _pairs(spec_qty) -> Counter:
+    return Counter((spec_key(spec), qty) for spec, qty in spec_qty)
+
+
+EXPIRED_OK = "유효기간 지난 TP, 사용자 확인"
+
+
+def expired_note(tp: TpDoc, today: date) -> str:
+    """유효기간이 지난 TP 를 사용자가 확인하고 넣을 때 키인 파일 · TP기록에 남기는 글."""
+    return f"{EXPIRED_OK}({today})"
+
+
+def match_tp(tp: TpDoc, ledger: list[LedgerRow], today: date, allow_expired: bool = False) -> TpMatch:
+    """TP 칸이 빈 PO 가운데 (사양 코드 · 수량) 묶음이 TP 줄 묶음과 똑같은 PO 가 딱 하나일 때만 그 PO 를 돌려준다.
+
+    유효기간이 지났으면 확인필요. 사용자가 확인했으면(allow_expired) 유효기간만 넘기고 나머지 맞추기는 그대로 한다(설계 24.7).
+    """
+    if tp.valid_until < today and not allow_expired:
+        return TpMatch(None, f"TP 유효기간({tp.valid_until})이 지났습니다. 새 TP 를 받거나, 사용자가 확인하면 "
+                             f"tp-apply <TP추출JSON> --allow-expired 로 넣을 수 있습니다", CHECK)
+    want = _pairs((line.spec, line.qty) for line in tp.lines)
+    by_po: dict[str, list[LedgerRow]] = {}
+    for row in ledger:
+        by_po.setdefault(row.po_no, []).append(row)
+    full: list[str] = []
+    near: list[str] = []
+    blank: list[str] = []
+    for po_no, rows in by_po.items():
+        if any(row.tp for row in rows):
+            continue                                    # 이미 TP 가 들어간 PO 는 후보가 아니다
+        if any(not spec_key(row.spec) for row in rows):
+            blank.append(po_no)                         # 사양 코드를 모르면 맞춰 볼 수 없다
+            continue
+        have = _pairs((row.spec, row.ordered) for row in rows)
+        if have == want:
+            po_date = rows[0].po_date
+            if isinstance(po_date, date) and tp.requested < po_date:
+                near.append(f"{po_no}: TP 요청일({tp.requested})이 발주일({po_date})보다 앞입니다")
+            else:
+                full.append(po_no)
+        elif {s for s, _ in have} & {s for s, _ in want}:
+            only_tp, only_po = sum((want - have).values()), sum((have - want).values())
+            near.append(f"{po_no}: 일부 품목만 맞습니다(TP 에만 있는 줄 {only_tp}개 · PO 에만 있는 줄 {only_po}개)")
+    tail = f" 공장 사양 코드가 없는 품목이 있어 맞춰 볼 수 없는 PO: {', '.join(blank)}." if blank else ""
+    if len(full) == 1:
+        return TpMatch(full[0], f"공장 사양 코드 · 수량이 모두 같고 요청일이 발주일 이후입니다({tp.q_no})", USED)
+    if len(full) > 1:
+        return TpMatch(None, f"맞는 PO 가 둘 이상입니다: {', '.join(full)}. 어느 PO 의 TP 인지 알 수 없어 넣지 않았습니다.{tail}", CHECK,
+                       full)
+    if near:   # 일부만 맞는 PO 는 다른 PO 일 수 있다. 아직 오지 않은 PO 를 기다리도록 「아직 쓰지 않음」으로 두고 이유만 남긴다
+        return TpMatch(None, "맞는 PO 가 아직 없습니다. 비슷한 PO: " + "; ".join(near) + "." + tail, WAIT)
+    return TpMatch(None, "맞는 PO 가 아직 없습니다." + tail, WAIT)
+
+
+def tp_fill(tp: TpDoc, rows: list[LedgerRow], note: str = "") -> TpFill:
+    """맞은 PO 의 줄마다 (단가 · 금액 · 반올림했나). 열쇠는 고객 품목코드(item_code)."""
+    pool = list(tp.lines)
+    lines: dict[str, tuple[Decimal, Decimal, bool]] = {}
+    for row in rows:
+        found = next((line for line in pool if spec_key(line.spec) == spec_key(row.spec) and line.qty == row.ordered), None)
+        if found is None:
+            raise TpError(f"PO {row.po_no} 의 {row.part} 에 맞는 TP 줄이 없습니다")
+        pool.remove(found)
+        unit, rounded = unit_price(found.total, found.qty)
+        key = item_code(row.part)
+        if key in lines:
+            raise TpError(f"같은 품목코드({row.part})가 한 PO 에 두 줄이라 줄마다 TP 를 나눠 넣을 수 없습니다. 대표에게 알려 주세요")
+        lines[key] = (unit, found.total, rounded)
+    label = f"{tp.q_no} · 요청 {tp.requested} · 유효 {tp.valid_until}"
+    return TpFill(f"{label} · {note}" if note else label, lines, tp.subtotal)
+
+
+# ---- TP기록 ----
+def append_tp_record(data: Path, row: dict) -> None:
+    path = Path(data) / TP_RECORD
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    new = not path.exists() or path.stat().st_size == 0
+    if new:
+        writer.writerow(TP_COLUMNS)
+    writer.writerow([str(row.get(col, "") or "").replace("\r", " ").replace("\n", " ") for col in TP_COLUMNS])
+    with open(path, "ab") as f:
+        f.write((b"\xef\xbb\xbf" if new else b"") + buffer.getvalue().encode("utf-8"))
+
+
+def read_tp_records(data: Path) -> list[dict]:
+    path = Path(data) / TP_RECORD
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def latest_tp(data: Path) -> dict[str, dict]:
+    latest: dict[str, dict] = {}
+    for row in read_tp_records(data):
+        latest[row.get("원본지문", "")] = row
+    return latest
+
+
+def _stamp(now: datetime) -> str:
+    return now.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def record(data: Path, now: datetime, tp_source: str, print_: str, state: str, po_no: str = "", reason: str = "") -> None:
+    append_tp_record(data, {"처리일시": _stamp(now), "원본파일": tp_source, "원본지문": print_, "상태": state,
+                            "PO번호": po_no, "사유": reason})
+
+
+def pending_tps(data: Path) -> list[Pending]:
+    """Approved TP 폴더(하위 폴더 제외)의 PDF 중 TP기록에 「넣음」이 아닌 것. 같은 지문은 하나만."""
+    folder = Path(data) / TP_IN
+    if not folder.is_dir():
+        return []
+    latest = latest_tp(data)
+    found, seen = [], set()
+    for path in sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"):
+        print_ = fingerprint(path)
+        if print_ in seen:
+            continue
+        seen.add(print_)
+        state = latest.get(print_, {}).get("상태", "")
+        if state != USED:
+            found.append(Pending(path, print_, state))
+    return found
+
+
+# ---- PO 정리 때: 아직 쓰지 않은 TP 가운데 이 PO 에 맞는 것 ----
+@dataclass
+class TpUse:
+    doc: TpDoc
+    fill: TpFill
+
+
+def use_waiting_tp(data: Path, new_rows: list[LedgerRow], today: date) -> tuple["TpUse | None", list[str]]:
+    """TP기록에서 「아직 쓰지 않음」인 TP 를 PO누적 전체 + 이 PO(아직 PO누적에 없는 줄들)와 맞춰 본다.
+
+    모두 맞는 PO 가 딱 하나이고 그것이 이 PO 일 때만 돌려준다. 이 PO 와 다른 PO 가 함께 맞으면 넣지 않고 알린다.
+    """
+    waiting = [row for row in latest_tp(data).values() if row.get("상태") == WAIT]
+    if not waiting:
+        return None, []
+    if is_locked(Path(data) / TP_RECORD):
+        return None, [f"{TP_RECORD} 가 엑셀에 열려 있어 TP 를 넣지 않았습니다. 닫고 「PO번호 다시 처리해 줘」라고 하세요"]
+    po_no = new_rows[0].po_no if new_rows else ""
+    try:
+        ledger = [row for row in read_ledger(data) if row.po_no != po_no] + list(new_rows)
+    except Exception as e:                              # PO누적을 읽을 수 없으면 TP 는 넣지 않는다(PO 쓰기에서 다시 걸린다)
+        return None, [f"{ACCUM_FILE} 를 읽지 못해 아직 쓰지 않은 TP 를 맞춰 보지 않았습니다: {e}"]
+    hits: list[TpDoc] = []
+    notes: list[str] = []
+    for rec in waiting:
+        try:
+            doc = load_tp(work_names(data, rec.get("원본지문", ""))[1])
+        except TpError:
+            continue                                    # 추출 JSON 이 없거나 깨졌으면 이번에는 건너뛴다
+        if doc.fingerprint != rec.get("원본지문"):
+            continue
+        result = match_tp(doc, ledger, today)
+        if doc.valid_until < today:
+            if match_tp(doc, ledger, today, allow_expired=True).po_no == po_no:   # 기간만 지났고 이 PO 에 맞는 TP 는 알린다
+                notes.append(f"아직 쓰지 않은 TP {doc.q_no} 가 이 PO 에 맞지만 유효기간({doc.valid_until})이 지나 넣지 않았습니다. "
+                             "넣으려면 「새 TP 왔어」라고 한 뒤 확인하세요")
+            continue
+        if result.po_no == po_no:
+            hits.append(doc)
+        elif result.full and po_no in result.full:
+            notes.append(f"아직 쓰지 않은 TP {doc.q_no} 가 이 PO 와 다른 PO 에 똑같이 맞아 넣지 않았습니다: {', '.join(result.full)}. "
+                         "어느 PO 의 TP 인지 확인해 주세요")
+    if not hits:
+        return None, notes
+    if len(hits) > 1:
+        return None, notes + [f"아직 쓰지 않은 TP 가 둘 이상 맞아 넣지 않았습니다: {', '.join(d.q_no for d in hits)}. 어느 것이 맞는지 확인해 주세요"]
+    try:
+        return TpUse(hits[0], tp_fill(hits[0], new_rows)), notes + subtotal_notes(hits[0])
+    except TpError as e:
+        return None, notes + [f"TP {hits[0].q_no} 를 넣지 못했습니다: {e}"]
+
+
+def reset_used_tps(data: Path, now: datetime, po_no: str) -> int:
+    """PO 를 다시 처리할 때, 그 PO 에 넣었던 TP 를 「아직 쓰지 않음」으로 되돌린다. 되돌린 개수."""
+    count = 0
+    for row in list(latest_tp(data).values()):
+        if row.get("상태") == USED and row.get("PO번호") == po_no:
+            record(data, now, row.get("원본파일", ""), row.get("원본지문", ""), WAIT, "", f"PO {po_no} 다시 처리로 되돌림")
+            count += 1
+    return count
+
+
+# ---- tp-apply ----
+@dataclass
+class TpOutcome:
+    state: str
+    po_no: str = ""
+    keyin: str = ""
+    reason: str = ""
+    q_no: str = ""
+    waiting: "list[str] | None" = None    # TP 가 아직 없는 PO(기록까지 마쳤을 때만 채운다)
+    fingerprint: str = ""                 # 기록을 남긴 TP 의 지문
+    notes: "list[str] | None" = None      # 넣었지만 알려 둘 것(TP 합계 등)
+
+
+def _without_tp(rows: list[LedgerRow]) -> list[str]:
+    status: dict[str, bool] = {}
+    for row in rows:
+        status[row.po_no] = status.get(row.po_no, True) and not row.tp
+    return [po for po, empty in status.items() if empty]
+
+
+def apply_tp(data: Path, extraction_path: Path, now: datetime, allow_expired: bool = False) -> TpOutcome:
+    data = Path(data)
+    if is_locked(data / TP_RECORD):
+        raise TpError(f"{TP_RECORD} 가 엑셀에 열려 있습니다. 닫고 다시 하세요")
+    try:
+        tp = load_tp(extraction_path)
+    except TpUnreadable as e:
+        record(data, now, e.source, e.fingerprint, CHECK, "", str(e))
+        return TpOutcome(CHECK, reason=str(e), fingerprint=e.fingerprint)
+    except TpError as e:
+        return TpOutcome(CHECK, reason=str(e))          # 지문을 믿을 수 없어 기록하지 않는다
+    if latest_tp(data).get(tp.fingerprint, {}).get("상태") == USED:
+        return TpOutcome(SKIPPED, reason="이미 넣은 TP 입니다", q_no=tp.q_no)
+    rows = read_ledger(data)
+    result = match_tp(tp, rows, now.date(), allow_expired)
+    note = expired_note(tp, now.date()) if allow_expired and tp.valid_until < now.date() else ""
+    if note and result.po_no is not None:
+        result.reason = f"{result.reason} · {note}"
+
+    def done(state: str, reason: str, po_no: str = "") -> TpOutcome:
+        record(data, now, tp.source, tp.fingerprint, state, po_no, reason)
+        return TpOutcome(state, po_no, reason=reason, q_no=tp.q_no, waiting=_without_tp(read_ledger(data)),
+                         fingerprint=tp.fingerprint)
+
+    if result.po_no is None:
+        return done(result.state, result.reason)
+    po_rows = [row for row in rows if row.po_no == result.po_no]
+    keyin = data / KEYIN_OUT / po_rows[0].keyin
+    if not keyin.is_file():
+        return done(CHECK, f"PO {result.po_no} 의 키인 파일 {po_rows[0].keyin} 이 {KEYIN_OUT} 폴더에 없습니다")
+    try:
+        fill = tp_fill(tp, po_rows, note)
+    except TpError as e:
+        return done(CHECK, str(e))
+    locked = [name for name, path in ((ACCUM_FILE, ledger_path(data)), (keyin.name, keyin)) if is_locked(path)]
+    if locked:
+        raise TpError(f"엑셀에 열려 있어 아무것도 바꾸지 않았습니다: {', '.join(locked)}. 닫고 다시 하세요")
+    original = keyin.read_bytes()
+    try:
+        fill_tp(keyin, fill, data / "백업", now)
+    except KeyinError as e:
+        return done(CHECK, str(e))
+
+    def mark(all_rows: list[LedgerRow]) -> list[LedgerRow]:
+        for row in all_rows:
+            if row.po_no == result.po_no:
+                row.tp = tp.q_no
+        return all_rows
+    try:
+        update_ledger(data, now, mark)
+    except Exception:
+        keyin.write_bytes(original)                     # 키인 파일만 바뀐 채 남지 않게 되돌린다
+        raise
+    record(data, now, tp.source, tp.fingerprint, USED, result.po_no, result.reason)
+    return TpOutcome(USED, result.po_no, keyin.name, result.reason, tp.q_no, _without_tp(read_ledger(data)), tp.fingerprint,
+                     subtotal_notes(tp))

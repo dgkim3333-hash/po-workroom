@@ -1,0 +1,60 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-memory"
+      ]
+    },
+    "youtube-transcript": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@kimtaeyoon83/mcp-server-youtube-transcript"
+      ]
+    },
+    "context7": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@upstash/context7-mcp@latest"
+      ]
+    },
+    "sequential-thinking": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-sequential-thinking"
+      ]
+    },
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest"
+      ]
+    },
+    "hwp-read": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "hwp-mcp@latest"
+      ]
+    },
+    "word": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "word-mcp-live",
+        "word_mcp_server.exe"
+      ],
+      "env": {
+        "MCP_AUTHOR": "{사용자}",
+        "MCP_AUTHOR_INITIALS": "{사용자머리}",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

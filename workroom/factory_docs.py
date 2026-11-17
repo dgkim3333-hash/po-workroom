@@ -1,0 +1,890 @@
+"""공장 CI · DN · PL: 공장이 보낸 출하 서류를 읽어 고객 CI · DN 을 만들고 PO누적을 고친다(23.7 · 23.8).
+
+Claude 는 공장 서류 PDF 를 공장 서류 추출 JSON 으로 옮겨 적기만 한다(글자 그대로, 계산 없음, 공장 가격은 옮기지 않음).
+번호 이음 · 수량 대조 · PO 찾기 · 고객 서류 만들기 · PO누적 고치기는 모두 여기서 한다.
+고객 PL 은 이 모듈의 Shipment(짐 · 합계)로 customer_pl.make_pl 이 만든다(PL 이 같은 번호로 들어왔을 때, 또는 CI · DN 을 만든 번호의 PL 만 따로 들어왔을 때).
+"""
+import csv
+import io
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+from workroom.cidn import MAX_LINES, SHIP_FILE, CidnError, _find_extraction, make_cidn, shipped_so_far, sync_hint
+from workroom.config import FACTORY_IN, data_folder
+from workroom.customer_pl import PlError, make_pl
+from workroom.excel_out import is_locked
+from workroom.extraction import STATE_READ, STATE_UNREADABLE, STYLES, ExtractionError, _check_ambiguous
+from workroom.factory_codes import FACTORY_FILE, FactoryCode, customers_for, load_factory
+from workroom.markup import item_code
+from workroom.numbers import EU, AmountError, exact, parse_amount
+from workroom.po_ledger import ACCUM_FILE, LedgerRow, ledger_path, read_ledger, resync_po
+from workroom.records import Pending, drop_reading, fingerprint
+
+FACTORY_RECORD = "공장서류기록.csv"
+FACTORY_COLUMNS = ["처리일시", "원본파일", "원본지문", "종류", "번호", "상태", "PO번호", "사유", "회차"]
+DONE_STATE, CHECK = "만듦", "확인필요"
+HAND = "손으로 처리함"        # 공장 서류로 못 만들어 cidn 으로 손으로 만든 서류(factory-done). 다시 쓰지 않는다
+REOPEN = "다시 처리"          # 이 서류로 만든 회차를 cidn-cancel 로 취소해 다시 넣을 수 있게 된 서류
+FINISHED = (DONE_STATE, HAND)
+KINDS = ("CI", "DN", "PL")
+
+# 스킬 문서(references/factory-rules.md)에 그대로 싣는 예시. 키가 곧 정본 모양이다(가짜 값). 가격 칸은 없다.
+FACTORY_SCHEMA_EXAMPLE = {
+    "원본파일": "ACME_DN_0001.pdf",
+    "원본지문": "0" * 64,
+    "읽기상태": "읽음",
+    "읽지못한이유": "",
+    "종류": "DN",
+    "번호": "80000001",
+    "날짜": "2026-11-13",
+    "공장주문번호": "ACME-ORD-1",
+    "숫자표기": "1.234,56",
+    "품목": [
+        {"공장품목코드": "ACMEMODEL1-00000001", "수량": "", "출하수량": "6", "남은수량": "2"},
+    ],
+    "짐": [
+        {"짐번호": "1", "설명": "", "길이": "120", "너비": "80", "높이": "60", "부피": "0,576", "순중량": "1950,000",
+         "총중량": "2050,500", "적재": ""},
+    ],
+    "합계": {"짐수": "1", "부피": "0,576", "순중량": "1950,000", "총중량": "2050,500"},
+    "출발지": "",
+    "메모": "",
+}
+
+
+class FactoryDocError(Exception):
+    """공장 서류를 읽거나 맞출 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
+
+
+class FactoryDocUnreadable(FactoryDocError):
+    def __init__(self, source: str, fingerprint_: str, reason: str):
+        super().__init__(f"공장 서류를 읽지 못했습니다: {reason}")
+        self.source, self.fingerprint, self.reason = source, fingerprint_, reason
+
+
+@dataclass
+class DocLine:
+    code: str                    # 공장 품목코드(서류에 적힌 그대로)
+    qty: "Decimal | None"        # CI 수량
+    shipped: "Decimal | None"    # DN 출하 수량
+    left: "Decimal | None"       # DN 남은 수량
+
+
+@dataclass
+class Package:
+    no: str
+    length: "Decimal | None"
+    width: "Decimal | None"
+    height: "Decimal | None"
+    volume: Decimal
+    net: Decimal
+    gross: Decimal
+    desc: str = ""               # 공장 PL 의 DESCRIPTION 글자 그대로(옛 추출 파일에는 없음)
+    stack: str = ""              # 공장 PL 의 Stackability 글자 그대로
+
+
+@dataclass
+class Totals:
+    count: int
+    volume: Decimal
+    net: Decimal
+    gross: Decimal
+
+
+@dataclass
+class FactoryDoc:
+    source: str
+    fingerprint: str
+    kind: str                    # CI | DN | PL
+    number: str                  # Delivery number = Loading reference
+    date: str                    # YYYY-MM-DD(PL 은 비어 있을 수 있음)
+    factory_order: str
+    lines: list[DocLine]
+    packages: list[Package]
+    totals: "Totals | None"
+    ship_from: str = ""          # 공장 PL 의 SHIP FROM 글자 그대로(옛 추출 파일에는 없음)
+    missing: tuple = ()          # 옛 모양 PL 추출 파일에 없는 칸(출발지 · 설명 · 적재). 고객 PL 의 그 칸이 빈다
+
+
+@dataclass
+class Shipment:
+    number: str
+    factory_order: str
+    lines: dict[str, Decimal]    # 공장 품목코드 → 출하 수량
+    packages: list[Package]
+    totals: "Totals | None"
+    date: str = ""               # 마지막 출하일 = 공장 DN 날짜, 없으면 CI 날짜
+    ship_from: str = ""          # 공장 PL 의 SHIP FROM(고객 PL 에 그대로)
+    old_pl: tuple = ()           # 공장 PL 추출 파일에 없던 칸(옛 모양) — 결과에 알린다
+
+
+@dataclass
+class CustomerShipment:
+    po_no: str
+    quantities: dict[str, Decimal]       # PO 줄의 품목코드 글자 → 이번 출하 수량
+    shipments: list[Shipment]
+
+
+# ---- 읽기 ----
+def _text(data: dict, key: str, required: bool = True) -> str:
+    value = data.get(key, "")
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise FactoryDocError(f"공장 서류 추출 파일의 '{key}' 가 글자가 아닙니다")
+    value = value.strip()
+    if required and not value:
+        raise FactoryDocError(f"공장 서류 추출 파일에 '{key}' 가 없습니다")
+    return value
+
+
+def _day(data: dict, key: str, required: bool) -> str:
+    text = _text(data, key, required)
+    if not text:
+        return ""
+    if len(text) == 10:
+        try:
+            date.fromisoformat(text)
+            return text
+        except ValueError:
+            pass
+    raise FactoryDocError(f"{key} '{text}' 는 YYYY-MM-DD 모양의 있는 날짜여야 합니다")
+
+
+def load_factory_doc(path: Path) -> FactoryDoc:
+    """공장 서류 추출 JSON 을 읽어 검사한다. 모양이 틀리면 FactoryDocError, 읽지 못한 서류면 FactoryDocUnreadable."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        raise FactoryDocError(f"공장 서류 추출 파일이 JSON 이 아닙니다: {e}") from None
+    if not isinstance(data, dict):
+        raise FactoryDocError("공장 서류 추출 파일이 JSON 객체({ … })가 아닙니다")
+    source = _text(data, "원본파일")
+    print_ = _text(data, "원본지문")
+    if len(print_) != 64 or any(c not in "0123456789abcdef" for c in print_):
+        raise FactoryDocError("원본지문은 factory-pending 에 나온 64자 지문을 그대로 적어야 합니다")
+    state = _text(data, "읽기상태")
+    if state == STATE_UNREADABLE:
+        raise FactoryDocUnreadable(source, print_, _text(data, "읽지못한이유", required=False) or "이유가 적혀 있지 않습니다")
+    if state != STATE_READ:
+        raise FactoryDocError(f"읽기상태는 '{STATE_READ}' 또는 '{STATE_UNREADABLE}' 이어야 합니다: '{state}'")
+    kind = _text(data, "종류")
+    if kind not in KINDS:
+        raise FactoryDocError(f"종류는 CI · DN · PL 가운데 하나여야 합니다: '{kind}'")
+    style = STYLES.get(_text(data, "숫자표기"))
+    if style is None:
+        raise FactoryDocError("숫자표기는 '1,234.56'(콤마 천 단위 · 점 소수) 또는 '1.234,56'(점 천 단위 · 콤마 소수)이어야 합니다")
+    number = _text(data, "번호")
+    day = _day(data, "날짜", required=kind != "PL")
+    seen: list[str] = []
+
+    def num(raw: dict, key: str, where: str, required: bool = True) -> "Decimal | None":
+        text = raw.get(key, "")
+        if text is None:
+            text = ""
+        if not isinstance(text, str):
+            raise FactoryDocError(f"{where}의 '{key}' 가 글자가 아닙니다(서류에 적힌 글자 그대로 적어야 합니다)")
+        text = text.strip()
+        if not text:
+            if required:
+                raise FactoryDocError(f"{where}에 '{key}' 가 없습니다")
+            return None
+        try:
+            value = parse_amount(text, style)
+        except AmountError as e:
+            raise FactoryDocError(f"{where} {key}: {e}") from None
+        seen.append(text)
+        return value
+
+    lines: list[DocLine] = []
+    packages: list[Package] = []
+    totals = None
+    if kind in ("CI", "DN"):
+        raw_lines = data.get("품목")
+        if not isinstance(raw_lines, list) or not raw_lines:
+            raise FactoryDocError("공장 서류 추출 파일에 품목이 1줄도 없습니다")
+        for no, raw in enumerate(raw_lines, start=1):
+            where = f"{no}번째 품목"
+            if not isinstance(raw, dict):
+                raise FactoryDocError(f"{where} 모양이 틀렸습니다")
+            code = _text(raw, "공장품목코드")
+            if kind == "CI":
+                qty = num(raw, "수량", where)
+                if qty == 0:
+                    raise FactoryDocError(f"{where}: 수량이 0 입니다")
+                lines.append(DocLine(code, qty, None, None))
+            else:
+                lines.append(DocLine(code, None, num(raw, "출하수량", where), num(raw, "남은수량", where)))
+    else:
+        raw_packages = data.get("짐")
+        if not isinstance(raw_packages, list) or not raw_packages:
+            raise FactoryDocError("공장 PL 추출 파일에 짐이 1개도 없습니다")
+        for no, raw in enumerate(raw_packages, start=1):
+            where = f"{no}번째 짐"
+            if not isinstance(raw, dict):
+                raise FactoryDocError(f"{where} 모양이 틀렸습니다")
+            packages.append(Package(_text(raw, "짐번호"), num(raw, "길이", where, False), num(raw, "너비", where, False),
+                                    num(raw, "높이", where, False), num(raw, "부피", where), num(raw, "순중량", where),
+                                    num(raw, "총중량", where), _text(raw, "설명", required=False),
+                                    _text(raw, "적재", required=False)))
+        raw_totals = data.get("합계")
+        if raw_totals:
+            if not isinstance(raw_totals, dict):
+                raise FactoryDocError("합계 모양이 틀렸습니다")
+            count = num(raw_totals, "짐수", "합계")
+            if count != count.to_integral_value():
+                raise FactoryDocError("합계의 짐수가 정수가 아닙니다")
+            totals = Totals(int(count), num(raw_totals, "부피", "합계"), num(raw_totals, "순중량", "합계"),
+                            num(raw_totals, "총중량", "합계"))
+    try:
+        if not (kind == "PL" and _decimal_clue(seen, style)):     # CI · DN 수량은 그대로 엄격히 본다
+            _check_ambiguous(seen, style)
+    except ExtractionError as e:
+        raise FactoryDocError(str(e)) from None
+    missing: tuple = ()
+    if kind == "PL":
+        raws = [r for r in (data.get("짐") or []) if isinstance(r, dict)]
+        missing = tuple(["출발지"] if "출발지" not in data else []) +             (("설명", "적재") if raws and not any("설명" in r or "적재" in r for r in raws) else ())
+    return FactoryDoc(source, print_, kind, number, day, _text(data, "공장주문번호", required=False), lines, packages, totals,
+                      _text(data, "출발지", required=False), missing)
+
+
+def _decimal_clue(texts: list[str], style: str) -> bool:
+    """PL 의 숫자 가운데 「0,576」처럼 0 다음에 소수점이 오는 값이 있으면 그 PL 의 표기는 분명하다(0 으로 시작하는 천 단위 묶음은 없다)."""
+    point = "," if style == EU else "."
+    return any(re.fullmatch(r"0" + re.escape(point) + r"\d+", t) for t in texts)
+
+
+# ---- 묶기 ----
+def _key(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or "")).casefold()
+
+
+def docs_by_number(docs: list[FactoryDoc]) -> dict[str, list[FactoryDoc]]:
+    groups: dict[str, list[FactoryDoc]] = {}
+    for doc in docs:
+        groups.setdefault(_key(doc.number), []).append(doc)
+    return groups
+
+
+def _sum_lines(docs: list[FactoryDoc], kind: str) -> dict[str, tuple[str, Decimal]]:
+    """공장 품목코드 열쇠 → (서류에 적힌 코드, 수량 합). CI 는 수량, DN 은 출하 수량."""
+    total: dict[str, tuple[str, Decimal]] = {}
+    for doc in docs:
+        if doc.kind != kind:
+            continue
+        for line in doc.lines:
+            qty = line.qty if kind == "CI" else line.shipped
+            name, old = total.get(_key(line.code), (line.code, Decimal(0)))
+            total[_key(line.code)] = (name, exact(lambda: old + qty))
+    return total
+
+
+def _show(value: Decimal) -> str:
+    return format(value, "f")
+
+
+def group_number(docs: list[FactoryDoc]) -> Shipment:
+    """번호 하나의 서류들(CI · DN · PL)을 출하 하나로 묶는다. CI 수량 합과 DN 출하 수량 합이 같아야 한다."""
+    number = docs[0].number
+    cis, dns = _sum_lines(docs, "CI"), _sum_lines(docs, "DN")
+    has_ci, has_dn = any(d.kind == "CI" for d in docs), any(d.kind == "DN" for d in docs)
+    if not has_ci and not has_dn:
+        raise FactoryDocError(f"번호 {number}: 공장 PL 만 있고 CI 나 DN 이 없습니다. CI · DN 을 함께 넣고 다시 하세요")
+    if has_ci and has_dn:
+        different = []
+        for key in {**cis, **dns}:
+            ci_qty, dn_qty = cis.get(key, ("", Decimal(0)))[1], dns.get(key, ("", Decimal(0)))[1]
+            if ci_qty != dn_qty:
+                name = (cis.get(key) or dns.get(key))[0]
+                different.append(f"{name} CI {_show(ci_qty)} · DN 출하 {_show(dn_qty)}")
+        if different:
+            raise FactoryDocError(f"공장 CI 와 DN 의 수량이 다릅니다: 번호 {number} — " + "; ".join(different))
+    source = dns if has_dn else cis
+    lines = {name: qty for name, qty in source.values() if qty > 0}
+    if not lines:
+        raise FactoryDocError(f"번호 {number}: 출하 수량이 모두 0 입니다")
+    orders: dict[str, str] = {}
+    for doc in docs:
+        if doc.factory_order.strip():
+            orders.setdefault(_key(doc.factory_order), doc.factory_order.strip())
+    if len(orders) > 1:
+        raise FactoryDocError(f"번호 {number}: 서류마다 공장 주문번호가 다릅니다: {', '.join(orders.values())}")
+    days = [d.date for d in docs if d.kind == "DN" and d.date] or [d.date for d in docs if d.kind == "CI" and d.date]
+    packages = [p for d in docs if d.kind == "PL" for p in d.packages]
+    pl_totals = [d.totals for d in docs if d.kind == "PL" and d.totals is not None]
+    totals = None
+    if pl_totals:
+        totals = Totals(sum(t.count for t in pl_totals), exact(lambda: sum((t.volume for t in pl_totals), Decimal(0))),
+                        exact(lambda: sum((t.net for t in pl_totals), Decimal(0))),
+                        exact(lambda: sum((t.gross for t in pl_totals), Decimal(0))))
+    ship_from = next((d.ship_from for d in docs if d.kind == "PL" and d.ship_from), "")
+    old_pl = tuple(dict.fromkeys(k for d in docs if d.kind == "PL" for k in d.missing))
+    return Shipment(number, next(iter(orders.values()), ""), lines, packages, totals, max(days) if days else "", ship_from, old_pl)
+
+
+def group_docs(docs: list[FactoryDoc]) -> list[Shipment]:
+    """같은 번호끼리 묶는다. 하나라도 CI 와 DN 의 수량이 다르면 FactoryDocError."""
+    return [group_number(group) for group in docs_by_number(docs).values()]
+
+
+# ---- 고객 서류 계획 ----
+@dataclass
+class _Hit:
+    row: LedgerRow
+    qty: Decimal
+
+
+def _resolve(shipment: Shipment, factory: dict[str, FactoryCode], ledger: list[LedgerRow]) -> list[_Hit]:
+    """출하 하나의 줄마다 PO누적의 줄 하나를 찾는다(못 찾거나 둘 이상이면 FactoryDocError)."""
+    order = _key(shipment.factory_order)
+    order_pos = {row.po_no for row in ledger if order and _key(row.factory_order) == order}
+    hits: list[_Hit] = []
+    for code, qty in shipment.lines.items():
+        found = customers_for(factory, code)
+        if not found:
+            raise FactoryDocError(f"공장 품목코드 {code} 가 공장코드표에 없습니다. 캡처로 넣은 뒤(factory-add) 다시 하세요")
+        keys = {item_code(entry.customer) for entry in found}
+        rows = [row for row in ledger if row.left > 0 and item_code(row.part) in keys]
+        if order_pos:                                   # 공장 주문번호가 PO누적의 PO 와 맞으면 그 PO 만 쓴다(다른 PO 로 돌리지 않음)
+            rows_here = [row for row in rows if row.po_no in order_pos]
+            if not rows_here:
+                others = ', '.join(dict.fromkeys(r.po_no for r in rows)) or '없음'
+                raise FactoryDocError(f"공장 주문번호 {shipment.factory_order} 는 PO {', '.join(sorted(order_pos))} 의 것인데 그 PO 에는 "
+                                      f"공장 품목코드 {code} 의 남은 수량이 없습니다. 다른 PO({others})로 돌리지 않고 만들지 않았습니다")
+            rows = rows_here
+        pos = list(dict.fromkeys(row.po_no for row in rows))
+        if not pos:
+            raise FactoryDocError(f"공장 품목코드 {code} 에 맞는 PO 가 없습니다(PO누적에 남은 수량이 있는 줄이 없음)")
+        if len(pos) > 1:
+            raise FactoryDocError(f"공장 품목코드 {code} 에 맞는 PO 가 둘 이상입니다: {', '.join(pos)}. "
+                                  "어느 PO 인지 알 수 없어 만들지 않았습니다")
+        if len(rows) > 1:
+            raise FactoryDocError(f"PO {pos[0]} 에 공장 품목코드 {code} 에 맞는 줄이 둘 이상입니다. 대표에게 알려 주세요")
+        hits.append(_Hit(rows[0], qty))
+    return hits
+
+
+def _combine(items: list[tuple[Shipment, list[_Hit]]]) -> tuple[list[CustomerShipment], dict[str, str]]:
+    """같은 PO 끼리 합친다. 둘째 값은 PO 번호 → 만들 수 없는 이유(남은 수량 초과 · 10줄 초과)."""
+    by_po: dict[str, CustomerShipment] = {}
+    sums: dict[tuple[str, int], Decimal] = {}
+    left: dict[tuple[str, int], LedgerRow] = {}
+    for shipment, hits in items:
+        for hit in hits:
+            row = hit.row
+            plan = by_po.setdefault(row.po_no, CustomerShipment(row.po_no, {}, []))
+            plan.quantities[row.part] = exact(lambda: plan.quantities.get(row.part, Decimal(0)) + hit.qty)
+            if shipment not in plan.shipments:
+                plan.shipments.append(shipment)
+            key = (row.po_no, row.line)
+            sums[key] = exact(lambda: sums.get(key, Decimal(0)) + hit.qty)
+            left[key] = row
+    errors: dict[str, str] = {}
+    for key, qty in sums.items():
+        row = left[key]
+        if qty > row.left:
+            errors.setdefault(row.po_no, f"PO {row.po_no} 의 {row.part}: 이번 출하 {_show(qty)} 가 남은 수량 {_show(row.left)} 보다 많습니다")
+    for po_no, plan in by_po.items():
+        if len(plan.quantities) > MAX_LINES:
+            errors.setdefault(po_no, f"PO {po_no} 는 품목이 {len(plan.quantities)}줄인데 CI · DN 양식은 {MAX_LINES}줄까지입니다")
+    return list(by_po.values()), errors
+
+
+def plan_customer_docs(shipments: list[Shipment], factory: dict[str, FactoryCode], ledger: list[LedgerRow]) -> list[CustomerShipment]:
+    """공장 품목코드 → 고객 품목코드(공장코드표를 거꾸로) → PO. 같은 PO 끼리 합친다. 만들 수 없으면 FactoryDocError(이유)."""
+    plans, errors = _combine([(s, _resolve(s, factory, ledger)) for s in shipments])
+    if errors:
+        raise FactoryDocError(next(iter(errors.values())))
+    return plans
+
+
+# ---- 공장서류기록 ----
+def _upgrade_header(path: Path) -> None:
+    """옛 공장서류기록(회차 칸 없음)이면 머리글을 지금 칸으로 바꿔 다시 쓴다(옛 줄의 새 칸은 빈 글자)."""
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader, [])
+        if header == FACTORY_COLUMNS:
+            return
+        body = [dict(zip(header, row)) for row in reader if row]
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(FACTORY_COLUMNS)
+    for row in body:
+        writer.writerow([row.get(col, "") or "" for col in FACTORY_COLUMNS])
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_bytes(b"\xef\xbb\xbf" + buffer.getvalue().encode("utf-8"))
+    os.replace(temp, path)
+
+
+def append_record(data: Path, row: dict) -> None:
+    path = Path(data) / FACTORY_RECORD
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    new = not path.exists() or path.stat().st_size == 0
+    if not new:
+        _upgrade_header(path)
+    if new:
+        writer.writerow(FACTORY_COLUMNS)
+    writer.writerow([str(row.get(col, "") or "").replace("\r", " ").replace("\n", " ") for col in FACTORY_COLUMNS])
+    with open(path, "ab") as f:
+        f.write((b"\xef\xbb\xbf" if new else b"") + buffer.getvalue().encode("utf-8"))
+
+
+def read_records(data: Path) -> list[dict]:
+    path = Path(data) / FACTORY_RECORD
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def latest_records(data: Path) -> dict[str, dict]:
+    latest: dict[str, dict] = {}
+    for row in read_records(data):
+        latest[row.get("원본지문", "")] = row
+    return latest
+
+
+def _rounds(text: str) -> list[tuple[str, int]]:
+    """회차 칸 「PO-1:1, PO-2:3」 → [(PO번호, 회차)]."""
+    out = []
+    for part in (text or "").split(","):
+        po_no, sep, round_no = part.strip().rpartition(":")
+        if sep and po_no and round_no.isdigit():
+            out.append((po_no, int(round_no)))
+    return out
+
+
+def reopen_round(data: Path, now: datetime, po_no: str, round_no: int,
+                 remaining: set[tuple[str, int]]) -> tuple[list[str], list[str]]:
+    """cidn-cancel 이 지운 회차를 만든 공장 서류를 「다시 처리」로 되돌린다(factory-pending 에 다시 나오고 다시 넣으면 다시 만든다).
+
+    서류가 다른 PO 의 남아 있는 회차도 만들었으면 되돌리지 않는다(다시 넣으면 그 PO 것까지 두 번 만들게 된다).
+    돌려주는 것: (되돌린 서류 이름들, 되돌리지 못한 이유 글들).
+    """
+    reopened, kept = [], []
+    for rec in latest_records(data).values():
+        entries = _rounds(rec.get("회차", ""))
+        if rec.get("상태") != DONE_STATE or (po_no, round_no) not in entries:
+            continue
+        others = [f"PO {p} {r}회차" for p, r in entries if (p, r) != (po_no, round_no) and (p, r) in remaining]
+        name = f"{rec.get('종류', '')} {rec.get('번호', '')} ({rec.get('원본파일', '')})".strip()
+        if others:
+            kept.append(f"공장 서류 {name} 는 {', '.join(others)} 도 만들어 다시 처리 상태로 되돌리지 않았습니다. "
+                        f"PO {po_no} 는 「CI DN 만들어 줘」(cidn)로 손으로 만드세요")
+            continue
+        append_record(data, {"처리일시": _stamp(now), "원본파일": rec.get("원본파일", ""), "원본지문": rec.get("원본지문", ""),
+                             "종류": rec.get("종류", ""), "번호": rec.get("번호", ""), "상태": REOPEN, "PO번호": po_no,
+                             "사유": f"PO {po_no} 의 {round_no}회차 CI · DN 을 취소해 다시 처리할 수 있게 되돌렸습니다"})
+        reopened.append(name)
+    return reopened, kept
+
+
+def mark_by_hand(repo: Path, paths: list[Path], now: datetime, note: str = "") -> tuple[list[str], list[str]]:
+    """factory-done: 고객 CI · DN 을 손으로(cidn) 만든 공장 서류를 「손으로 처리함」으로 기록한다(대기 목록에서 빠지고 다시 쓰지 않음).
+
+    paths 는 공장 서류 추출 JSON 이나 Factory CIDN 의 PDF. 돌려주는 것: (기록한 서류, 건너뛴 서류와 이유).
+    """
+    data = data_folder(repo)
+    if is_locked(data / FACTORY_RECORD):
+        raise FactoryDocError(f"{FACTORY_RECORD} 가 엑셀에 열려 있습니다. 닫고 다시 하세요")
+    latest = latest_records(data)
+    done, skipped = [], []
+    for given in paths:
+        path = Path(given)
+        if not path.is_file() and (data / FACTORY_IN / path.name).is_file():
+            path = data / FACTORY_IN / path.name
+        if not path.is_file():
+            skipped.append(f"{given}: 파일이 없습니다")
+            continue
+        if path.suffix.lower() == ".pdf":
+            source, print_ = path.name, fingerprint(path)
+            found = _find_extraction(data, source, print_)
+            kind = number = ""
+            if found is not None:
+                kind, number = _raw_field(found, "종류"), _raw_number(found)
+            old = latest.get(print_, {})
+            kind, number = kind or old.get("종류", ""), number or old.get("번호", "")
+        else:
+            source, print_ = _raw_field(path, "원본파일"), _raw_field(path, "원본지문")
+            kind, number = _raw_field(path, "종류"), _raw_number(path)
+            if len(print_) != 64 or any(c not in "0123456789abcdef" for c in print_):
+                skipped.append(f"{path.name}: 원본지문을 알 수 없어 기록하지 않았습니다(PDF 파일을 대신 주세요)")
+                continue
+        state = latest.get(print_, {}).get("상태", "")
+        if state in FINISHED:
+            skipped.append(f"{source}: 이미 「{state}」로 기록된 서류입니다")
+            continue
+        append_record(data, {"처리일시": _stamp(now), "원본파일": source, "원본지문": print_, "종류": kind if kind in KINDS else "",
+                             "번호": number, "상태": HAND, "사유": note or "고객 CI · DN 을 손으로(cidn) 만들었습니다"})
+        latest[print_] = {"상태": HAND}
+        done.append(f"{kind} {number} ({source})".strip())
+        drop_reading(data, print_)
+    return done, skipped
+
+
+def pending_factory(data: Path) -> list[Pending]:
+    """Factory CIDN 폴더(하위 폴더 제외)의 PDF 중 공장서류기록에 「만듦」 · 「손으로 처리함」이 아닌 것. 같은 지문은 하나만."""
+    folder = Path(data) / FACTORY_IN
+    if not folder.is_dir():
+        return []
+    latest = latest_records(data)
+    found, seen = [], set()
+    for path in sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"):
+        print_ = fingerprint(path)
+        if print_ in seen:
+            continue
+        seen.add(print_)
+        state = latest.get(print_, {}).get("상태", "")
+        if state not in FINISHED:
+            found.append(Pending(path, print_, state))
+    return found
+
+
+def _stamp(now: datetime) -> str:
+    return now.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---- factory-apply ----
+@dataclass
+class MadePo:
+    po_no: str
+    xlsx: str
+    pdf: str
+    round_no: int
+    left: dict[str, Decimal]          # 이번 출하 뒤 남은 수량(품목코드 → 수량)
+    notes: list[str] = field(default_factory=list)
+    pl_xlsx: str = ""                 # 고객 PL 파일(만들었을 때만)
+    pl_pdf: str = ""
+    pl_only: bool = False             # CI · DN 은 앞서 만들었고 이번에는 PL 만 만들었다
+
+
+@dataclass
+class FactoryResult:
+    made: list[MadePo] = field(default_factory=list)
+    checks: list[tuple[str, str]] = field(default_factory=list)    # (무엇, 이유)
+    skipped: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    used: list[str] = field(default_factory=list)                  # 「만듦」으로 기록한 서류의 지문
+
+    @property
+    def state(self) -> str:
+        if self.made and self.checks:
+            return "일부만 만듦"
+        if self.made:
+            return DONE_STATE
+        if self.checks:
+            return CHECK
+        return "건너뜀"
+
+
+def _raw_field(path: Path, key: str) -> str:
+    """읽기에 실패한 추출 JSON 에서 칸 하나만 느슨하게 꺼낸다(못 꺼내면 빈 글자)."""
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8-sig")).get(key, "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _raw_number(path: Path) -> str:
+    return _raw_field(path, "번호")
+
+
+def old_pl_note(number: str, missing) -> str:
+    """옛 모양 공장 PL 추출 파일로 고객 PL 을 만들었을 때의 알림."""
+    return (f"공장 PL {number} 의 추출 파일에 {' · '.join(missing)} 칸이 없어(옛 모양) 고객 PL 의 그 칸이 비었습니다. "
+            "「CI DN 취소해 줘」 뒤 「공장 CI 왔어」로 PDF 를 처음부터 다시 읽혀 만드세요")
+
+
+def _pl_parts(docs: list[FactoryDoc]) -> tuple[list[Package], "Totals | None"]:
+    """PL 서류들의 짐과 합계(합계가 여럿이면 더함)."""
+    packages = [p for d in docs if d.kind == "PL" for p in d.packages]
+    pl_totals = [d.totals for d in docs if d.kind == "PL" and d.totals is not None]
+    if not pl_totals:
+        return packages, None
+    return packages, Totals(sum(t.count for t in pl_totals), exact(lambda: sum((t.volume for t in pl_totals), Decimal(0))),
+                            exact(lambda: sum((t.net for t in pl_totals), Decimal(0))),
+                            exact(lambda: sum((t.gross for t in pl_totals), Decimal(0))))
+
+
+def _differs_from_made(data: Path, latest: dict[str, dict], dn: FactoryDoc) -> list[str]:
+    """이미 만든 번호에 늦게 온 DN: 앞서 그 번호로 만든 공장 CI 의 수량(추출 JSON 에서)과 DN 출하 수량이 다른 품목들.
+
+    앞서 만든 CI 를 찾지 못하면(추출 파일이 없거나 DN 으로 만들었으면) 빈 목록 — 견줄 것이 없다.
+    """
+    olds: list[FactoryDoc] = []
+    for rec in latest.values():
+        if rec.get("상태") not in FINISHED or rec.get("종류") != "CI" or _key(rec.get("번호", "")) != _key(dn.number):
+            continue
+        try:
+            found = _find_extraction(data, rec.get("원본파일", ""), rec.get("원본지문", ""))
+            old = load_factory_doc(found) if found is not None else None
+        except (OSError, ValueError, FactoryDocError):
+            old = None
+        if old is not None and old.kind == "CI" and old.fingerprint not in {o.fingerprint for o in olds}:
+            olds.append(old)
+    if not olds:
+        return []
+    cis, dns = _sum_lines(olds, "CI"), _sum_lines([dn], "DN")
+    out = []
+    for key in {**cis, **dns}:
+        ci_qty, dn_qty = cis.get(key, ("", Decimal(0)))[1], dns.get(key, ("", Decimal(0)))[1]
+        if ci_qty != dn_qty:
+            out.append(f"{(cis.get(key) or dns.get(key))[0]} CI {_show(ci_qty)} · DN 출하 {_show(dn_qty)}")
+    return out
+
+
+def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> FactoryResult:
+    """이번에 들어온 공장 서류 추출 JSON 모두로 고객 CI · DN 을 만들고 PO누적을 고친다."""
+    data = data_folder(repo)
+    locked = [name for name, path in ((ACCUM_FILE, ledger_path(data)), (SHIP_FILE, data / SHIP_FILE),
+                                      (FACTORY_RECORD, data / FACTORY_RECORD)) if is_locked(path)]
+    if locked:
+        raise FactoryDocError(f"엑셀에 열려 있어 아무것도 바꾸지 않았습니다: {', '.join(locked)}. 닫고 다시 하세요")
+    result = FactoryResult()
+    latest = latest_records(data)
+
+    def record(doc: FactoryDoc, state: str, po_no: str = "", reason: str = "", rounds: str = "") -> None:
+        append_record(data, {"처리일시": _stamp(now), "원본파일": doc.source, "원본지문": doc.fingerprint, "종류": doc.kind,
+                             "번호": doc.number, "상태": state, "PO번호": po_no, "사유": reason, "회차": rounds})
+
+    def check(docs: list[FactoryDoc], reason: str) -> None:
+        for doc in docs:
+            record(doc, CHECK, reason=reason)
+        result.checks.append((", ".join(dict.fromkeys(f"{d.kind} {d.number}" for d in docs)), reason))
+
+    docs: list[FactoryDoc] = []
+    seen: set[str] = set()
+    bad_numbers: set[str] = set()      # 서류 하나라도 읽지 못한 번호
+    unknown_bad = False                # 번호도 알 수 없는 읽기 실패가 있음
+    pl_failed: set[str] = set()        # 공장 PL 만 읽지 못한 번호(고객 CI · DN 은 막지 않는다)
+    pl_note = "고객 PL 은 만들지 않았습니다(같은 번호의 고객 CI · DN 은 따로 만듭니다). 고친 뒤 이 PL 을 다시 넣으면 PL 만 만듭니다"
+    for path in extraction_paths:
+        number, kind = _raw_number(Path(path)), _raw_field(Path(path), "종류")
+        try:
+            doc = load_factory_doc(Path(path))
+        except FactoryDocUnreadable as e:
+            reason = str(e) + (f". {pl_note}" if kind == "PL" else "")
+            append_record(data, {"처리일시": _stamp(now), "원본파일": e.source, "원본지문": e.fingerprint,
+                                 "종류": kind if kind in KINDS else "", "번호": number, "상태": CHECK, "사유": reason})
+            result.checks.append((e.source, reason))
+            if kind == "PL":
+                pl_failed.add(_key(number))
+            elif number:
+                bad_numbers.add(_key(number))
+            else:
+                unknown_bad = True
+            continue
+        except FactoryDocError as e:
+            reason = str(e) + (f". {pl_note}" if kind == "PL" else "")
+            result.checks.append((_raw_field(Path(path), "원본파일") or Path(path).name, reason))   # 지문을 믿을 수 없어 기록하지 않는다
+            if kind == "PL":
+                pl_failed.add(_key(number))
+            elif number:
+                bad_numbers.add(_key(number))
+            else:
+                unknown_bad = True
+            continue
+        if doc.fingerprint in seen:
+            continue
+        seen.add(doc.fingerprint)
+        if latest.get(doc.fingerprint, {}).get("상태") in FINISHED:
+            result.skipped.append(f"{doc.kind} {doc.number} ({doc.source})")
+            continue
+        docs.append(doc)
+
+    # 고객 CI · DN 을 이미 만든 번호: 공장 서류로 만든 것(PO번호가 적힌 「만듦」)과 손으로 만든 것(「손으로 처리함」)
+    made_numbers = {_key(row.get("번호", "")) for row in latest.values() if row.get("번호") and
+                    ((row.get("상태") == DONE_STATE and row.get("PO번호")) or row.get("상태") == HAND)}
+    new_kinds: dict[str, set[str]] = {}
+    for doc in docs:
+        new_kinds.setdefault(_key(doc.number), set()).add(doc.kind)
+    pl_only: dict[str, list[FactoryDoc]] = {}     # CI · DN 을 이미 만든 번호에 PL 만 새로 들어온 것
+    kept: list[FactoryDoc] = []
+    for doc in docs:
+        if unknown_bad:
+            check([doc], "번호를 알 수 없는 서류를 읽지 못해 이번에는 아무것도 만들지 않았습니다. 그 서류를 고친 뒤 이번 서류를 모두 함께 다시 하세요")
+        elif _key(doc.number) in bad_numbers:
+            check([doc], f"번호 {doc.number} 의 다른 서류를 읽지 못해 이 번호는 만들지 않았습니다. 고친 뒤 같은 번호 서류를 모두 함께 다시 하세요")
+        elif _key(doc.number) in made_numbers and new_kinds[_key(doc.number)] == {"PL"}:
+            pl_only.setdefault(_key(doc.number), []).append(doc)
+        elif _key(doc.number) in made_numbers:
+            reason = f"번호 {doc.number} 는 이미 고객 CI · DN 을 만들었습니다. 이 서류로는 다시 만들지 않았습니다"
+            different = _differs_from_made(data, latest, doc) if doc.kind == "DN" else []
+            if different:     # 앞서 만든 CI 와 수량이 다르면 사람이 봐야 한다. 대기 목록에 남긴다
+                reason += (". 앞서 만든 공장 CI 의 수량과 이 DN 의 출하 수량이 다릅니다: " + "; ".join(different)
+                           + ". 고객 CI · DN 이 맞는지 확인하세요(맞으면 factory-done 으로 이 DN 을 「손으로 처리함」 기록)")
+                record(doc, CHECK, reason=reason)
+            else:
+                record(doc, DONE_STATE, reason=reason)     # 기록해 두어 대기 목록에 계속 나오지 않게 한다
+            result.checks.append((f"{doc.kind} {doc.number}", reason))
+        else:
+            kept.append(doc)
+    docs = kept
+
+    factory = load_factory(data / FACTORY_FILE)
+    ledger = read_ledger(data)
+
+    def pl_alone(group: list[FactoryDoc]) -> None:
+        """CI · DN 은 앞서 만든 번호의 PL 만 들어왔을 때: 고객 PL 만 만든다(CI · DN · PO누적은 그대로)."""
+        number, key = group[0].number, _key(group[0].number)
+        mine = [r for r in latest.values() if r.get("상태") == DONE_STATE and _key(r.get("번호", "")) == key and r.get("종류") in ("CI", "DN")]
+        pos = list(dict.fromkeys(p.strip() for r in mine for p in r.get("PO번호", "").split(",") if p.strip()))
+        if len(pos) != 1:
+            check(group, f"번호 {number} 의 고객 CI · DN 이 어느 PO 로 만들어졌는지 하나로 정할 수 없어 고객 PL 을 만들지 않았습니다")
+            return
+        po_no = pos[0]
+        round_no = shipped_so_far(data, po_no)[1]
+        if round_no < 1:
+            check(group, f"PO {po_no} 의 출하기록이 없어 어느 회차의 PL 인지 알 수 없습니다. 고객 PL 을 만들지 않았습니다")
+            return
+        olds: list[FactoryDoc] = []
+        for r in mine:                                   # 앞서 만든 CI · DN 서류에서 품목을 알아낸다(못 찾으면 품목 칸은 빈 글자)
+            try:
+                found = _find_extraction(data, r.get("원본파일", ""), r.get("원본지문", ""))
+                old = load_factory_doc(found) if found is not None else None
+            except (OSError, ValueError, FactoryDocError):
+                old = None
+            if old is not None and old.fingerprint not in {o.fingerprint for o in olds}:
+                olds.append(old)
+        try:
+            base = group_number(olds) if olds else None
+        except FactoryDocError:
+            base = None
+        packages, totals = _pl_parts(group)
+        if not packages:
+            check(group, f"번호 {number} 의 PL 에 짐 정보가 없어 고객 PL 을 만들지 않았습니다")
+            return
+        ship_from = next((d.ship_from for d in group if d.ship_from), "")
+        shipment = Shipment(number, base.factory_order if base else "", base.lines if base else {}, packages, totals,
+                            base.date if base else "", ship_from)
+        try:
+            pls = make_pl(Path(repo), CustomerShipment(po_no, {}, [shipment]), factory, round_no)
+            xlsx, pdf = pls[0]
+        except Exception as e:      # PL 은 덤이라 어떤 실패도 CI · DN 기록을 막지 않는다
+            check(group, f"고객 PL 을 만들지 못했습니다: {e}")
+            return
+        for doc in group:
+            record(doc, DONE_STATE, po_no, "CI · DN 은 앞서 만들었고 고객 PL 만 만들었습니다", f"{po_no}:{round_no}")
+            result.used.append(doc.fingerprint)
+        missing = tuple(dict.fromkeys(k for d in group for k in d.missing))
+        notes = [old_pl_note(number, missing)] if missing else []
+        result.made.append(MadePo(po_no, "", "", round_no, {}, notes, xlsx.name, pdf.name, True))
+
+    for group in pl_only.values():
+        pl_alone(group)
+    work: list[tuple[Shipment, list[FactoryDoc], list[_Hit]]] = []
+    for group in docs_by_number(docs).values():
+        try:
+            shipment = group_number(group)
+            work.append((shipment, group, _resolve(shipment, factory, ledger)))
+        except FactoryDocError as e:
+            check(group, str(e))
+    while work:                                       # 합쳐 보면 남은 수량 · 10줄을 넘는 PO 는 그 PO 에 걸친 출하를 모두 뺀다
+        plans, errors = _combine([(s, h) for s, _, h in work])
+        if not errors:
+            break
+        keep = []
+        for shipment, group, hits in work:
+            bad = [errors[hit.row.po_no] for hit in hits if hit.row.po_no in errors]
+            if bad:
+                check(group, bad[0])
+            else:
+                keep.append((shipment, group, hits))
+        work = keep
+    else:
+        plans = []
+
+    has_pl = {id(s): any(d.kind == "PL" for d in g) for s, g, _ in work}
+    po_count: dict[int, int] = {}
+    for plan in plans:
+        for s in plan.shipments:
+            po_count[id(s)] = po_count.get(id(s), 0) + 1
+    pl_problem: dict[int, str] = {}                  # 공장 PL 이 있는데 고객 PL 을 못 만든 출하 → 이유
+    made_by: dict[int, list[str]] = {id(s): [] for s, _, _ in work}
+    rounds_by: dict[int, list[str]] = {id(s): [] for s, _, _ in work}     # 이 출하로 만든 「PO번호:회차」
+    failed_by: dict[int, list[str]] = {id(s): [] for s, _, _ in work}
+    for plan in plans:
+        try:
+            made = make_cidn(Path(repo), plan.po_no, plan.quantities, now, sync_ledger=False)
+        except CidnError as e:
+            for shipment in plan.shipments:
+                failed_by[id(shipment)].append(f"PO {plan.po_no}: {e}")
+            result.checks.append((f"PO {plan.po_no} (공장 번호 {', '.join(s.number for s in plan.shipments)})", str(e)))
+            continue
+        for shipment in plan.shipments:
+            made_by[id(shipment)].append(plan.po_no)
+            rounds_by[id(shipment)].append(f"{plan.po_no}:{made.round_no}")
+        days = [s.date for s in plan.shipments if s.date]
+        orders = [s.factory_order for s in plan.shipments if s.factory_order]
+
+        def touch(row: LedgerRow, quantities=plan.quantities, days=days, orders=orders) -> None:
+            if row.part in quantities:                 # 이번 출하 품목: 마지막 출하 = 공장 DN 날짜, 공장 주문번호
+                if days:
+                    row.last_ship = max(days)
+                if orders:
+                    row.factory_order = orders[-1]
+
+        entry = MadePo(plan.po_no, made.xlsx.name, made.pdf.name, made.round_no, {}, list(made.notes))
+        try:      # 출하 · 남은 수량 · 상태는 출하기록(정본)대로 다시 계산한다
+            rows = resync_po(data, now, plan.po_no, touch=touch)
+            entry.left = {row.part: row.left for row in rows if row.left > 0}
+        except Exception as e:
+            entry.notes.append(f"고객 CI · DN 은 만들었지만 {ACCUM_FILE} 를 고치지 못했습니다({e}). {sync_hint(plan.po_no)}"
+                               " 마지막 출하 · 공장 주문번호 칸은 비어 있을 수 있습니다")
+        with_pl = [s for s in plan.shipments if has_pl.get(id(s))]
+        usable = []
+        for s in with_pl:
+            if po_count[id(s)] > 1:
+                pl_problem[id(s)] = f"번호 {s.number} 는 PO 가 둘 이상이라 짐을 PO 별로 나눌 수 없어 고객 PL 을 만들지 않았습니다"
+            elif not s.packages:
+                pl_problem[id(s)] = f"번호 {s.number} 의 PL 에 짐 정보가 없어 고객 PL 을 만들지 않았습니다"
+            else:
+                usable.append(s)
+        if usable:
+            try:
+                pls = make_pl(Path(repo), CustomerShipment(plan.po_no, plan.quantities, usable), factory, made.round_no)
+                entry.pl_xlsx = ", ".join(x.name for x, _ in pls)
+                entry.pl_pdf = ", ".join(p.name for _, p in pls)
+                for s in usable:
+                    if s.old_pl:
+                        entry.notes.append(old_pl_note(s.number, s.old_pl))
+                skipped_pl = [s.number for s in plan.shipments if not has_pl.get(id(s))]
+                if skipped_pl:
+                    entry.notes.append(f"번호 {', '.join(skipped_pl)} 는 공장 PL 이 없어 고객 PL 에 넣지 않았습니다")
+            except Exception as e:      # PL 은 덤이라 어떤 실패도 CI · DN 기록을 막지 않는다
+                for s in usable:
+                    pl_problem[id(s)] = f"고객 PL 을 만들지 못했습니다: {e}"
+        for s in with_pl:
+            if id(s) in pl_problem:
+                entry.notes.append(pl_problem[id(s)] + ". 고객 CI · DN 은 만들었습니다. 고친 뒤 같은 PL 을 다시 넣으면 PL 만 만듭니다")
+        for s in plan.shipments:
+            if _key(s.number) in pl_failed:
+                entry.notes.append(f"번호 {s.number} 의 공장 PL 을 읽지 못해 고객 PL 은 만들지 않았습니다. 고객 CI · DN 은 만들었습니다. "
+                                   "고친 뒤 같은 PL 을 다시 넣으면 PL 만 만듭니다")
+        result.made.append(entry)
+
+    for shipment, group, _ in work:
+        made_pos, failed = made_by[id(shipment)], failed_by[id(shipment)]
+        if made_pos:
+            reason = ("고객 CI · DN 을 만들었습니다" + (f". 못 만든 것: {'; '.join(failed)} (cidn 명령으로 손으로 만드세요)" if failed else ""))
+            for doc in group:
+                if doc.kind == "PL" and id(shipment) in pl_problem:      # 고객 PL 을 못 만들었으면 그 PL 은 다시 넣을 수 있게 남긴다
+                    record(doc, CHECK, ", ".join(made_pos), pl_problem[id(shipment)])
+                    continue
+                record(doc, DONE_STATE, ", ".join(made_pos), reason, ", ".join(rounds_by[id(shipment)]))
+                result.used.append(doc.fingerprint)
+        else:
+            for doc in group:
+                record(doc, CHECK, reason="; ".join(failed))
+    for print_ in result.used:
+        drop_reading(data, print_)
+    return result

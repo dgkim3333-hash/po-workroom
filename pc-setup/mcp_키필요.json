@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "firecrawl": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "firecrawl-mcp@3.25.4"
+      ],
+      "env": {
+        "FIRECRAWL_API_KEY": "{firecrawl키}",
+        "FIRECRAWL_RETRY_MAX_ATTEMPTS": "5",
+        "FIRECRAWL_RETRY_INITIAL_DELAY": "2000",
+        "FIRECRAWL_RETRY_MAX_DELAY": "30000",
+        "FIRECRAWL_RETRY_BACKOFF_FACTOR": "3",
+        "FIRECRAWL_CREDIT_WARNING_THRESHOLD": "2000",
+        "FIRECRAWL_CREDIT_CRITICAL_THRESHOLD": "500"
+      }
+    },
+    "juso-eng": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "{저장소}",
+        "python",
+        "-m",
+        "workroom.juso_mcp"
+      ],
+      "env": {
+        "JUSO_KEY": "{주소키}",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

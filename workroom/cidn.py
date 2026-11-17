@@ -1,0 +1,562 @@
+"""고객용 CI(상업송장) · DN(납품서) 만들기.
+
+회사 CI · DN 양식(엑셀)의 입력 시트 「Customer PO」만 채우면 CI · DN 시트가 수식으로 채워진다. 그래서 이 프로그램은
+양식을 새로 그리지 않고, 데이터 폴더에 둔 양식을 복사해 엑셀로 열어 입력 칸만 채우고(로고 · 문구 · 인쇄 설정 그대로)
+CI · DN 두 쪽을 PDF 로 낸다. 품목 · 단가는 이미 처리한 PO 의 값이고, 수량은 이번에 출하한 수량이다.
+같은 PO 를 여러 번 나눠 출하하면 출하기록.csv 로 남은 수량을 지킨다. 금액 = 출하 수량 × PO 단가(반올림 없음).
+"""
+import csv
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import warnings
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+import openpyxl
+
+from workroom.backup import backup_copy
+from workroom.config import CIDN_OUT, OLD_OUT, data_folder, load_settings
+from workroom.customers import (
+    CUSTOMER_FILE, CustomerError, find_address, load_customers, plain_name, save_address, short_from_english, short_name,
+)
+from workroom.excel_out import is_locked
+from workroom.extraction import Extraction, Unreadable, load_extraction
+from workroom.juso import has_hangul, two_lines
+from workroom.markup import part_key
+from workroom.numbers import EXCEL_DIGITS, exact, significant_digits
+from workroom.po_ledger import ACCUM_FILE, ledger_path, resync_po
+from workroom.records import safe_name, success_by_po
+
+MAX_LINES = 10            # 양식의 품목 줄 수(CI 11줄 · DN 10줄 중 작은 쪽)
+SHIP_FILE = "출하기록.csv"
+SHIP_COLUMNS = ["일시", "PO번호", "회차", "파트넘버", "수량", "파일"]
+PO_SHEET, CI_SHEET, DN_SHEET, PARTNER_SHEET = "Customer PO", "CI", "DN", "Sheet1"
+OLD_PO_SHEET = "Customer PO (original)"   # 양식에 든 예전 주문(CI · DN 이 쓰지 않음). 고객에게 가는 엑셀에서 뺀다
+OUTSIDE_INPUT = "J1:Z60"                  # Customer PO 시트의 입력 칸(A~I) 밖. 양식에 남은 다른 품목을 지운다
+PO_FIRST_ROW, CI_FIRST_ROW, DN_FIRST_ROW = 9, 16, 15
+NO_ADDRESS = "(주소 확인 필요)"
+COUNTRY = "South Korea"
+SCRIPT = Path(__file__).with_name("cidn_fill.ps1")
+# 회사 양식에는 openpyxl 이 모르는 확장(데이터 유효성 등)이 있어 경고가 뜬다. 읽기만 하므로 조용히 한다
+warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
+RUN_LOG = "실행기록.txt"
+BOM = b"\xef\xbb\xbf"
+
+
+class CidnError(Exception):
+    """CI · DN 을 만들 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
+
+
+@dataclass
+class CidnLine:
+    no: int
+    part: str
+    desc: str
+    qty: Decimal
+    price: Decimal
+    amount: Decimal
+
+
+@dataclass
+class CidnPlan:
+    lines: list[CidnLine]
+    subtotal: Decimal
+    vat: Decimal
+    total: Decimal
+
+
+@dataclass
+class CidnResult:
+    xlsx: Path
+    pdf: Path
+    plan: CidnPlan
+    round_no: int
+    notes: list[str] = field(default_factory=list)
+
+
+def _show(value: Decimal) -> str:
+    return format(value, "f")
+
+
+def build_plan(ex: Extraction, shipped: dict[str, Decimal], quantities: dict[str, Decimal] | None,
+               vat_rate: Decimal) -> CidnPlan:
+    """이번 출하분의 줄과 합계. quantities 가 없으면 남은 수량 전부."""
+    by_key = {}
+    for line in ex.lines:
+        key = part_key(line.part)
+        if key in by_key:
+            raise CidnError(f"PO 에 품목코드 {line.part} 가 두 줄 있어 자동으로 나눌 수 없습니다. 대표에게 알려 주세요")
+        by_key[key] = line
+    wanted: dict[str, Decimal] = {}
+    if quantities is not None:
+        for code, qty in quantities.items():
+            key = part_key(code)
+            if key not in by_key:
+                raise CidnError(f"PO {ex.po_no} 에 품목코드 {code} 가 없습니다")
+            if qty <= 0:
+                raise CidnError(f"품목 {code} 의 출하 수량이 0 이하입니다")
+            wanted[key] = qty
+    lines = []
+    for key, line in by_key.items():
+        remaining = exact(lambda: line.qty - shipped.get(key, Decimal(0)))
+        if quantities is None:
+            qty = remaining
+            if qty <= 0:
+                continue
+        else:
+            if key not in wanted:
+                continue
+            qty = wanted[key]
+            if qty > remaining:
+                raise CidnError(f"품목 {line.part}: 이번 출하 {_show(qty)} 가 남은 수량 {_show(remaining)} 보다 많습니다"
+                                f"(PO 수량 {_show(line.qty)}, 이미 출하 {_show(shipped.get(key, Decimal(0)))})")
+        lines.append(CidnLine(len(lines) + 1, line.part, line.desc, qty, line.price, exact(lambda: qty * line.price)))
+    if not lines:
+        raise CidnError(f"PO {ex.po_no} 는 이미 모두 출하했습니다(출하기록 기준)")
+    if len(lines) > MAX_LINES:
+        raise CidnError(f"품목이 {len(lines)}줄인데 CI · DN 양식은 {MAX_LINES}줄까지입니다. 나눠서 만들거나 대표에게 알려 주세요")
+    subtotal = exact(lambda: sum((l.amount for l in lines), Decimal(0)))
+    vat = exact(lambda: subtotal * vat_rate / 100)
+    total = exact(lambda: subtotal + vat)
+    for value, where in [(subtotal, "공급가액"), (vat, "부가세"), (total, "합계")] + [(l.amount, f"{l.part} 금액") for l in lines]:
+        if significant_digits(value) > EXCEL_DIGITS:
+            raise CidnError(f"{where} 가 유효 {EXCEL_DIGITS}자리를 넘어 엑셀에 정확히 담을 수 없습니다")
+    return CidnPlan(lines, subtotal, vat, total)
+
+
+def fill_operations(plan: CidnPlan, po_no: str, address: str | None) -> list[dict]:
+    """엑셀에 시킬 일(지우기 → 칸 채우기 → 품목 줄 복사). 칸 위치는 회사 CI · DN 양식과 같다."""
+    n = len(plan.lines)
+    ops: list[dict] = [
+        {"op": "clear", "sheet": PO_SHEET, "range": "A9:I24"},
+        {"op": "clear", "sheet": CI_SHEET, "range": "B17:J26"},
+        {"op": "clear", "sheet": DN_SHEET, "range": "B16:J24"},
+    ]
+
+    def put(sheet, addr, kind, value):
+        ops.append({"op": "set", "sheet": sheet, "addr": addr, "kind": kind, "value": value})
+
+    put(PO_SHEET, "C2", "text", po_no)
+    for i, line in enumerate(plan.lines):
+        r = PO_FIRST_ROW + i
+        put(PO_SHEET, f"A{r}", "number", str(line.no))
+        put(PO_SHEET, f"B{r}", "text", line.part)
+        put(PO_SHEET, f"C{r}", "text", line.desc or "")
+        put(PO_SHEET, f"G{r}", "number", _show(line.qty))
+        put(PO_SHEET, f"H{r}", "number", _show(line.price))
+        put(PO_SHEET, f"I{r}", "formula", f"=G{r}*H{r}")
+    for addr, col in (("B16", "B"), ("D16", "C"), ("H16", "G"), ("I16", "H"), ("J16", "I")):
+        put(CI_SHEET, addr, "formula", f"='{PO_SHEET}'!{col}{PO_FIRST_ROW}")
+    for addr, col in (("B15", "B"), ("E15", "C"), ("J15", "G")):
+        put(DN_SHEET, addr, "formula", f"='{PO_SHEET}'!{col}{PO_FIRST_ROW}")
+    block = address or NO_ADDRESS
+    put(CI_SHEET, "G7", "plain", "\n" + block)
+    put(CI_SHEET, "G10", "plain", block)
+    put(DN_SHEET, "B6", "plain", block)
+    put(DN_SHEET, "G6", "plain", "\n\n\n" + block)
+    if n > 1:
+        ops.append({"op": "copy", "sheet": CI_SHEET, "from": "B16:J16", "to": f"B17:J{CI_FIRST_ROW + n - 1}"})
+        ops.append({"op": "copy", "sheet": DN_SHEET, "from": "B15:J15", "to": f"B16:J{DN_FIRST_ROW + n - 1}"})
+    # 양식에 남은 것이 고객에게 가지 않게(24.12): 입력 칸 밖의 다른 품목 · 다른 고객 이름 · 숨은 시트를 찾던 깨진 수식
+    ops.insert(3, {"op": "clear", "sheet": PO_SHEET, "range": OUTSIDE_INPUT})
+    parts = block.split("\n")
+    name = parts[0] if address else NO_ADDRESS
+    lines = [p for p in parts[1:] if p != COUNTRY] if address else []
+    put(PO_SHEET, "E2", "text", name)
+    put(PO_SHEET, "E3", "text", lines[0] if len(lines) > 0 else "")
+    put(PO_SHEET, "E4", "text", lines[1] if len(lines) > 1 else "")
+    # 고객에게 보내는 엑셀에서 고객 주소표(숨은 시트) · 예전 주문 시트와 끊어진 외부 링크를 뺀다
+    ops.append({"op": "delete_sheet", "sheet": PARTNER_SHEET})
+    ops.append({"op": "delete_sheet", "sheet": OLD_PO_SHEET})
+    ops.append({"op": "break_links"})
+    return ops
+
+
+def _block(name: str, line1: str, line2: str) -> str:
+    return "\n".join([part for part in (name, line1, line2) if part] + [COUNTRY])
+
+
+_COUNTRY_TAIL = re.compile(r"[,\s]*(republic of korea|south korea|korea)\.?\s*$", re.I)
+
+
+def _english_address(ex: Extraction) -> tuple[str, str, str, str, list[str]] | None:
+    """추출 JSON 의 영문 주소 → (영문 상호, 주소 1, 주소 2, 출처, 알림). 쓸 수 있는 영문 주소가 없으면 None(한글이면 알림만)."""
+    line1 = ex.extra.get("고객영문주소1", "").strip()
+    line2 = ex.extra.get("고객영문주소2", "").strip()
+    source = ex.extra.get("주소출처", "").strip() or "PO"
+    if not line1:
+        return None
+    if has_hangul(line1) or has_hangul(line2):
+        return "", "", "", source, ["추출한 영문 주소 칸에 한글이 들어 있어 쓰지 않았습니다"]
+    if line2:
+        line2 = _COUNTRY_TAIL.sub("", line2)
+    else:
+        line1, line2 = two_lines(_COUNTRY_TAIL.sub("", line1))
+    return ex.extra.get("고객영문명", "").strip(), line1, line2, source, []
+
+
+def planned_short(ex: Extraction) -> str | None:
+    """고객표에 맞는 줄이 없을 때 remember_address 가 새로 만들 줄의 약칭(설계 24.3). 저장할 영문 주소가 없으면 None.
+
+    T&C 묶음 · PO누적에 고객표와 같은 약칭이 들어가도록, 고객표에 저장하기 전에(PO 정리 앞부분에서) 부른다.
+    """
+    found = _english_address(ex)
+    if found is None or found[4]:
+        return None
+    return short_from_english(found[0]) or plain_name(ex.customer)
+
+
+def remember_address(data: Path, ex: Extraction) -> list[str]:
+    """고객표에 그 고객 주소가 없고 추출 JSON 에 영문 주소가 있으면 고객표에 저장하고 알림 글을 돌려준다(PO 정리 때 부른다).
+
+    저장하지 못해도(엑셀에 열려 있음 등) 실패로 하지 않고 알림만 돌려준다.
+    """
+    table = Path(data) / CUSTOMER_FILE
+    if find_address(table, ex.customer) is not None:
+        return []
+    found = _english_address(ex)
+    if found is None:
+        return []
+    name, line1, line2, source, warn = found
+    if warn:
+        return warn
+    try:
+        saved = save_address(table, ex.customer, name, line1, line2, f"자동 입력({source}), 확인 필요")
+    except CustomerError as e:
+        return [f"고객표에 주소를 저장하지 못했습니다: {e}. 고객표를 닫아 두면 다음에 저장합니다"]
+    return [f"고객표에 '{saved}' 의 주소를 저장했습니다(출처: {source}). "
+            "고객표의 주소를 확인하고, 맞으면 확인 칸을 지우세요"]
+
+
+def resolve_address(data: Path, template: Path, ex: Extraction) -> tuple[str | None, list[str]]:
+    """CI · DN 주소 칸에 넣을 글(상호 · 주소 두 줄 · 나라)과 알림.
+
+    순서: ① 고객표 ② PO 에서 읽은 영문 주소(추출 JSON, 주소변환 결과) → 고객표에 저장 ③ 없음.
+    양식의 숨은 주소표는 보지 않는다(고객표가 정본이고, 그 시트는 보내는 엑셀에서 빠진다). template 은 부르는 쪽 모양을 지키려고 받는다.
+    """
+    data = Path(data)
+    table = data / CUSTOMER_FILE
+    notes: list[str] = []
+    found = find_address(table, ex.customer)
+    if found is not None:
+        if found.note:
+            notes.append(f"고객표의 '{found.short}' 줄 확인 칸에 「{found.note}」가 적혀 있습니다. "
+                         "CI · DN 의 주소가 맞는지 보고, 맞으면 고객표의 그 칸을 지우세요")
+        return _block(found.name, found.line1, found.line2), notes
+
+    english = _english_address(ex)
+    if english is not None:
+        name, line1, line2, source, warn = english
+        notes.extend(remember_address(data, ex))
+        if not warn:
+            if not name and has_hangul(ex.customer):
+                notes.append("PO 에 영문 상호가 없어 상호 칸에 PO 의 고객 이름을 그대로 넣었습니다. 고객표의 영문 상호 칸을 고치세요")
+            return _block(name or ex.customer, line1, line2), notes
+        return None, notes
+
+    short = short_name(load_customers(table), ex.customer)
+    written = ex.extra.get("고객주소", "").strip()
+    notes.append(f"고객표에 '{short or ex.customer}' 의 주소가 없어 주소 칸에 「{NO_ADDRESS}」를 넣었습니다."
+                 + (f" PO 에 적힌 주소: {written}." if written else "")
+                 + " 고객표에 영문 상호와 주소를 적으면 다음부터 들어갑니다")
+    return None, notes
+
+
+def shipped_so_far(data: Path, po_no: str) -> tuple[dict[str, Decimal], int]:
+    """출하기록에서 그 PO 의 품목별 출하 수량 합과 마지막 회차."""
+    path = Path(data) / SHIP_FILE
+    shipped: dict[str, Decimal] = {}
+    rounds = 0
+    if not path.exists():
+        return shipped, rounds
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            if row.get("PO번호") != po_no:
+                continue
+            key = part_key(row.get("파트넘버", ""))
+            shipped[key] = exact(lambda: shipped.get(key, Decimal(0)) + Decimal(row.get("수량", "0")))
+            rounds = max(rounds, int(row.get("회차", "0") or 0))
+    return shipped, rounds
+
+
+def _append_shipments(data: Path, now: datetime, po_no: str, round_no: int, plan: CidnPlan, file_name: str) -> None:
+    path = Path(data) / SHIP_FILE
+    new = not path.exists() or path.stat().st_size == 0
+    import io
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    if new:
+        writer.writerow(SHIP_COLUMNS)
+    for line in plan.lines:
+        writer.writerow([now.strftime("%Y-%m-%d %H:%M:%S"), po_no, round_no, line.part, _show(line.qty), file_name])
+    with open(path, "ab") as f:
+        f.write((b"\xef\xbb\xbf" if new else b"") + buffer.getvalue().encode("utf-8"))
+
+
+def excel_available() -> bool:
+    """이 PC 에 엑셀(데스크톱 앱)과 PowerShell 이 있는가."""
+    if sys.platform != "win32" or shutil.which("powershell") is None:
+        return False
+    import winreg
+    try:
+        winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Excel.Application\CLSID"))
+        return True
+    except OSError:
+        return False
+
+
+def _find_extraction(data: Path, source: str, print_: str = "") -> Path | None:
+    """그 PDF 의 추출 JSON. 파일 이름이 아니라 안에 적힌 원본지문으로 찾는다(여럿이면 가장 나중 것).
+
+    지문으로 못 찾으면 옛 이름(<PDF 이름>.json)을 본다.
+    """
+    folder = Path(data) / "추출"
+    files = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() == ".json"]
+    if print_:
+        same = []
+        for path in files:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, dict) and raw.get("원본지문") == print_:
+                same.append(path)
+        if same:
+            return max(same, key=lambda path: path.stat().st_mtime)
+        return None
+    wanted = unicodedata.normalize("NFC", f"{source}.json")
+    for path in files:
+        if unicodedata.normalize("NFC", path.name) == wanted:
+            return path
+    return None
+
+
+def _close_enough(cell_value, expected: Decimal) -> bool:
+    if isinstance(cell_value, bool) or not isinstance(cell_value, (int, float)):
+        return False
+    got = Decimal(repr(cell_value)) if isinstance(cell_value, float) else Decimal(cell_value)
+    return abs(got - expected) <= abs(expected) * Decimal("1e-12")
+
+
+def _verify(xlsx: Path, po_no: str, plan: CidnPlan) -> list[str]:
+    """엑셀이 계산한 CI · DN 값이 프로그램이 계산한 값과 같은지."""
+    wb = openpyxl.load_workbook(xlsx, data_only=True)
+    try:
+        ci, dn = wb[CI_SHEET], wb[DN_SHEET]
+        problems = []
+        if ci["H3"].value != po_no:
+            problems.append("CI 의 PO번호")
+        for i, line in enumerate(plan.lines):
+            r, d = CI_FIRST_ROW + i, DN_FIRST_ROW + i
+            if str(ci.cell(r, 2).value) != line.part or str(dn.cell(d, 2).value) != line.part:
+                problems.append(f"{line.no}번째 줄 품목코드")
+            if not _close_enough(ci.cell(r, 8).value, line.qty) or not _close_enough(dn.cell(d, 10).value, line.qty):
+                problems.append(f"{line.no}번째 줄 수량")
+            if not _close_enough(ci.cell(r, 9).value, line.price) or not _close_enough(ci.cell(r, 10).value, line.amount):
+                problems.append(f"{line.no}번째 줄 단가 · 금액")
+        for addr, value, name in (("I29", plan.subtotal, "SubTotal"), ("I30", plan.vat, "VAT"), ("I31", plan.total, "Total")):
+            if not _close_enough(ci[addr].value, value):
+                problems.append(name)
+        return problems
+    finally:
+        wb.close()
+
+
+def load_po_extraction(data: Path, po_no: str, extraction: Path | None = None) -> Extraction:
+    """처리한 PO 의 추출 JSON 을 읽는다(처리기록 → 추출 파일). extraction 을 알고 있으면 그것을 쓴다."""
+    rows = success_by_po(data, po_no)
+    if not rows:
+        raise CidnError(f"PO번호 {po_no} 로 처리된 기록이 없습니다. 먼저 PO 정리를 하세요")
+    if extraction is None or not Path(extraction).is_file():
+        extraction = _find_extraction(data, rows[-1].get("원본파일", ""), rows[-1].get("원본지문", ""))
+    if extraction is None:
+        raise CidnError(f"PO {po_no} 의 추출 파일이 추출 폴더에 없습니다. 「PO번호 {po_no} 다시 처리해 줘」 뒤에 다시 하세요")
+    ex = load_extraction(extraction)
+    if isinstance(ex, Unreadable):
+        raise CidnError(f"PO {po_no} 의 추출 파일을 쓸 수 없습니다")
+    return ex
+
+
+def run_excel_job(job: dict) -> tuple[bool, str]:
+    """엑셀(PowerShell 스크립트)에 일을 시킨다. (성공 여부, 스크립트가 낸 글). 5분 안에 안 끝나면 (False, 안내 글)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        job_file = Path(tmp) / "job.json"
+        job_file.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        try:
+            done = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
+                                   "-Job", str(job_file)], capture_output=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return False, "엑셀이 5분 안에 끝나지 않았습니다"
+    return done.returncode == 0, (done.stdout or b"").decode("mbcs", "replace")
+
+
+def sync_hint(po_no: str) -> str:
+    return (f"{ACCUM_FILE} 를 닫은 뒤 `ledger-sync {po_no}` 를 실행하면 출하기록대로 다시 맞춥니다"
+            "(다음에 이 PO 의 CI · DN 을 만들거나 취소할 때도 저절로 맞춰집니다)")
+
+
+def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now: datetime,
+              extraction: Path | None = None, sync_ledger: bool = True) -> CidnResult:
+    """extraction: 방금 처리한 추출 JSON 을 알고 있으면 그것을 쓴다(없으면 추출 폴더에서 찾는다).
+
+    sync_ledger: 만든 뒤 PO누적의 출하 · 남은 수량을 출하기록대로 다시 맞춘다(factory-apply 는 스스로 맞추므로 끈다).
+    """
+    data = data_folder(repo)
+    if sync_ledger and is_locked(ledger_path(data)):
+        raise CidnError(f"{ACCUM_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 하세요(아무것도 만들지 않았습니다)")
+    settings = load_settings(data)
+    ex = load_po_extraction(data, po_no, extraction)
+    template = data / settings.cidn.template
+    if not template.is_file():
+        raise CidnError(f"CI · DN 양식이 없습니다: {template}. 회사 양식 엑셀을 이 이름으로 넣어 주세요")
+    if not excel_available():
+        raise CidnError("이 PC 에 엑셀이 없어 CI · DN 을 만들 수 없습니다")
+
+    shipped, rounds = shipped_so_far(data, po_no)
+    plan = build_plan(ex, shipped, quantities, settings.cidn.vat)
+    round_no = rounds + 1
+    base = settings.cidn.file_name.format(PO번호=safe_name(po_no))
+    stem = Path(base).stem + ("" if round_no == 1 else f"_{round_no}")
+    xlsx, pdf = data / CIDN_OUT / f"{stem}.xlsx", data / CIDN_OUT / f"{stem}.pdf"
+    existing = [p.name for p in (xlsx, pdf) if p.exists()]
+    if existing:
+        raise CidnError(f"같은 이름의 파일이 이미 있습니다: {', '.join(existing)}. 지우거나 옮긴 뒤 다시 하세요")
+    if is_locked(data / SHIP_FILE):
+        raise CidnError(f"{SHIP_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 하세요")
+
+    address, notes = resolve_address(data, template, ex)
+
+    (data / CIDN_OUT).mkdir(exist_ok=True)
+    shutil.copy2(template, xlsx)
+    job = {"xlsx": str(xlsx), "pdf": str(pdf), "pdf_sheets": [CI_SHEET, DN_SHEET],
+           "ops": fill_operations(plan, ex.po_no, address)}
+    ok, output = run_excel_job(job)
+    failed = not ok
+    detail = output.strip()[-300:]
+    cleared = [line.split(":", 1)[1].strip() for line in output.splitlines() if line.startswith("CLEARED:")]
+    circular = [line.split(":", 1)[1].strip() for line in output.splitlines() if line.startswith("CIRCULAR:")]
+    if cleared:
+        notes.append(f"양식의 인쇄 영역 밖에 남아 있던 순환 참조 칸({', '.join(cleared)})을 이 파일에서 지웠습니다"
+                     "(엑셀을 열 때 경고가 뜨던 원인). 양식 원본에서도 그 칸을 지우면 이 알림이 사라집니다")
+    if circular:
+        notes.append(f"양식의 문서 안에 순환 참조 칸({', '.join(circular)})이 있어 엑셀을 열 때 경고가 뜹니다. "
+                     "프로그램이 지우지 않았으니 양식에서 직접 고치세요")
+    problems = [] if failed else _verify(xlsx, ex.po_no, plan)
+    if failed or problems or not pdf.exists():
+        for path in (xlsx, pdf):
+            path.unlink(missing_ok=True)
+        if failed:
+            raise CidnError(f"엑셀로 양식을 채우지 못했습니다: {detail}")
+        raise CidnError("엑셀이 계산한 값이 프로그램 계산과 달라 파일을 지웠습니다(양식이 바뀌었을 수 있음): "
+                        + (", ".join(problems) or "PDF 가 만들어지지 않음"))
+    _append_shipments(data, now, ex.po_no, round_no, plan, xlsx.name)
+    with open(data / RUN_LOG, "ab") as f:
+        new = f.tell() == 0
+        f.write((b"\xef\xbb\xbf" if new else b"")
+                + f"{now:%Y-%m-%d %H:%M:%S} CIDN {ex.po_no} {round_no}회차 {xlsx.name}\r\n".encode("utf-8"))
+    if sync_ledger:
+        try:
+            resync_po(data, now, ex.po_no, refresh={part_key(line.part) for line in plan.lines})
+        except Exception as e:      # 서류와 출하기록은 이미 남았다. PO누적만 나중에 다시 맞추면 된다
+            notes.append(f"CI · DN 은 만들었지만 {ACCUM_FILE} 의 출하 · 남은 수량을 고치지 못했습니다({e}). {sync_hint(ex.po_no)}")
+    return CidnResult(xlsx, pdf, plan, round_no, notes)
+
+
+def _ship_rows(data: Path) -> list[dict]:
+    path = Path(data) / SHIP_FILE
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _files_of(data: Path, rows: list[dict]) -> list[Path]:
+    """출하기록 줄에 적힌 CI · DN 엑셀과 그 PDF."""
+    files: list[Path] = []
+    for row in rows:
+        name = row.get("파일", "")
+        if not name:
+            continue
+        for folder in (CIDN_OUT, OLD_OUT):   # 새 폴더 먼저, 옛 출력 폴더에 만든 옛 결과도 찾는다
+            for path in (Path(data) / folder / name, Path(data) / folder / (Path(name).stem + ".pdf")):
+                if path not in files and (folder == CIDN_OUT or path.exists()):
+                    files.append(path)
+        if name.startswith("CIDN_"):                  # 같은 회차의 고객 PL(PL_… 엑셀과 PDF)이 있으면 함께
+            for suffix in (".xlsx", ".pdf"):
+                pl = Path(data) / CIDN_OUT / ("PL_" + Path(name).stem[len("CIDN_"):] + suffix)
+                if pl.exists() and pl not in files:
+                    files.append(pl)
+    return files
+
+
+def has_shipments(data: Path, po_no: str) -> bool:
+    """출하기록에 그 PO 의 줄이 있는가(CI · DN 을 한 번이라도 만들고 취소하지 않았나)."""
+    return any(r.get("PO번호") == po_no for r in _ship_rows(data))
+
+
+def shipment_files(data: Path, po_no: str) -> list[Path]:
+    """그 PO 로 만든 CI · DN 파일들(출하기록 기준)."""
+    return _files_of(data, [r for r in _ship_rows(data) if r.get("PO번호") == po_no])
+
+
+def cancel_last_cidn(repo: Path, po_no: str, now: datetime) -> str:
+    """그 PO 의 마지막 회차 CI · DN 을 없던 일로 한다(파일을 지우고 출하기록에서 그 회차를 뺌). 주소를 고쳐 다시 만들 때 쓴다."""
+    data = data_folder(repo)
+    path = data / SHIP_FILE
+    rows = []
+    if path.exists():
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+    mine = [r for r in rows if r.get("PO번호") == po_no]
+    if not mine:
+        raise CidnError(f"PO번호 {po_no} 의 출하 기록이 없습니다")
+    last = max(int(r.get("회차", "0") or 0) for r in mine)
+    gone = [r for r in mine if int(r.get("회차", "0") or 0) == last]
+    files = set(_files_of(data, gone))
+    from workroom.factory_docs import FACTORY_RECORD, read_records, reopen_round     # factory_docs 가 이 모듈을 부르므로 여기서
+    tag = f"{po_no}:{last}"
+    for rec in read_records(data):                 # 이 회차를 만든 공장 PL 마다의 고객 PL(PL_<PO>_<번호>, 24.11)
+        if rec.get("종류") == "PL" and rec.get("번호") and tag in [t.strip() for t in rec.get("회차", "").split(",")]:
+            for suffix in (".xlsx", ".pdf"):
+                pl = data / CIDN_OUT / f"PL_{safe_name(po_no)}_{safe_name(rec['번호'])}{suffix}"
+                if pl.exists():
+                    files.add(pl)
+    locked = [p.name for p in list(files) + [path, ledger_path(data), data / FACTORY_RECORD] if is_locked(p)]
+    if locked:
+        raise CidnError(f"열려 있는 파일이 있어 취소하지 못했습니다: {', '.join(sorted(locked))}. 닫고 다시 하세요")
+    backup_copy(path, data / "백업", now)
+    import io
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(SHIP_COLUMNS)
+    for r in rows:
+        if r in gone:
+            continue
+        writer.writerow([r.get(col, "") for col in SHIP_COLUMNS])
+    path.write_bytes(BOM + buffer.getvalue().encode("utf-8"))
+    for file in files:
+        file.unlink(missing_ok=True)
+    with open(data / RUN_LOG, "ab") as f:
+        new = f.tell() == 0
+        f.write((BOM if new else b"") + f"{now:%Y-%m-%d %H:%M:%S} CIDN취소 {po_no} {last}회차\r\n".encode("utf-8"))
+    lines = [f"PO {po_no} 의 {last}회차 CI · DN 을 취소했습니다(파일을 지우고 출하기록에서 뺌, 출하기록 백업: 백업 폴더). "
+             "이제 다시 만들 수 있습니다"]
+    try:
+        if resync_po(data, now, po_no, refresh={part_key(r.get("파트넘버", "")) for r in gone}):
+            lines.append(f"{ACCUM_FILE} 의 출하 · 남은 수량도 출하기록대로 고쳤습니다")
+    except Exception as e:
+        lines.append(f"{ACCUM_FILE} 의 출하 · 남은 수량은 고치지 못했습니다({e}). {sync_hint(po_no)}")
+    remaining = {(r.get("PO번호", ""), int(r.get("회차", "0") or 0)) for r in rows if r not in gone}
+    reopened, kept = reopen_round(data, now, po_no, last, remaining)
+    if reopened:
+        lines.append(f"이 회차를 만든 공장 서류 {len(reopened)}개({', '.join(reopened)})를 다시 처리할 수 있게 되돌렸습니다. "
+                     "「공장 CI 왔어」로 다시 넣으면 고객 CI · DN(과 PL)을 다시 만듭니다")
+    lines.extend(kept)
+    return ". ".join(line.rstrip(".") for line in lines) + "."

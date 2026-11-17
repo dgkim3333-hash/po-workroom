@@ -1,0 +1,24 @@
+[project]
+name = "po-workroom"
+version = "0.1.0"
+description = "PO 작업실: Claude 가 PO PDF 를 읽고, 이 스크립트가 반올림 없이 마크업을 계산해 엑셀을 만든다"
+requires-python = ">=3.13"
+dependencies = [
+    "mcp>=2,<3",
+    "openpyxl>=3.1.5",
+    "pyyaml>=6.0.3",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "reportlab>=5.1.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-rf"
+pythonpath = ["."]
+
+[tool.uv]
+package = false

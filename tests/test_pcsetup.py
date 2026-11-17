@@ -1,0 +1,319 @@
+"""친구 PC 준비(pc-setup): Claude 설정 파일에 기본 MCP 서버를 더하고, 전역 지침을 놓는다."""
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from workroom import pcsetup
+from workroom.pcsetup import PcSetupError, Probe
+
+ROOT = Path(__file__).resolve().parent.parent
+KIT = ROOT / "pc-setup"
+NOW = datetime(2026, 11, 15, 9, 30, 0)
+SERVERS = {
+    "memory": {"command": "npx", "args": ["-y", "some-memory"]},
+    "word": {"command": "uvx", "args": ["w"], "env": {"MCP_AUTHOR": "{사용자}", "MCP_AUTHOR_INITIALS": "{사용자머리}"}},
+}
+
+
+def make_env(tmp_path):
+    local, roaming = tmp_path / "Local", tmp_path / "Roaming"
+    local.mkdir()
+    roaming.mkdir()
+    return {"LOCALAPPDATA": str(local), "APPDATA": str(roaming)}, local, roaming
+
+
+def probe(**overrides):
+    values = dict(running=lambda: False, reachable=lambda: True, clipboard=lambda text: True,
+                  which=lambda name: f"C:\\bin\\{name}.exe", user=lambda: "acme", excel=lambda: True,
+                  chrome=lambda: True)
+    values.update(overrides)
+    return Probe(**values)
+
+
+# ---- 설정 파일 찾기 ----
+
+def test_candidates_cover_three_install_kinds(tmp_path):
+    env, local, roaming = make_env(tmp_path)
+    a = local / "Claude-Data" / "claude_abc123" / "claude_desktop_config.json"
+    b = local / "Packages" / "Claude_abc123" / "LocalCache" / "Roaming" / "Claude" / "claude_desktop_config.json"
+    c = roaming / "Claude" / "claude_desktop_config.json"
+    for path in (a, b, c):
+        path.parent.mkdir(parents=True)
+        path.write_text("{}", encoding="utf-8")
+    assert set(pcsetup.config_candidates(env)) == {a, b, c}
+
+
+def test_pick_config_takes_the_most_recently_changed(tmp_path):
+    old, new, missing = tmp_path / "old.json", tmp_path / "new.json", tmp_path / "none.json"
+    old.write_text("{}", encoding="utf-8")
+    new.write_text("{}", encoding="utf-8")
+    os.utime(old, (1_000_000_000, 1_000_000_000))
+    os.utime(new, (1_700_000_000, 1_700_000_000))
+    assert pcsetup.pick_config([old, missing, new]) == new
+    assert pcsetup.pick_config([missing]) is None
+
+
+# ---- 서버 더하기 ----
+
+def test_merge_adds_new_servers_and_keeps_everything_else():
+    before = json.dumps({"preferences": {"메뉴": "켬"}, "mcpServers": {"mine": {"command": "x"}}}, ensure_ascii=False)
+    text, added, kept = pcsetup.merge_servers(before, SERVERS, user="acme")
+    after = json.loads(text)
+    assert added == ["memory", "word"] and kept == []
+    assert after["preferences"] == {"메뉴": "켬"}
+    assert after["mcpServers"]["mine"] == {"command": "x"}
+    assert after["mcpServers"]["memory"] == SERVERS["memory"]
+    assert "메뉴" in text                      # 한글을 \\u 로 바꾸지 않는다
+
+
+def test_merge_never_touches_a_server_that_already_exists():
+    before = json.dumps({"mcpServers": {"memory": {"command": "custom", "env": {"K": "secret"}}}})
+    text, added, kept = pcsetup.merge_servers(before, SERVERS, user="acme")
+    assert added == ["word"] and kept == ["memory"]
+    assert json.loads(text)["mcpServers"]["memory"] == {"command": "custom", "env": {"K": "secret"}}
+
+
+def test_merge_fills_in_the_user_name():
+    text, _, _ = pcsetup.merge_servers("{}", SERVERS, user="acme")
+    env = json.loads(text)["mcpServers"]["word"]["env"]
+    assert env == {"MCP_AUTHOR": "acme", "MCP_AUTHOR_INITIALS": "AC"}
+
+
+def test_merge_accepts_an_empty_file():
+    text, added, _ = pcsetup.merge_servers("", SERVERS, user="acme")
+    assert added == ["memory", "word"] and set(json.loads(text)["mcpServers"]) == {"memory", "word"}
+
+
+@pytest.mark.parametrize("broken", ["{ not json", "[1, 2]", '{"mcpServers": []}'])
+def test_merge_refuses_a_file_it_cannot_understand(broken):
+    with pytest.raises(PcSetupError):
+        pcsetup.merge_servers(broken, SERVERS, user="acme")
+
+
+def test_apply_backs_up_before_writing(tmp_path):
+    config = tmp_path / "claude_desktop_config.json"
+    original = b'{"mcpServers": {"mine": {"command": "x"}}}'
+    config.write_bytes(original)
+    added, kept, backup = pcsetup.apply_servers(config, SERVERS, NOW, user="acme")
+    assert added == ["memory", "word"]
+    assert backup == tmp_path / "claude_desktop_config.json.bak_20261115_093000"
+    assert backup.read_bytes() == original
+    assert set(json.loads(config.read_text(encoding="utf-8"))["mcpServers"]) == {"mine", "memory", "word"}
+
+
+def test_apply_changes_nothing_when_every_server_is_already_there(tmp_path):
+    config = tmp_path / "claude_desktop_config.json"
+    original = json.dumps({"mcpServers": {"memory": {}, "word": {}}}).encode()
+    config.write_bytes(original)
+    added, kept, backup = pcsetup.apply_servers(config, SERVERS, NOW, user="acme")
+    assert added == [] and kept == ["memory", "word"] and backup is None
+    assert config.read_bytes() == original and list(tmp_path.iterdir()) == [config]
+
+
+# ---- 앱이 켜져 있는지 ----
+
+def test_desktop_app_is_told_apart_from_the_command_line_tool():
+    store = r"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\claude.exe"
+    classic = r"C:\Users\acme\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe"
+    cli = r"C:\Users\acme\AppData\Local\Microsoft\WinGet\Links\claude.exe"
+    assert pcsetup.desktop_running([cli, store]) is True
+    assert pcsetup.desktop_running([classic]) is True
+    assert pcsetup.desktop_running([cli]) is False
+    assert pcsetup.desktop_running([]) is False
+    assert pcsetup.desktop_running([None]) is True      # 경로를 알 수 없으면 켜져 있다고 본다
+
+
+# ---- 전역 지침 ----
+
+def test_global_instructions_are_created_when_missing(tmp_path):
+    assert pcsetup.install_global_md(tmp_path, "지침\n") == "만듦"
+    assert (tmp_path / ".claude" / "CLAUDE.md").read_bytes() == "지침\n".encode("utf-8")
+
+
+def test_global_instructions_are_never_overwritten(tmp_path):
+    target = tmp_path / ".claude" / "CLAUDE.md"
+    target.parent.mkdir()
+    target.write_text("내가 쓴 것\n", encoding="utf-8")
+    assert pcsetup.install_global_md(tmp_path, "지침\n") == "따로 둠"
+    assert target.read_text(encoding="utf-8") == "내가 쓴 것\n"
+    assert (tmp_path / ".claude" / "CLAUDE_추천지침.md").read_text(encoding="utf-8") == "지침\n"
+    assert pcsetup.install_global_md(tmp_path, "내가 쓴 것\n") == "같음"
+
+
+# ---- 한 번에 ----
+
+def test_run_adds_servers_and_reports(tmp_path):
+    env, local, _ = make_env(tmp_path)
+    config = local / "Claude-Data" / "claude_abc" / "claude_desktop_config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text("{}", encoding="utf-8")
+    copied = []
+    lines = pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(clipboard=lambda text: copied.append(text) or True))
+    report = "\n".join(lines)
+    servers = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+    assert set(servers) == set(json.loads((KIT / "mcp_기본.json").read_text(encoding="utf-8"))["mcpServers"])
+    assert (tmp_path / "home" / ".claude" / "CLAUDE.md").exists()
+    assert copied and "반올림" in copied[0]
+    assert str(config) in report and "PC준비_안내.md" in report
+
+
+def test_run_leaves_the_config_alone_while_the_app_is_open(tmp_path):
+    env, local, _ = make_env(tmp_path)
+    config = local / "Claude-Data" / "claude_abc" / "claude_desktop_config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text("{}", encoding="utf-8")
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(running=lambda: True)))
+    assert config.read_text(encoding="utf-8") == "{}"
+    assert "종료" in report and "pc-setup" in report
+
+
+def test_run_skips_servers_when_the_package_site_is_blocked(tmp_path):
+    env, local, _ = make_env(tmp_path)
+    config = local / "Claude-Data" / "claude_abc" / "claude_desktop_config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text("{}", encoding="utf-8")
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(reachable=lambda: False)))
+    assert config.read_text(encoding="utf-8") == "{}"
+    assert "막혀" in report
+
+
+def test_run_explains_what_to_do_when_no_config_exists(tmp_path):
+    env, _, _ = make_env(tmp_path)
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe()))
+    assert "구성 편집" in report
+
+
+def test_run_reports_missing_programs(tmp_path):
+    env, _, _ = make_env(tmp_path)
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW,
+                                   probe(which=lambda name: None, excel=lambda: False, chrome=lambda: False)))
+    for word in ("Node.js", "uv", "엑셀", "크롬"):
+        assert word in report
+
+
+# ---- 꾸러미 파일 ----
+
+def test_kit_servers_need_no_keys():
+    servers = json.loads((KIT / "mcp_기본.json").read_text(encoding="utf-8"))["mcpServers"]
+    assert {"memory", "sequential-thinking", "hwp-read", "word", "playwright"} <= set(servers)
+    text = json.dumps(servers)
+    assert "<<" not in text and "KEY" not in text.upper()
+    for spec in servers.values():
+        assert spec["command"] in ("npx", "uvx")
+
+
+def test_kit_instructions_fit_the_job():
+    text = (KIT / "업무지침.md").read_text(encoding="utf-8")
+    for word in ("한국어", "반올림", "[확정]", "발주"):
+        assert word in text
+    assert "스킬 자동 생성" not in text      # 작업실 폴더의 .claude 를 고치지 않게
+
+
+def test_kit_guide_covers_every_manual_step():
+    text = (KIT / "PC준비_안내.md").read_text(encoding="utf-8")
+    for word in ("Claude 지침", "fcoeoabgfenejglbffodgkkbkcdhcgfn", "구성 편집", "항상 허용",
+                 "pc-setup", "커넥터", "확장 프로그램"):
+        assert word in text
+
+
+def test_cli_has_the_command():
+    from workroom.__main__ import _parser
+    assert _parser().parse_args(["pc-setup"]).command == "pc-setup"
+
+
+# ---- 키가 필요한 서버(firecrawl · 주소변환) ----
+
+KEYED = json.loads((KIT / "mcp_키필요.json").read_text(encoding="utf-8"))["mcpServers"]
+REPO_TEXT = r"C:\dev\po-workroom"
+
+
+def config_in(tmp_path, content="{}"):
+    env, local, _ = make_env(tmp_path)
+    config = local / "Claude-Data" / "claude_abc" / "claude_desktop_config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(content, encoding="utf-8")
+    return env, config
+
+
+def test_kit_keyed_servers():
+    assert set(KEYED) == {"firecrawl", "juso-eng"}
+    assert KEYED["firecrawl"]["args"] == ["-y", "firecrawl-mcp@3.25.4"]         # 교육 자료가 묶어 둔 버전
+    assert KEYED["firecrawl"]["env"]["FIRECRAWL_API_KEY"] == "{firecrawl키}"
+    assert KEYED["juso-eng"]["env"]["JUSO_KEY"] == "{주소키}"
+    assert "{저장소}" in KEYED["juso-eng"]["args"] and "workroom.juso_mcp" in KEYED["juso-eng"]["args"]
+
+
+def test_keyed_servers_are_added_with_their_keys(tmp_path):
+    env, config = config_in(tmp_path)
+    lines = pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(), keys={"firecrawl": "fc-abc123", "juso-eng": "JUSOKEY99"})
+    servers = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+    assert servers["firecrawl"]["env"]["FIRECRAWL_API_KEY"] == "fc-abc123"
+    assert servers["juso-eng"]["env"]["JUSO_KEY"] == "JUSOKEY99"
+    assert str(ROOT) in servers["juso-eng"]["args"]
+    report = "\n".join(lines)
+    assert "fc-abc123" not in report and "JUSOKEY99" not in report      # 키는 화면에 찍지 않는다
+    assert "firecrawl" in report and "juso-eng" in report
+
+
+def test_keyed_servers_are_skipped_without_a_key(tmp_path):
+    env, config = config_in(tmp_path)
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe()))
+    servers = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+    assert "firecrawl" not in servers and "juso-eng" not in servers
+    assert "키를 넣지 않아" in report
+
+
+def test_a_new_key_replaces_only_the_key(tmp_path):
+    before = {"mcpServers": {"firecrawl": {"command": "npx", "args": ["-y", "firecrawl-mcp@9.9.9"],
+                                           "env": {"FIRECRAWL_API_KEY": "fc-old", "MINE": "1"}}}}
+    env, config = config_in(tmp_path, json.dumps(before))
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(), keys={"firecrawl": "fc-new"}))
+    entry = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["firecrawl"]
+    assert entry["args"] == ["-y", "firecrawl-mcp@9.9.9"] and entry["env"] == {"FIRECRAWL_API_KEY": "fc-new", "MINE": "1"}
+    assert "키를 바꿨습니다" in report and list(config.parent.glob("*.bak_*"))
+
+
+def test_a_wrong_looking_firecrawl_key_is_not_stored(tmp_path):
+    env, config = config_in(tmp_path)
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(), keys={"firecrawl": "hello"}))
+    assert "firecrawl" not in json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+    assert "fc-" in report
+
+
+def test_key_file_is_used_once_and_removed(tmp_path):
+    env, config = config_in(tmp_path)
+    key_file = tmp_path / "주소키.txt"
+    key_file.write_text("JUSOKEY99\n", encoding="utf-8")
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(), key_file=key_file))
+    assert json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["juso-eng"]["env"]["JUSO_KEY"] == "JUSOKEY99"
+    assert not key_file.exists() and "JUSOKEY99" not in report
+
+
+def test_key_file_stays_when_the_config_could_not_be_changed(tmp_path):
+    env, config = config_in(tmp_path)
+    key_file = tmp_path / "주소키.txt"
+    key_file.write_text("JUSOKEY99\n", encoding="utf-8")
+    pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(running=lambda: True), key_file=key_file)
+    assert key_file.exists() and config.read_text(encoding="utf-8") == "{}"
+
+
+# ---- 서버 하나만 골라 넣기(이미 쓰는 PC 에 주소변환만 더할 때) ----
+
+def test_only_option_adds_just_that_server_and_nothing_else(tmp_path):
+    env, config = config_in(tmp_path, json.dumps({"mcpServers": {"mine": {"command": "x"}}}))
+    copied = []
+    lines = pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(clipboard=lambda text: copied.append(text) or True),
+                        keys={"juso-eng": "JUSOKEY99", "firecrawl": "fc-abc"}, only={"juso-eng"})
+    servers = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+    assert set(servers) == {"mine", "juso-eng"}
+    assert not (tmp_path / "home" / ".claude").exists() and copied == []     # 전역 지침 · 복사는 하지 않는다
+    assert "JUSOKEY99" not in "\n".join(lines)
+
+
+def test_cli_accepts_only_option():
+    from workroom.__main__ import _parser
+    assert _parser().parse_args(["pc-setup", "--only", "juso-eng"]).only == ["juso-eng"]
+    assert _parser().parse_args(["pc-setup"]).only is None
