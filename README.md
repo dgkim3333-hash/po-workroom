@@ -17,7 +17,7 @@ PDF 읽기는 Claude 가, 계산과 엑셀 쓰기는 작은 프로그램이 합�
 | T&C 묶음 `T&C_<PO번호>.xlsx` | T&C 이력 엑셀 끝에 그대로 붙여 넣을 한 묶음: 머리글 + 품목(Revenue Base · T&C · reclass · INPUT · 수량 · PER UNIT) + TOTAL. reclass · INPUT · PER UNIT 은 수식 |
 | 키인 파일 `키인_<PO번호>.xlsx` | 품목마다 고객 품목코드 옆에 공장 품목코드. 공장코드표에 없으면 그 칸에 「공장코드 없음」. TP 가 있으면 유로 칸도 채움 |
 | 고객 CI · DN `CIDN_<PO번호>.xlsx` · `.pdf` | 회사 양식을 복사해 입력 칸만 채운 엑셀과 CI · DN 두 쪽 PDF. 고객에게 보내는 엑셀에서는 숨은 주소 시트를 뺌 |
-| 고객 PL `PL_<PO번호>.xlsx` · `.pdf` | 공장 PL 의 짐 정보에 고객 PO 번호 · 고객 주소 · 고객 품목코드를 붙인 것. 공장 PL 이 같이 왔을 때만 |
+| 고객 PL `PL_<PO번호>_<공장 PL 번호>.xlsx` · `.pdf` | 공장 PL 한 장마다 한 장. 공장 PL 모양 그대로에 고객 PO 번호 · 고객 주소만 바꾼 것. 공장 PL 이 같이 왔을 때만 |
 | `PO누적\PO누적.xlsx` | 모든 PO 를 품목 한 줄씩. 주문 · 출하 · 남은 수량과 TP · 상태가 한눈에 보임. **프로그램만 고치고 사람은 보기만 합니다** |
 
 T&C 계산: reclass = PO 금액 × 마크업%(T&C%), INPUT = PO 금액 − reclass, PER UNIT = INPUT ÷ 수량.
@@ -27,6 +27,7 @@ CI 금액 = 출하 수량 × PO 단가, 부가세율은 설정(기본 10%).
 
 필요한 것: Windows, Claude 데스크톱 앱(유료, Code 탭), Node.js, uv, 엑셀.
 처음 쓰는 PC 는 [pc-setup/PC준비_안내.md](pc-setup/PC준비_안내.md) 를 위에서부터 따라 합니다.
+크롬 확장(Claude in Chrome)은 [pc-setup/크롬확장_설치_안내.md](pc-setup/크롬확장_설치_안내.md) 에 설치와 시험 순서가 따로 있습니다(기본 업무에는 필요 없음).
 
 Claude 앱을 완전히 끈 뒤, Windows PowerShell 에 아래 한 줄을 붙여 넣습니다. 다시 실행하면 업데이트됩니다(데이터는 그대로).
 

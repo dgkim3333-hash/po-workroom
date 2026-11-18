@@ -274,3 +274,19 @@ def test_readme_says_who_may_edit_which_table():
     handoff = (ROOT / "docs" / "인수인계.md").read_text(encoding="utf-8")
     assert "다음 날이나" not in handoff
     assert "원화 → 유로" in handoff
+
+
+CHROME_GUIDE = ROOT / "pc-setup" / "크롬확장_설치_안내.md"
+CHROME_STORE = "https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn"
+
+
+def test_chrome_guide_has_install_and_test_steps():
+    text = CHROME_GUIDE.read_text(encoding="utf-8")
+    for word in (CHROME_STORE, "claude.com", "같은 계정", "https://www.naver.com", "사이트 시험해 줘", "사이트시험_결과.md",
+                 "아무것도 누르거나 입력하지 마", "비밀번호", "회사 보안", "다시 켰"):
+        assert word in text, word
+
+
+def test_chrome_guide_is_linked_from_readme_and_pc_guide():
+    for path in (ROOT / "README.md", ROOT / "pc-setup" / "PC준비_안내.md"):
+        assert "크롬확장_설치_안내.md" in path.read_text(encoding="utf-8"), path.name
