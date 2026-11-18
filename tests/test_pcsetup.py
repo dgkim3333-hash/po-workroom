@@ -212,6 +212,19 @@ def test_kit_instructions_fit_the_job():
     assert "스킬 자동 생성" not in text      # 작업실 폴더의 .claude 를 고치지 않게
 
 
+def test_kit_instructions_match_the_work():
+    """업무 서류엔 실명 · 프로젝트 지침 우선 · 영어 이름 · 자동 열기 금지 · 유럽식 숫자 · 관행 추측 금지 · 시스템 읽기만 · 외부 도구 확인 · 환율."""
+    text = (KIT / "업무지침.md").read_text(encoding="utf-8")
+    head = text.split("## 0-1.")[0]
+    assert "CLAUDE.md" in head                       # 0절에서 프로젝트 지침이 우선
+    for word in ("업무 서류", "영어로 쓴다", "자동으로 열지 않는다", "1.234,56", "확인 필요",
+                 "읽기만", "초안까지만", "PlayMCP", "매매기준율", "쉬운 말"):
+        assert word in text, word
+    for word in ("종목 티커", "금리는 발표 기관", "격식체"):
+        assert word not in text, word
+
+
+
 def test_kit_guide_covers_every_manual_step():
     text = (KIT / "PC준비_안내.md").read_text(encoding="utf-8")
     for word in ("Claude 지침", "fcoeoabgfenejglbffodgkkbkcdhcgfn", "구성 편집", "항상 허용",
