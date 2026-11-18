@@ -89,6 +89,20 @@ finally {
     Pop-Location
 }
 
+# 6. 바탕화면에 「PO 작업실 프롬프트」 바로가기(메모장으로 프롬프트_모음.txt 를 엶). 업데이트 때도 다시 만든다. 실패해도 설치는 끝난 것으로 본다
+try {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desktop 'PO 작업실 프롬프트.lnk'))
+    $link.TargetPath = Join-Path $env:WINDIR 'notepad.exe'
+    $link.Arguments = '"' + (Join-Path $Target '프롬프트_모음.txt') + '"'
+    $link.Description = 'PO 작업실에서 붙여 넣는 프롬프트 모음'
+    $link.Save()
+    Write-Host "바탕화면에 「PO 작업실 프롬프트」 바로가기를 두었습니다(메모장으로 열림)."
+}
+catch {
+    Write-Host "바탕화면 바로가기를 만들지 못했습니다. $Target\프롬프트_모음.txt 를 메모장으로 여세요." -ForegroundColor Yellow
+}
+
 Write-Host ''
 if ($isUpdate) {
     $after = Get-ProgramPrint $Target
