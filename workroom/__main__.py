@@ -14,6 +14,7 @@
   check-factory           공장코드표 점검
   markup-add 코드=율[:분류] ... [--source 출처]   마크업표에 없는 품목을 새 줄로 넣기(있는 값은 바꾸지 않음, 넣기 전 백업)
   factory-add 고객코드=공장코드[:사양코드] ... [--source 출처]   공장코드표에 없는 품목을 넣고 키인 파일 · PO누적의 빈 칸도 채우기(있는 값은 바꾸지 않음, 백업 후)
+  factory-missing         키인 파일 · PO누적에서 「공장코드 없음」인 고객 품목코드 목록(품목마다 한 줄 · 어느 PO 인지)
   cidn-cancel <PO번호>     마지막 회차 CI · DN 취소(주소 등을 고쳐 다시 만들 때)
   tc-fill <PO번호> [--eopf 값] [--osc 값] [--sales 값] [--replace]   T&C 묶음의 빈칸 채우기(주문을 등록한 뒤)
   about                   프로그램 정보(어느 판인지 · 자료 폴더 · 설정). 작업지시서에 붙인다
@@ -28,6 +29,9 @@
   customers-list          고객표의 약칭 · 영문 상호 · 주소 1 목록(처음 보는 고객이 이미 있는 회사인지 볼 때)
   customer-link <약칭> <고객명>   그 고객명을 고객표의 그 약칭 줄에 잇기(백업 후)
   cidn <PO번호> [--qty 품목코드=수량 ...]   고객 CI · DN 엑셀과 PDF(수량을 안 적으면 남은 수량 전부)
+  site-method             회사 사이트를 볼 방식(크롬확장 → playwright → 화면캡처 중 「안 됨」이 아닌 첫 방식)과 기록
+  site-method-record <방식> <됨|안 됨> [--reason 이유]   사용자가 말한 대로 방식의 결과를 기록(「안 됨」은 이유 필수 · 다시 권하지 않음)
+  site-wait               회사 사이트에서 품목 하나를 조회한 뒤 10~15초 무작위로 쉬기
   pc-setup                PC 준비(기본 MCP 서버 · 전역 지침 · 붙여 넣을 Claude 지침)
   samples --out <폴더>     가짜 ACME PO PDF 만들기(개발용)
 """
@@ -79,6 +83,13 @@ def _parser() -> argparse.ArgumentParser:
     add = sub.add_parser("markup-add")
     add.add_argument("entries", nargs="+", metavar="코드=율[:분류]")
     add.add_argument("--source", default="직접 입력")
+    sub.add_parser("factory-missing")
+    sub.add_parser("site-method")
+    smr = sub.add_parser("site-method-record")
+    smr.add_argument("method")
+    smr.add_argument("state", nargs="+")
+    smr.add_argument("--reason", default="")
+    sub.add_parser("site-wait")
     fadd = sub.add_parser("factory-add")
     fadd.add_argument("entries", nargs="+", metavar="고객코드=공장코드[:사양코드]")
     fadd.add_argument("--source", default="직접 입력")
@@ -127,6 +138,37 @@ def _money(value) -> str:
     """천 단위 콤마. 소수 자리는 있는 그대로(반올림 없음)."""
     whole, _, frac = format(value, "f").partition(".")
     return f"{int(whole):,}" + (f".{frac}" if frac else "")
+
+
+def _factory_missing(repo: Path) -> int:
+    from workroom.config import KEYIN_OUT
+    from workroom.keyin import read_keyin
+    from workroom.markup import item_code
+    from workroom.po_ledger import read_ledger
+    data = data_folder(repo)
+    found: dict[str, tuple[str, list[str]]] = {}     # item_code → (보이는 코드, PO번호들)
+
+    def note(part: str, po_no: str) -> None:
+        key = item_code(part)
+        shown, pos = found.setdefault(key, (str(part).strip(), []))
+        if po_no and po_no not in pos:
+            pos.append(po_no)
+    keyin_dir = data / KEYIN_OUT
+    for path in sorted(keyin_dir.glob("키인_*.xlsx")) if keyin_dir.is_dir() else []:
+        try:
+            keyin = read_keyin(path)
+        except Exception:
+            continue                           # 읽을 수 없는 키인 파일은 건너뛴다
+        for row in keyin.rows:
+            if not row.factory and str(row.part).strip():
+                note(row.part, keyin.po_no)
+    for row in read_ledger(data):
+        if not row.factory and str(row.part).strip():
+            note(row.part, row.po_no)
+    print(f"공장코드 없음 {len(found)}개")
+    for shown, pos in found.values():
+        print(f"{shown} | PO {', '.join(pos)}")
+    return 0
 
 
 def _factory_add(repo: Path, args, now: datetime) -> int:
@@ -443,6 +485,24 @@ def _run(args) -> int:
             print("주소 있음: " + " / ".join(part for part in (found.name, found.line1, found.line2) if part))
             return 0
         print("주소 없음")
+        return 0
+    if args.command == "factory-missing":
+        return _factory_missing(repo)
+    if args.command in ("site-method", "site-method-record", "site-wait"):
+        from workroom import site_method as sm
+        if args.command == "site-wait":
+            print(f"{sm.pause()}초 기다렸습니다")
+            return 0
+        data = data_folder(repo)
+        if args.command == "site-method-record":
+            try:
+                sm.record(data, sm.method_name(args.method), sm.state_name(" ".join(args.state)), args.reason, datetime.now())
+            except sm.SiteMethodError as e:
+                print(str(e))
+                return 1
+            print(f"기록했습니다: {sm.method_name(args.method)} {sm.state_name(' '.join(args.state))}")
+        for line in sm.report(data):
+            print(line)
         return 0
     if args.command == "keyin-customer":
         from workroom.keyin_sync import sync_customers

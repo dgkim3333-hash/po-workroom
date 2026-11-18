@@ -235,3 +235,25 @@ def test_factory_add_bad_entry(work_with_keyin, capsys):
     repo, data = work_with_keyin
     code, out = run(capsys, "--repo", str(repo), "factory-add", "VTS-MFD-12")
     assert code == 1 and "고객코드=공장코드" in out
+
+
+def test_factory_missing_lists_codes_once(work_with_keyin, capsys):
+    repo, data = work_with_keyin
+    code, out = run(capsys, "--repo", str(repo), "factory-missing")
+    lines = out.strip().splitlines()
+    assert code == 0 and lines[0] == "공장코드 없음 4개"
+    assert any(line.startswith("VTS-MFD-12 | ") and "PO-1001" in line for line in lines[1:])
+    assert len(lines) == 5 and len({line.split(" | ")[0] for line in lines[1:]}) == 4
+
+
+def test_factory_missing_shrinks_after_factory_add(work_with_keyin, capsys):
+    repo, data = work_with_keyin
+    run(capsys, "--repo", str(repo), "factory-add", "VTS-MFD-12=ACMEMODEL2-00000002")
+    code, out = run(capsys, "--repo", str(repo), "factory-missing")
+    assert out.splitlines()[0] == "공장코드 없음 3개" and "VTS-MFD-12" not in out
+
+
+def test_factory_missing_none(tmp_path, capsys):
+    repo, data = setup(tmp_path, capsys)
+    code, out = run(capsys, "--repo", str(repo), "factory-missing")
+    assert code == 0 and out.strip() == "공장코드 없음 0개"

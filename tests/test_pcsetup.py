@@ -199,6 +199,7 @@ def test_run_reports_missing_programs(tmp_path):
 def test_kit_servers_need_no_keys():
     servers = json.loads((KIT / "mcp_기본.json").read_text(encoding="utf-8"))["mcpServers"]
     assert {"memory", "sequential-thinking", "hwp-read", "word", "playwright"} <= set(servers)
+    assert not {"context7", "youtube-transcript"} & set(servers)      # 업무에 쓰지 않는 서버는 넣지 않는다
     text = json.dumps(servers)
     assert "<<" not in text and "KEY" not in text.upper()
     for spec in servers.values():
@@ -218,7 +219,7 @@ def test_kit_instructions_match_the_work():
     head = text.split("## 0-1.")[0]
     assert "CLAUDE.md" in head                       # 0절에서 프로젝트 지침이 우선
     for word in ("업무 서류", "영어로 쓴다", "자동으로 열지 않는다", "1.234,56", "확인 필요",
-                 "읽기만", "초안까지만", "PlayMCP", "매매기준율", "쉬운 말"):
+                 "조회만", "playwright", "CAPTCHA", "초안까지만", "PlayMCP", "매매기준율", "쉬운 말"):
         assert word in text, word
     for word in ("종목 티커", "금리는 발표 기관", "격식체"):
         assert word not in text, word

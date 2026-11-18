@@ -11,7 +11,7 @@ from workroom.tp import TP_SCHEMA_EXAMPLE
 ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / ".claude" / "skills"
 NAMES = ["po-process", "po-reprocess", "markup-check", "customer-po-learn", "cidn-make",
-         "screen-update", "site-check", "work-order", "customer-import", "tp-update", "factory-cidn"]
+         "screen-update", "site-check", "work-order", "customer-import", "tp-update", "factory-cidn", "factory-lookup"]
 SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", ".superpowers"}
 
 
@@ -66,6 +66,28 @@ def test_site_check_only_looks():
     for word in ("보기만", "저장", "비밀번호", "사이트시험_결과.md", "대표에게"):
         assert word in body
     assert "markup-add" not in body and "tc-fill" not in body      # 시험에서는 아무것도 넣지 않는다
+
+
+def test_site_check_tries_chrome_then_playwright():
+    _, body = frontmatter(SKILLS / "site-check" / "SKILL.md")
+    for word in ("site-method", "site-method-record", "site-wait", "mcp__playwright__", "공장코드 화면",
+                 "엑셀 내보내기", "PC 프로그램", "CAPTCHA", "스스로 기록하지 않는다"):
+        assert word in body, word
+    assert "factory-add" not in body
+
+
+def test_factory_lookup_searches_slowly_and_asks_once():
+    _, body = frontmatter(SKILLS / "factory-lookup" / "SKILL.md")
+    for word in ("factory-missing", "site-method", "site-wait", "factory-add", "사이트시험_결과.md",
+                 "먼저 사이트 시험을 해 주세요", "CAPTCHA", "한 번", "screen-update", "비밀번호", "20개"):
+        assert word in body, word
+    for word in ("저장", "등록", "승인"):
+        assert word in body                     # 누르지 않는 단추로 적혀 있어야 한다
+
+
+def test_claude_md_names_site_record():
+    text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+    assert "사이트방식기록.csv" in text and "factory-lookup" in text
 
 
 def test_work_order_hides_real_names():

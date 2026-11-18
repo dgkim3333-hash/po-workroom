@@ -108,9 +108,7 @@ uv run python -m workroom pc-setup
 | `hwp-read` | 한글(HWP) 문서를 읽습니다 | 없음 |
 | `sequential-thinking` | 어려운 문제를 단계로 쪼개 풉니다 | 없음 |
 | `memory` | 대화가 바뀌어도 기억합니다 | 없음 |
-| `playwright` | 브라우저를 대신 눌러 줍니다 | 없음 |
-| `context7` | 프로그램 공식 문서를 최신으로 봅니다 | 없음 |
-| `youtube-transcript` | 유튜브 자막을 가져옵니다 | 없음 |
+| `playwright` | 따로 뜬 브라우저 창에서 회사 사이트를 조회합니다. 크롬 확장이 안 될 때의 두 번째 길입니다(로그인은 그 창에서 직접) | 없음 |
 | `juso-eng` (주소변환) | 한글 주소를 공식 영문 주소로 바꿉니다. **PO 작업실이 새 고객 주소에 씁니다** | 주소 승인키 |
 | `firecrawl` | 웹페이지를 글자로 뽑아 줍니다 | firecrawl 키 |
 

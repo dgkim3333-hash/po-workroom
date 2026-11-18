@@ -7,20 +7,6 @@
         "@modelcontextprotocol/server-memory"
       ]
     },
-    "youtube-transcript": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "@kimtaeyoon83/mcp-server-youtube-transcript"
-      ]
-    },
-    "context7": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "@upstash/context7-mcp@latest"
-      ]
-    },
     "sequential-thinking": {
       "command": "npx",
       "args": [
