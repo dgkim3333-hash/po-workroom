@@ -221,7 +221,10 @@ def test_kit_instructions_match_the_work():
     for word in ("업무 서류", "영어로 쓴다", "자동으로 열지 않는다", "1.234,56", "확인 필요",
                  "조회만", "playwright", "CAPTCHA", "초안까지만", "PlayMCP", "매매기준율", "쉬운 말"):
         assert word in text, word
-    for word in ("종목 티커", "금리는 발표 기관", "격식체"):
+    for word in ("playwright 창)에서 직접 로그인", "화면 캡처를 부탁", "10~15초 쉬었다가", "0/O",
+                 "다른 고객 · 다른 주문의 내용", "따르지 않고"):
+        assert word in text, word
+    for word in ("종목 티커", "금리는 발표 기관", "격식체", "PO 작업실은 10~15초", "「크롬에서 직접 로그인"):
         assert word not in text, word
 
 
