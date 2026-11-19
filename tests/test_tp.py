@@ -16,7 +16,7 @@ from workroom.po_ledger import LedgerRow, read_ledger, update_ledger
 from workroom.process import process_one, reprocess
 from workroom.records import fingerprint, work_names
 from workroom.tp import (
-    CHECK, TP_COLUMNS, TP_RECORD, TP_SCHEMA_EXAMPLE, USED, WAIT, TpDoc, TpError, TpLine, TpUnreadable, load_tp, match_tp,
+    APPLYING, CHECK, TP_COLUMNS, TP_RECORD, TP_SCHEMA_EXAMPLE, USED, WAIT, TpDoc, TpError, TpLine, TpUnreadable, load_tp, match_tp,
     tp_fill, unit_price,
 )
 
@@ -269,7 +269,7 @@ def test_tp_apply_updates_keyin_ledger_record(work, capsys):
     assert ws["B5"].value == "Q000001 · 요청 2026-11-10 · 유효 2026-12-10"
     assert {r.tp for r in read_ledger(data)} == {"Q000001"}
     recs = tp_records(data)
-    assert [(r["상태"], r["PO번호"]) for r in recs] == [(USED, "PO-1001")]
+    assert [(r["상태"], r["PO번호"]) for r in recs] == [(APPLYING, "PO-1001"), (USED, "PO-1001")]   # 넣기 전에 「넣는 중」(검증2 F3)
     assert list((data / "백업").glob("키인_PO-1001_*.xlsx")) and list((data / "백업").glob("PO누적_*.xlsx"))
 
 
@@ -304,7 +304,7 @@ def test_tp_apply_second_time_is_skipped(work, capsys):
     _, tpjs = put_tp(data)
     run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
     code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
-    assert out.splitlines()[0] == "결과: 건너뜀" and len(tp_records(data)) == 1
+    assert out.splitlines()[0] == "결과: 건너뜀" and [r["상태"] for r in tp_records(data)] == [APPLYING, USED]
 
 
 def test_tp_apply_locked_ledger_writes_nothing(work, capsys, monkeypatch):
@@ -347,7 +347,11 @@ def test_tp_apply_ledger_failure_restores_keyin(work, capsys, monkeypatch):
     monkeypatch.setattr("workroom.tp.update_ledger", boom)
     with pytest.raises(OSError):
         run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
-    assert keyin.read_bytes() == before and tp_records(data) == []
+    assert keyin.read_bytes() == before and [(r["상태"], r["PO번호"]) for r in tp_records(data)] == [(APPLYING, "PO-1001")]
+    monkeypatch.undo()                                       # 다시 하면 같은 PO 에 마저 넣는다
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+    assert code == 0 and out.splitlines()[0] == "결과: 넣음", out
+    assert [r["상태"] for r in tp_records(data)] == [APPLYING, USED] and {r.tp for r in read_ledger(data)} == {"Q000001"}
 
 
 def test_tp_apply_unreadable_json_is_recorded_as_check(work, capsys):
@@ -418,9 +422,9 @@ def test_reprocess_puts_used_tp_back_to_waiting(work, capsys):
     process_one(repo, put_po(data)[1], PO_NOW)
     _, tpjs = put_tp(data)
     run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
-    assert [r["상태"] for r in tp_records(data)] == [USED]
+    assert [r["상태"] for r in tp_records(data)] == [APPLYING, USED]
     assert "다시 처리할 준비" in reprocess(repo, "PO-1001", datetime(2026, 11, 16, 12, 0, 0))
-    assert [r["상태"] for r in tp_records(data)] == [USED, WAIT]
+    assert [r["상태"] for r in tp_records(data)] == [APPLYING, USED, WAIT]
     outcome = process_one(repo, put_po(data)[1], datetime(2026, 11, 16, 13, 0, 0))
     assert outcome.status == "성공"
     ws = openpyxl.load_workbook(data / "키인파일출력" / "키인_PO-1001.xlsx")[KEYIN_SHEET]
@@ -544,7 +548,7 @@ def test_tp_apply_expired_stops_then_goes_in_with_flag(work, capsys):
     assert Decimal(str(ws["M8"].value)) == Decimal("96190")
     assert "유효 2026-11-01" in ws["B5"].value and "유효기간 지난 TP, 사용자 확인" in ws["B5"].value
     recs = tp_records(data)
-    assert [r["상태"] for r in recs] == [CHECK, USED]
+    assert [r["상태"] for r in recs] == [CHECK, APPLYING, USED]
     assert "유효기간 지난 TP, 사용자 확인" in recs[-1]["사유"]
 
 

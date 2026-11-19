@@ -28,11 +28,36 @@ class LedgerError(Exception):
     """장부를 쓸 수 없을 때(머리글이 설정과 다름 등). 메시지는 사용자에게 그대로 보인다."""
 
 
+class ReadOnlyFileError(LedgerError):
+    """파일에 「읽기 전용」 속성이 있어 고칠 수 없을 때(엑셀을 닫아도 풀리지 않는다). 메시지는 사용자에게 그대로 보인다."""
+
+
+def is_read_only(path: Path) -> bool:
+    """파일(폴더 아님)에 읽기 전용 속성이 있는가. 없는 파일은 False."""
+    path = Path(path)
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    if not path.is_file():
+        return False
+    if sys.platform == "win32":
+        import stat
+        return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY)
+    return not os.access(path, os.W_OK)
+
+
 def is_locked(path: Path) -> bool:
-    """다른 프로그램(엑셀 · PDF 뷰어 등)이 파일을 열고 있으면 True. 없는 파일은 False."""
+    """다른 프로그램(엑셀 · PDF 뷰어 등)이 파일을 열고 있으면 True. 없는 파일은 False.
+
+    파일에 「읽기 전용」 속성이 있으면 엑셀을 닫아도 고칠 수 없으므로 「열려 있다」고 하지 않고 ReadOnlyFileError(검증2 M4).
+    """
     path = Path(path)
     if not path.exists():
         return False
+    if is_read_only(path):
+        raise ReadOnlyFileError(f"{path.name} 는 읽기 전용 파일이라 고칠 수 없습니다(아무것도 바꾸지 않았습니다). 파일을 오른쪽 단추로 눌러 "
+                                "속성 → 「읽기 전용」 표시를 끈 뒤 다시 하세요")
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes

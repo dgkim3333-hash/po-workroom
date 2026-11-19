@@ -7,6 +7,7 @@
 import csv
 import hashlib
 import io
+import os
 import re
 import shutil
 import unicodedata
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from workroom.config import OLD_IN, PO_IN, SETTINGS_FILE
+from workroom.config import OLD_IN, PO_IN, SETTINGS_FILE, ConfigError
 from workroom.markup import MARKUP_FILE
 
 RECORD_FILE = "처리기록.csv"
@@ -26,6 +27,97 @@ EXTRACT_FOLDER = "추출"
 READ_FOLDER = "읽기용"     # 추출 폴더 안. Claude 가 읽을 PDF 사본을 잠깐 두는 곳
 SHORT_PRINT = 16          # 파일 이름에 쓰는 지문 앞자리 수
 _BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+# ---- 기록 csv(처리기록 · 출하기록 · TP기록 · 공장서류기록) 안전하게 읽고 쓰기(검증2 F5) ----
+BOM = b"\xef\xbb\xbf"
+
+
+class RecordFileError(ConfigError):
+    """기록 csv 가 망가졌을 때(0바이트 · 머리글 없음 · 끝이 잘림). 빈 기록으로 보면 이미 만든 것을 또 만들 수 있어 멈춘다."""
+
+
+def _broken(path: Path, why: str) -> RecordFileError:
+    return RecordFileError(f"{Path(path).name} 파일이 망가졌습니다({why}). 빈 기록으로 보고 계속하면 이미 만든 서류를 또 만들 수 있어 "
+                           f"멈췄습니다. 대표에게 알려 주세요(백업 폴더에 「{Path(path).stem}_날짜시각」 사본이 있으면 그것으로 되돌릴 수 있습니다)")
+
+
+def _parse_record(path: Path, raw: bytes, required: list[str]) -> list[list[str]]:
+    """기록 파일 바이트를 줄 목록으로. 0바이트 · 글자 깨짐 · 머리글에 꼭 있어야 할 칸이 없음 · 마지막 줄이 잘림이면 RecordFileError."""
+    if not raw:
+        raise _broken(path, "0바이트")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise _broken(path, "글자가 깨졌습니다") from None
+    try:
+        rows = list(csv.reader(io.StringIO(text, newline="")))
+    except csv.Error:
+        raise _broken(path, "csv 모양이 아닙니다") from None
+    header = [h.strip() for h in rows[0]] if rows else []
+    if not rows or any(col not in header for col in required):
+        raise _broken(path, "첫 줄 머리글이 없거나 달라졌습니다")
+    if not text.endswith(("\n", "\r")):
+        last = rows[-1]
+        if len(rows) > 1 and len(last) != len(header):
+            raise _broken(path, "마지막 줄이 중간에 잘렸습니다")
+    return rows
+
+
+def read_record_csv(path: Path, required: list[str]) -> list[dict]:
+    """기록 csv 를 읽는다. 없는 파일은 빈 기록. 있는데 망가졌으면 RecordFileError(빈 기록으로 보지 않는다)."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    rows = _parse_record(path, path.read_bytes(), required)
+    header = [h.strip() for h in rows[0]]
+    return [{h: (row[i] if i < len(row) else "") for i, h in enumerate(header)} for row in rows[1:] if row]
+
+
+def rewrite_record_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
+    """기록 csv 를 통째로 다시 쓴다. 같은 폴더 임시 파일에 다 쓴 뒤 os.replace(쓰다 꺼져도 원래 파일은 그대로)."""
+    path = Path(path)
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(columns)
+    for row in rows:
+        writer.writerow([str(row.get(col, "") or "").replace("\r", " ").replace("\n", " ") for col in columns])
+    temp = path.with_name(f"~{path.name}.tmp")
+    with open(temp, "wb") as f:
+        f.write(BOM + buffer.getvalue().encode("utf-8"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temp, path)
+
+
+def append_record_csv(path: Path, columns: list[str], required: list[str], rows: list[dict]) -> None:
+    """기록 csv 에 줄을 덧붙인다. 처음이면 BOM 과 머리글. 옛 머리글(칸이 모자람)이면 먼저 지금 칸으로 바꿔 다시 쓴다(임시 파일 + 교체).
+
+    있는 파일이 망가졌으면(0바이트 · 머리글 없음 · 마지막 줄 잘림) 덧붙이지 않고 RecordFileError. 줄 끝은 CRLF(메모장 · 엑셀 모두 읽음).
+    """
+    path = Path(path)
+    lead = b""
+    if path.exists():
+        raw = path.read_bytes()
+        parsed = _parse_record(path, raw, required)
+        header = [h.strip() for h in parsed[0]]
+        if header != columns:
+            if any(col not in columns for col in header):
+                raise _broken(path, "모르는 칸이 있는 머리글입니다")
+            rewrite_record_csv(path, columns, [dict(zip(header, row)) for row in parsed[1:] if row])
+        elif not raw.endswith((b"\n", b"\r")):
+            lead = b"\r\n"                             # 손으로 고쳐 마지막 줄 끝에 줄바꿈이 없는 파일
+        new = False
+    else:
+        new = True
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    if new:
+        writer.writerow(columns)
+    for row in rows:
+        writer.writerow([str(row.get(col, "") or "").replace("\r", " ").replace("\n", " ") for col in columns])
+    with open(path, "ab") as f:
+        f.write((BOM if new else lead) + buffer.getvalue().encode("utf-8"))
 
 
 def fingerprint(path: Path) -> str:
@@ -60,26 +152,17 @@ def context_prints(data: Path, customer: str) -> dict:
     }
 
 
+RECORD_REQUIRED = ["처리일시", "원본파일", "원본지문", "상태"]   # 옛 처리기록에도 있던 칸. 없으면 망가진 파일
+
+
 def append_record(data: Path, row: dict) -> None:
-    """한 줄 덧붙인다. 처음이면 BOM 과 머리글을 쓴다. 줄 끝은 CRLF(메모장 · 엑셀 모두 읽음)."""
-    path = Path(data) / RECORD_FILE
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\r\n")
-    new = not path.exists() or path.stat().st_size == 0
-    if new:
-        writer.writerow(RECORD_COLUMNS)
-    writer.writerow([str(row.get(col, "") or "").replace("\r", " ").replace("\n", " ") for col in RECORD_COLUMNS])
-    text = buffer.getvalue()
-    with open(path, "ab") as f:
-        f.write((b"\xef\xbb\xbf" if new else b"") + text.encode("utf-8"))
+    """한 줄 덧붙인다. 처음이면 BOM 과 머리글을 쓴다. 있는 파일이 망가졌으면 RecordFileError."""
+    append_record_csv(Path(data) / RECORD_FILE, RECORD_COLUMNS, RECORD_REQUIRED, [row])
 
 
 def read_records(data: Path) -> list[dict]:
-    path = Path(data) / RECORD_FILE
-    if not path.exists():
-        return []
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        return list(csv.DictReader(f))
+    """처리기록의 줄들. 파일이 없으면 빈 목록, 망가졌으면 RecordFileError."""
+    return read_record_csv(Path(data) / RECORD_FILE, RECORD_REQUIRED)
 
 
 def latest_by_fingerprint(data: Path) -> dict[str, dict]:

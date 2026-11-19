@@ -63,6 +63,23 @@ class KeyinFile:
     has_tp: bool
 
 
+def _load(path: Path, error: type, data_only: bool = False):
+    """키인 파일을 연다. 망가졌거나 엑셀 파일이 아니면 error(사용자에게 보일 글)로 바꾼다(검증2 M13)."""
+    try:
+        wb = openpyxl.load_workbook(path, data_only=data_only)
+    except Exception as e:
+        raise error(f"{Path(path).name} 를 열지 못했습니다(망가졌거나 엑셀 통합 문서 .xlsx 가 아님: {e}). 대표에게 알려 주세요") from None
+    if KEYIN_SHEET not in wb.sheetnames:
+        wb.close()
+        raise error(f"{Path(path).name} 에 '{KEYIN_SHEET}' 시트가 없습니다. 시트 이름을 바꿨다면 되돌려 주세요")
+    return wb
+
+
+def _q_part(label) -> str:
+    """TP 칸(B5) 글의 맨 앞 Q 번호 부분(「Q000001 · 요청 … · 유효 …」 → Q000001)."""
+    return str(label or "").split(" · ")[0].strip()
+
+
 def _columns(ws, path: Path) -> dict[str, int]:
     """7행 머리글 이름 → 칸 번호. 옛 순서 파일도 이름으로 찾는다. 꼭 있어야 할 칸이 없으면 KeyinError."""
     found = {str(c.value).strip(): c.column for c in ws[HEADER_ROW] if c.value is not None}
@@ -165,7 +182,7 @@ def write_keyin(path: Path, result: Result, factory: dict[str, FactoryCode], tp:
 
 def read_keyin(path: Path) -> KeyinFile:
     """키인 파일에서 PO번호와 품목 줄(고객 품목코드 · 수량 · 공장 코드 · 사양)을 읽는다."""
-    wb = openpyxl.load_workbook(path, data_only=True)
+    wb = _load(path, KeyinError, data_only=True)
     try:
         ws = wb[KEYIN_SHEET]
         at = _columns(ws, path)
@@ -192,7 +209,7 @@ def fill_factory(path: Path, table: dict[str, FactoryCode], backup_dir: Path, no
     """
     from workroom import excel_out
     path = Path(path)
-    wb = openpyxl.load_workbook(path)
+    wb = _load(path, FactoryError)
     try:
         ws = wb[KEYIN_SHEET]
         at = _columns(ws, path)
@@ -228,14 +245,15 @@ def fill_factory(path: Path, table: dict[str, FactoryCode], backup_dir: Path, no
         wb.close()
 
 
-def fill_tp(path: Path, fill: TpFill, backup_dir: Path, now: datetime) -> None:
+def fill_tp(path: Path, fill: TpFill, backup_dir: Path, now: datetime, same_ok: bool = False) -> bool:
     """키인 파일의 TP 칸(TP 단가 · TP 금액 · 메모, 머리글 이름으로 찾음)과 TP 행(B5)을 채우고 유로 합계를 쓴다. 고치기 전에 백업한다.
 
     이미 TP 가 들어 있거나 파일에 없는 품목이 있거나 엑셀에 열려 있으면 아무것도 쓰지 않고 KeyinError.
+    same_ok: 같은 Q 번호의 TP 가 이미 들어 있으면(넣다 중간에 꺼진 뒤 다시 할 때) 쓰지 않고 False. 썼으면 True.
     """
     from workroom import excel_out
     path = Path(path)
-    wb = openpyxl.load_workbook(path)
+    wb = _load(path, KeyinError)
     try:
         ws = wb[KEYIN_SHEET]
         at = _columns(ws, path)
@@ -245,7 +263,10 @@ def fill_tp(path: Path, fill: TpFill, backup_dir: Path, now: datetime) -> None:
             rows.setdefault(item_code(str(ws.cell(r, at[PART]).value or "")), []).append(r)
             r += 1
         total_row = next((i for i in range(r, r + 3) if ws.cell(i, 1).value == TOTAL_LABEL), None)
-        if ws["B5"].value is not None or any(ws.cell(i, at[TP_UNIT]).value is not None for ones in rows.values() for i in ones):
+        has_tp = any(ws.cell(i, at[TP_UNIT]).value is not None for ones in rows.values() for i in ones)
+        if same_ok and has_tp and _q_part(ws["B5"].value) == _q_part(fill.label):
+            return False
+        if ws["B5"].value is not None or has_tp:
             raise KeyinError(f"{path.name} 에는 이미 TP 가 들어 있습니다")
         absent = [key for key in fill.lines if key not in rows]
         if absent or total_row is None:
@@ -265,5 +286,6 @@ def fill_tp(path: Path, fill: TpFill, backup_dir: Path, now: datetime) -> None:
         ws.cell(total_row, at[TP_AMOUNT]).font = Font(bold=True)
         backup_copy(path, backup_dir, now)
         _save(wb, path)
+        return True
     finally:
         wb.close()

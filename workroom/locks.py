@@ -5,7 +5,7 @@
 from pathlib import Path
 
 from workroom.config import ACCUM_DIR, CIDN_OUT, KEYIN_OUT, SETTINGS_FILE, TC_OUT
-from workroom.excel_out import is_locked
+from workroom.excel_out import ReadOnlyFileError, is_locked
 
 OPEN_PREFIX = "열린 파일:"
 
@@ -30,8 +30,12 @@ def open_files(data: Path, kind: str) -> list[str]:
         for path in paths:
             if path.name.startswith("~$"):
                 continue
-            if is_locked(path):
-                found.append(f"{folder}/{path.name}" if folder else path.name)
+            name = f"{folder}/{path.name}" if folder else path.name
+            try:
+                if is_locked(path):
+                    found.append(name)
+            except ReadOnlyFileError:
+                found.append(f"{name}(읽기 전용 — 파일 속성에서 해제)")
     return found
 
 

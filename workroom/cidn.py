@@ -5,7 +5,6 @@
 CI · DN 두 쪽을 PDF 로 낸다. 품목 · 단가는 이미 처리한 PO 의 값이고, 수량은 이번에 출하한 수량이다.
 같은 PO 를 여러 번 나눠 출하하면 출하기록.csv 로 남은 수량을 지킨다. 금액 = 출하 수량 × PO 단가(반올림 없음).
 """
-import csv
 import json
 import re
 import shutil
@@ -33,11 +32,12 @@ from workroom.juso import has_hangul, two_lines
 from workroom.markup import item_code, part_key
 from workroom.numbers import EXCEL_DIGITS, exact, significant_digits
 from workroom.po_ledger import ACCUM_FILE, ledger_path, resync_po
-from workroom.records import safe_name, success_by_po
+from workroom.records import append_record_csv, read_record_csv, rewrite_record_csv, safe_name, success_by_po
 
 MAX_LINES = 10            # 양식의 품목 줄 수(CI 11줄 · DN 10줄 중 작은 쪽)
 SHIP_FILE = "출하기록.csv"
-SHIP_COLUMNS = ["일시", "PO번호", "회차", "파트넘버", "수량", "파일"]
+SHIP_COLUMNS = ["일시", "PO번호", "회차", "파트넘버", "수량", "파일", "공장서류"]
+SHIP_REQUIRED = ["일시", "PO번호", "회차", "파트넘버", "수량"]   # 옛 출하기록에도 있던 칸(공장서류 칸은 검증2 F1 에서 더함)
 PO_SHEET, CI_SHEET, DN_SHEET, PARTNER_SHEET = "Customer PO", "CI", "DN", "Sheet1"
 OLD_PO_SHEET = "Customer PO (original)"   # 양식에 든 예전 주문(CI · DN 이 쓰지 않음). 고객에게 가는 엑셀에서 뺀다
 OUTSIDE_INPUT = "J1:Z60"                  # Customer PO 시트의 입력 칸(A~I) 밖. 양식에 남은 다른 품목을 지운다
@@ -86,6 +86,10 @@ def _show(value: Decimal) -> str:
     return format(value, "f")
 
 
+def _whole(value: Decimal) -> bool:
+    return value == value.to_integral_value()
+
+
 def build_plan(ex: Extraction, shipped: dict[str, Decimal], quantities: dict[str, Decimal] | None,
                vat_rate: Decimal) -> CidnPlan:
     """이번 출하분의 줄과 합계. quantities 가 없으면 남은 수량 전부."""
@@ -96,6 +100,8 @@ def build_plan(ex: Extraction, shipped: dict[str, Decimal], quantities: dict[str
             raise CidnError(f"PO 에 품목코드 {line.part} 가 두 줄 있어 자동으로 나눌 수 없습니다. 대표에게 알려 주세요")
         by_key[key] = line
     wanted: dict[str, Decimal] = {}
+    if quantities is not None and not quantities:
+        raise CidnError("--qty 뒤에 「품목코드=수량」을 적어 주세요(남은 수량 전부를 내보내려면 --qty 를 빼세요)")
     if quantities is not None:
         for code, qty in quantities.items():
             key = part_key(code)
@@ -111,6 +117,9 @@ def build_plan(ex: Extraction, shipped: dict[str, Decimal], quantities: dict[str
                 raise CidnError(f"품목 {code} 의 출하 수량이 0 이하입니다")
             if key in wanted:
                 raise CidnError(f"품목 {by_key[key].part} 의 출하 수량이 두 번 적혀 있습니다({code}). 한 번만 적어 주세요")
+            if _whole(by_key[key].qty) and not _whole(qty):
+                raise CidnError(f"품목 {by_key[key].part} 의 PO 수량은 {_show(by_key[key].qty)} 개(정수)인데 이번 출하 수량이 {_show(qty)} 입니다. "
+                                "수량을 다시 확인해 주세요(소수 수량이 맞으면 대표에게 알려 주세요)")
             wanted[key] = qty
     lines = []
     for key, line in by_key.items():
@@ -316,33 +325,29 @@ def resolve_address(data: Path, template: Path, ex: Extraction) -> tuple[str | N
 
 def shipped_so_far(data: Path, po_no: str) -> tuple[dict[str, Decimal], int]:
     """출하기록에서 그 PO 의 품목별 출하 수량 합과 마지막 회차."""
-    path = Path(data) / SHIP_FILE
     shipped: dict[str, Decimal] = {}
     rounds = 0
-    if not path.exists():
-        return shipped, rounds
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
-            if row.get("PO번호") != po_no:
-                continue
-            key = part_key(row.get("파트넘버", ""))
-            shipped[key] = exact(lambda: shipped.get(key, Decimal(0)) + Decimal(row.get("수량", "0")))
-            rounds = max(rounds, int(row.get("회차", "0") or 0))
+    for row in _ship_rows(data):
+        if row.get("PO번호") != po_no:
+            continue
+        key = part_key(row.get("파트넘버", ""))
+        shipped[key] = exact(lambda: shipped.get(key, Decimal(0)) + Decimal(row.get("수량", "0") or "0"))
+        rounds = max(rounds, _round(row))
     return shipped, rounds
 
 
-def _append_shipments(data: Path, now: datetime, po_no: str, round_no: int, plan: CidnPlan, file_name: str) -> None:
-    path = Path(data) / SHIP_FILE
-    new = not path.exists() or path.stat().st_size == 0
-    import io
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\r\n")
-    if new:
-        writer.writerow(SHIP_COLUMNS)
-    for line in plan.lines:
-        writer.writerow([now.strftime("%Y-%m-%d %H:%M:%S"), po_no, round_no, line.part, _show(line.qty), file_name])
-    with open(path, "ab") as f:
-        f.write((b"\xef\xbb\xbf" if new else b"") + buffer.getvalue().encode("utf-8"))
+def _round(row: dict) -> int:
+    text = str(row.get("회차", "") or "0").strip()
+    return int(text) if text.isdigit() else 0
+
+
+def _append_shipments(data: Path, now: datetime, po_no: str, round_no: int, plan: CidnPlan, file_name: str,
+                      factory_prints: "list[str] | tuple" = ()) -> None:
+    """출하기록에 이번 회차 줄을 더한다. 공장서류 칸: 이 회차를 만든 공장 서류 지문들(factory-apply 가 중간에 꺼졌을 때 알아보려고)."""
+    tag = " ".join(dict.fromkeys(factory_prints))
+    rows = [{"일시": now.strftime("%Y-%m-%d %H:%M:%S"), "PO번호": po_no, "회차": round_no, "파트넘버": line.part,
+             "수량": _show(line.qty), "파일": file_name, "공장서류": tag} for line in plan.lines]
+    append_record_csv(Path(data) / SHIP_FILE, SHIP_COLUMNS, SHIP_REQUIRED, rows)
 
 
 def excel_available() -> bool:
@@ -447,11 +452,75 @@ def sync_hint(po_no: str) -> str:
             "(다음에 이 PO 의 CI · DN 을 만들거나 취소할 때도 저절로 맞춰집니다)")
 
 
+def round_stem(file_name: str, po_no: str, round_no: int) -> str:
+    """그 회차 고객 CI · DN 파일 이름(확장자 없이). 1회차는 CIDN_<PO>, 2회차부터 CIDN_<PO>_<회차>."""
+    base = file_name.format(PO번호=safe_name(po_no))
+    return Path(base).stem + ("" if round_no == 1 else f"_{round_no}")
+
+
+def _unfinished_plan(data: Path, ex: Extraction, shipped: dict[str, Decimal], last: int,
+                     quantities: "dict[str, Decimal] | None", vat: Decimal) -> "CidnPlan | None":
+    """사용자가 같은 cidn 을 다시 말했을 때: 마지막 회차가 출하기록에는 있는데 PO누적에는 아직 안 들어갔고(앞 실행이 중간에 꺼짐)
+    그 회차의 품목 · 수량이 이번에 만들려는 것과 같으면 그 회차의 계획. 아니면 None(새 회차를 만든다).
+
+    공장 서류로 만든 회차(factory-apply 가 마무리), PO누적을 읽을 수 없거나 이미 그 회차를 담고 있으면 None.
+    """
+    from workroom.po_ledger import read_ledger
+    last_rows = [r for r in _ship_rows(data) if r.get("PO번호") == ex.po_no and _round(r) == last]
+    if not last_rows or any(r.get("공장서류") for r in last_rows):
+        return None
+    last_qty: dict[str, Decimal] = {}
+    for r in last_rows:
+        key = part_key(r.get("파트넘버", ""))
+        last_qty[key] = exact(lambda: last_qty.get(key, Decimal(0)) + Decimal(r.get("수량", "0") or "0"))
+    before = dict(shipped)                               # 그 회차 전의 출하
+    for key, qty in last_qty.items():
+        before[key] = exact(lambda: before.get(key, Decimal(0)) - qty)
+    try:
+        ledger = {part_key(row.part): row.shipped for row in read_ledger(data) if row.po_no == ex.po_no}
+        again = build_plan(ex, before, quantities, vat)
+    except Exception:
+        return None
+    if not ledger or any(ledger.get(key) != before.get(key, Decimal(0)) for key in last_qty):
+        return None                                      # PO누적이 이미 그 회차를 담고 있다 = 앞 실행은 끝났다
+    return again if {part_key(line.part): line.qty for line in again.lines} == last_qty else None
+
+
+def _set_aside_orphans(data: Path, now: datetime, paths: list[Path]) -> list[str]:
+    """출하기록에 없는 회차 이름의 파일(앞 실행이 엑셀 작업 뒤 기록 전에 꺼져 남은 것)을 백업 폴더로 옮긴다. 옮긴 이름들."""
+    moved = []
+    for path in paths:
+        if path.exists():
+            if is_locked(path):
+                raise CidnError(f"{path.name} 가 열려 있습니다. 닫고 다시 하세요")
+            backup_copy(path, data / "백업", now)
+            path.unlink()
+            moved.append(path.name)
+    return moved
+
+
+def _finish_round(data: Path, now: datetime, ex: Extraction, plan: CidnPlan, round_no: int, file_name: str) -> CidnResult:
+    """앞 실행이 출하기록까지 쓰고 꺼진 회차를 마무리한다(PO누적만 다시 맞춤). 새 회차는 만들지 않는다."""
+    stem = round_stem(file_name, ex.po_no, round_no)
+    xlsx, pdf = data / CIDN_OUT / f"{stem}.xlsx", data / CIDN_OUT / f"{stem}.pdf"
+    notes = [f"앞서 같은 출하로 만들다 중간에 멈춘 {round_no}회차가 있어 새로 만들지 않고 그 회차를 마무리했습니다"
+             f"({ACCUM_FILE} 출하 · 남은 수량을 출하기록대로 맞춤). 정말 한 번 더 출하했으면 다시 말해 주세요"]
+    missing = [p.name for p in (xlsx, pdf) if not p.exists()]
+    if missing:
+        notes.append(f"그 회차 파일 {', '.join(missing)} 이 CIDN출력 폴더에 없습니다. 「CI DN 취소해 줘」 뒤 다시 만드세요")
+    try:
+        resync_po(data, now, ex.po_no, refresh={part_key(line.part) for line in plan.lines})
+    except Exception as e:
+        notes.append(f"{ACCUM_FILE} 의 출하 · 남은 수량을 고치지 못했습니다({e}). {sync_hint(ex.po_no)}")
+    return CidnResult(xlsx, pdf, plan, round_no, notes)
+
+
 def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now: datetime,
-              extraction: Path | None = None, sync_ledger: bool = True) -> CidnResult:
+              extraction: Path | None = None, sync_ledger: bool = True, factory_prints: "list[str] | tuple" = ()) -> CidnResult:
     """extraction: 방금 처리한 추출 JSON 을 알고 있으면 그것을 쓴다(없으면 추출 폴더에서 찾는다).
 
     sync_ledger: 만든 뒤 PO누적의 출하 · 남은 수량을 출하기록대로 다시 맞춘다(factory-apply 는 스스로 맞추므로 끈다).
+    factory_prints: 이 회차를 만든 공장 서류 지문들(출하기록 「공장서류」 칸에 남긴다. factory-apply 만 준다).
     """
     data = data_folder(repo)
     if sync_ledger and is_locked(ledger_path(data)):
@@ -465,18 +534,22 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
         raise CidnError("이 PC 에 엑셀이 없어 CI · DN 을 만들 수 없습니다")
 
     shipped, rounds = shipped_so_far(data, po_no)
+    if sync_ledger and rounds:                          # 같은 말을 다시 했는데 앞 실행이 중간에 꺼졌으면 새로 만들지 않고 마무리
+        again = _unfinished_plan(data, ex, shipped, rounds, quantities, settings.cidn.vat)
+        if again is not None:
+            return _finish_round(data, now, ex, again, rounds, settings.cidn.file_name)
     plan = build_plan(ex, shipped, quantities, settings.cidn.vat)
     round_no = rounds + 1
-    base = settings.cidn.file_name.format(PO번호=safe_name(po_no))
-    stem = Path(base).stem + ("" if round_no == 1 else f"_{round_no}")
+    stem = round_stem(settings.cidn.file_name, po_no, round_no)
     xlsx, pdf = data / CIDN_OUT / f"{stem}.xlsx", data / CIDN_OUT / f"{stem}.pdf"
-    existing = [p.name for p in (xlsx, pdf) if p.exists()]
-    if existing:
-        raise CidnError(f"같은 이름의 파일이 이미 있습니다: {', '.join(existing)}. 지우거나 옮긴 뒤 다시 하세요")
     if is_locked(data / SHIP_FILE):
         raise CidnError(f"{SHIP_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 하세요")
+    # 이 회차는 출하기록에 없다. 같은 이름 파일은 앞 실행이 엑셀 작업 뒤 기록 전에 꺼져 남은 것이므로 백업으로 옮기고 다시 만든다
+    moved = _set_aside_orphans(data, now, [xlsx, pdf])
 
     address, notes = resolve_address(data, template, ex)
+    if moved:
+        notes.append(f"앞서 중간에 멈춰 출하기록 없이 남은 파일({', '.join(moved)})을 백업 폴더로 옮기고 다시 만들었습니다")
 
     (data / CIDN_OUT).mkdir(exist_ok=True)
     shutil.copy2(template, xlsx)
@@ -501,7 +574,7 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
             raise CidnError(f"엑셀로 양식을 채우지 못했습니다: {detail}")
         raise CidnError("엑셀이 계산한 값이 프로그램 계산과 달라 파일을 지웠습니다(양식이 바뀌었을 수 있음): "
                         + (", ".join(problems) or "PDF 가 만들어지지 않음"))
-    _append_shipments(data, now, ex.po_no, round_no, plan, xlsx.name)
+    _append_shipments(data, now, ex.po_no, round_no, plan, xlsx.name, factory_prints)
     try:     # 서류와 출하기록은 이미 남았다. 실행기록을 못 써도 실패로 하지 않는다(실패로 알리면 다시 만들어 회차가 겹친다)
         with open(data / RUN_LOG, "ab") as f:
             new = f.tell() == 0
@@ -518,11 +591,8 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
 
 
 def _ship_rows(data: Path) -> list[dict]:
-    path = Path(data) / SHIP_FILE
-    if not path.exists():
-        return []
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        return list(csv.DictReader(f))
+    """출하기록의 줄들. 없으면 빈 목록, 망가졌으면(0바이트 · 머리글 없음 · 잘림) RecordFileError."""
+    return read_record_csv(Path(data) / SHIP_FILE, SHIP_REQUIRED)
 
 
 def _files_of(data: Path, rows: list[dict]) -> list[Path]:
@@ -555,18 +625,20 @@ def shipment_files(data: Path, po_no: str) -> list[Path]:
 
 
 def cancel_last_cidn(repo: Path, po_no: str, now: datetime) -> str:
-    """그 PO 의 마지막 회차 CI · DN 을 없던 일로 한다(파일을 지우고 출하기록에서 그 회차를 뺌). 주소를 고쳐 다시 만들 때 쓴다."""
+    """그 PO 의 마지막 회차 CI · DN 을 없던 일로 한다(파일을 지우고 출하기록에서 그 회차를 뺌). 주소를 고쳐 다시 만들 때 쓴다.
+
+    순서(검증2 F4): 파일 지우기 → PO누적 → 공장서류기록 「다시 처리」 → 맨 마지막에 출하기록(임시 파일 + 교체).
+    중간에 꺼져도 출하기록에는 그 회차가 남아 있으므로, 같은 명령을 다시 하면 같은 회차의 취소를 마저 끝낸다.
+    """
     data = data_folder(repo)
     path = data / SHIP_FILE
-    rows = []
-    if path.exists():
-        with open(path, encoding="utf-8-sig", newline="") as f:
-            rows = list(csv.DictReader(f))
+    rows = _ship_rows(data)
     mine = [r for r in rows if r.get("PO번호") == po_no]
     if not mine:
         raise CidnError(f"PO번호 {po_no} 의 출하 기록이 없습니다")
-    last = max(int(r.get("회차", "0") or 0) for r in mine)
-    gone = [r for r in mine if int(r.get("회차", "0") or 0) == last]
+    last = max(_round(r) for r in mine)
+    gone = [r for r in mine if _round(r) == last]
+    kept_rows = [r for r in rows if not (r.get("PO번호") == po_no and _round(r) == last)]
     files = set(_files_of(data, gone))
     from workroom.factory_docs import FACTORY_RECORD, read_records, reopen_round     # factory_docs 가 이 모듈을 부르므로 여기서
     tag = f"{po_no}:{last}"
@@ -580,31 +652,26 @@ def cancel_last_cidn(repo: Path, po_no: str, now: datetime) -> str:
     if locked:
         raise CidnError(f"열려 있는 파일이 있어 취소하지 못했습니다: {', '.join(sorted(locked))}. 닫고 다시 하세요")
     backup_copy(path, data / "백업", now)
-    import io
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\r\n")
-    writer.writerow(SHIP_COLUMNS)
-    for r in rows:
-        if r in gone:
-            continue
-        writer.writerow([r.get(col, "") for col in SHIP_COLUMNS])
-    path.write_bytes(BOM + buffer.getvalue().encode("utf-8"))
-    for file in files:
+    for file in sorted(files):
         file.unlink(missing_ok=True)
-    with open(data / RUN_LOG, "ab") as f:
-        new = f.tell() == 0
-        f.write((BOM if new else b"") + f"{now:%Y-%m-%d %H:%M:%S} CIDN취소 {po_no} {last}회차\r\n".encode("utf-8"))
     lines = [f"PO {po_no} 의 {last}회차 CI · DN 을 취소했습니다(파일을 지우고 출하기록에서 뺌, 출하기록 백업: 백업 폴더). "
              "이제 다시 만들 수 있습니다"]
-    try:
-        if resync_po(data, now, po_no, refresh={part_key(r.get("파트넘버", "")) for r in gone}):
+    try:     # 출하기록은 아직 그대로이므로 이 회차를 뺀 출하로 맞춘다
+        if resync_po(data, now, po_no, refresh={part_key(r.get("파트넘버", "")) for r in gone}, ship_rows=kept_rows):
             lines.append(f"{ACCUM_FILE} 의 출하 · 남은 수량도 출하기록대로 고쳤습니다")
     except Exception as e:
         lines.append(f"{ACCUM_FILE} 의 출하 · 남은 수량은 고치지 못했습니다({e}). {sync_hint(po_no)}")
-    remaining = {(r.get("PO번호", ""), int(r.get("회차", "0") or 0)) for r in rows if r not in gone}
+    remaining = {(r.get("PO번호", ""), _round(r)) for r in kept_rows}
     reopened, kept = reopen_round(data, now, po_no, last, remaining)
     if reopened:
         lines.append(f"이 회차를 만든 공장 서류 {len(reopened)}개({', '.join(reopened)})를 다시 처리할 수 있게 되돌렸습니다. "
                      "「공장 CI 왔어」로 다시 넣으면 고객 CI · DN(과 PL)을 다시 만듭니다")
     lines.extend(kept)
+    try:
+        with open(data / RUN_LOG, "ab") as f:
+            new = f.tell() == 0
+            f.write((BOM if new else b"") + f"{now:%Y-%m-%d %H:%M:%S} CIDN취소 {po_no} {last}회차\r\n".encode("utf-8"))
+    except OSError:
+        pass                                         # 실행기록은 덤이다. 못 써도 취소는 마저 한다
+    rewrite_record_csv(path, SHIP_COLUMNS, kept_rows)  # 마지막: 이것이 끝나야 「취소함」. 그 전에 꺼지면 다시 하면 이어서 한다
     return ". ".join(line.rstrip(".") for line in lines) + "."

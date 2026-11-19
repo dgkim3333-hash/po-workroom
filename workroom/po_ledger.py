@@ -155,12 +155,13 @@ def update_ledger(data: Path, now: datetime, change: Callable[[list[LedgerRow]],
 
 
 def resync_po(data: Path, now: datetime, po_no: str, refresh: "set[str] | frozenset[str]" = frozenset(),
-              touch: "Callable[[LedgerRow], None] | None" = None) -> list[LedgerRow]:
+              touch: "Callable[[LedgerRow], None] | None" = None, ship_rows: "list[dict] | None" = None) -> list[LedgerRow]:
     """그 PO 의 출하 수량 · 남은 수량 · 상태를 출하기록(정본)대로 다시 계산한다. 몇 번 해도 같다.
 
     마지막 출하: 출하 0 이면 비우고, 비어 있거나 refresh(파트넘버 열쇠)에 든 품목이면 출하기록의 마지막 날짜로.
     touch 는 다시 계산한 뒤 그 PO 의 줄마다 부른다(공장 DN 날짜 · 공장 주문번호를 넣을 때).
     PO누적이 없거나 그 PO 의 줄이 없으면 아무것도 쓰지 않고 빈 목록. 엑셀에 열려 있으면 LedgerError.
+    ship_rows: 출하기록 대신 쓸 줄들(cidn-cancel 이 출하기록을 고치기 전에 뺀 회차 없이 맞출 때).
     """
     from workroom.cidn import _ship_rows      # cidn 이 이 모듈을 부르므로 여기서 읽는다
     from workroom.markup import part_key
@@ -169,7 +170,7 @@ def resync_po(data: Path, now: datetime, po_no: str, refresh: "set[str] | frozen
         return []
     shipped: dict[str, Decimal] = {}
     last: dict[str, str] = {}
-    for rec in _ship_rows(data):
+    for rec in (_ship_rows(data) if ship_rows is None else ship_rows):
         if rec.get("PO번호") != po_no:
             continue
         key = part_key(rec.get("파트넘버", ""))

@@ -4,29 +4,30 @@ Claude 는 공장 서류 PDF 를 공장 서류 추출 JSON 으로 옮겨 적기�
 번호 이음 · 수량 대조 · PO 찾기 · 고객 서류 만들기 · PO누적 고치기는 모두 여기서 한다.
 고객 PL 은 이 모듈의 Shipment(짐 · 합계)로 customer_pl.make_pl 이 만든다(PL 이 같은 번호로 들어왔을 때, 또는 CI · DN 을 만든 번호의 PL 만 따로 들어왔을 때).
 """
-import csv
-import io
 import json
-import os
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from workroom.cidn import MAX_LINES, SHIP_FILE, CidnError, _find_extraction, make_cidn, shipped_so_far, sync_hint
-from workroom.config import FACTORY_IN, data_folder
-from workroom.customer_pl import PlError, make_pl
+from workroom.backup import backup_copy
+from workroom.cidn import (
+    MAX_LINES, SHIP_FILE, CidnError, CidnResult, _find_extraction, _round, _ship_rows, make_cidn, shipped_so_far, sync_hint,
+)
+from workroom.config import CIDN_OUT, FACTORY_IN, data_folder
+from workroom.customer_pl import PL_NAME, PlError, make_pl
 from workroom.excel_out import is_locked
 from workroom.extraction import STATE_READ, STATE_UNREADABLE, STYLES, ExtractionError, _check_ambiguous
 from workroom.factory_codes import FACTORY_FILE, FactoryCode, customers_for, load_factory
-from workroom.markup import item_code
+from workroom.markup import item_code, part_key
 from workroom.numbers import EU, AmountError, exact, parse_amount
 from workroom.po_ledger import ACCUM_FILE, LedgerRow, ledger_path, read_ledger, resync_po
-from workroom.records import Pending, drop_reading, fingerprint
+from workroom.records import Pending, append_record_csv, drop_reading, fingerprint, read_record_csv, safe_name
 
 FACTORY_RECORD = "공장서류기록.csv"
 FACTORY_COLUMNS = ["처리일시", "원본파일", "원본지문", "종류", "번호", "상태", "PO번호", "사유", "회차"]
+FACTORY_REQUIRED = ["처리일시", "원본지문", "상태"]     # 옛 공장서류기록에도 있던 칸. 없으면 망가진 파일
 DONE_STATE, CHECK = "만듦", "확인필요"
 HAND = "손으로 처리함"        # 공장 서류로 못 만들어 cidn 으로 손으로 만든 서류(factory-done). 다시 쓰지 않는다
 REOPEN = "다시 처리"          # 이 서류로 만든 회차를 cidn-cancel 로 취소해 다시 넣을 수 있게 된 서류
@@ -405,44 +406,14 @@ def plan_customer_docs(shipments: list[Shipment], factory: dict[str, FactoryCode
 
 
 # ---- 공장서류기록 ----
-def _upgrade_header(path: Path) -> None:
-    """옛 공장서류기록(회차 칸 없음)이면 머리글을 지금 칸으로 바꿔 다시 쓴다(옛 줄의 새 칸은 빈 글자)."""
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        reader = csv.reader(f)
-        header = next(reader, [])
-        if header == FACTORY_COLUMNS:
-            return
-        body = [dict(zip(header, row)) for row in reader if row]
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\r\n")
-    writer.writerow(FACTORY_COLUMNS)
-    for row in body:
-        writer.writerow([row.get(col, "") or "" for col in FACTORY_COLUMNS])
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_bytes(b"\xef\xbb\xbf" + buffer.getvalue().encode("utf-8"))
-    os.replace(temp, path)
-
-
 def append_record(data: Path, row: dict) -> None:
-    path = Path(data) / FACTORY_RECORD
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\r\n")
-    new = not path.exists() or path.stat().st_size == 0
-    if not new:
-        _upgrade_header(path)
-    if new:
-        writer.writerow(FACTORY_COLUMNS)
-    writer.writerow([str(row.get(col, "") or "").replace("\r", " ").replace("\n", " ") for col in FACTORY_COLUMNS])
-    with open(path, "ab") as f:
-        f.write((b"\xef\xbb\xbf" if new else b"") + buffer.getvalue().encode("utf-8"))
+    """공장서류기록에 한 줄. 옛 머리글(회차 칸 없음)이면 먼저 지금 칸으로 바꿔 다시 쓴다(임시 파일 + 교체). 망가진 파일이면 RecordFileError."""
+    append_record_csv(Path(data) / FACTORY_RECORD, FACTORY_COLUMNS, FACTORY_REQUIRED, [row])
 
 
 def read_records(data: Path) -> list[dict]:
-    path = Path(data) / FACTORY_RECORD
-    if not path.exists():
-        return []
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        return list(csv.DictReader(f))
+    """공장서류기록의 줄들. 없으면 빈 목록, 망가졌으면(0바이트 · 머리글 없음 · 잘림) RecordFileError."""
+    return read_record_csv(Path(data) / FACTORY_RECORD, FACTORY_REQUIRED)
 
 
 def latest_records(data: Path) -> dict[str, dict]:
@@ -642,6 +613,71 @@ def _differs_from_made(data: Path, latest: dict[str, dict], dn: FactoryDoc) -> l
     return out
 
 
+ALREADY_MADE = "이미 만든 서류 — 기록을 채움"
+
+
+def _journal_rows(data: Path, prints: set[str]) -> list[dict]:
+    """출하기록에서 「공장서류」 칸에 이 지문들 가운데 하나라도 적힌 줄(앞 실행이 이 공장 서류로 만든 회차)."""
+    if not prints:
+        return []
+    return [r for r in _ship_rows(data) if set((r.get("공장서류") or "").split()) & prints]
+
+
+def _add_back(ledger: list[LedgerRow], journal: list[dict]) -> None:
+    """앞 실행이 만든 출하를 PO누적 줄(메모리)에서 되돌려, 처음과 같은 PO 를 찾게 한다(다 출하해 남은 0 이 된 PO 도 찾음)."""
+    back: dict[tuple[str, str], Decimal] = {}
+    for r in journal:
+        key = (r.get("PO번호", ""), part_key(r.get("파트넘버", "")))
+        back[key] = exact(lambda: back.get(key, Decimal(0)) + Decimal(r.get("수량", "0") or "0"))
+    for row in ledger:
+        qty = back.get((row.po_no, part_key(row.part)))
+        if qty:
+            row.shipped = exact(lambda: row.shipped - qty)
+            row.left = exact(lambda: row.left + qty)
+
+
+def _pl_paths(data: Path, po_no: str, number: str) -> tuple[Path, Path]:
+    stem = Path(PL_NAME.format(PO번호=safe_name(po_no), 번호=safe_name(number))).stem
+    return data / CIDN_OUT / f"{stem}.xlsx", data / CIDN_OUT / f"{stem}.pdf"
+
+
+def _made_before(data: Path, journal: list[dict], plan: CustomerShipment, prints: list[str],
+                 core: list[str]) -> "CidnResult | None":
+    """이 PO 의 고객 CI · DN 을 앞 실행이 이 공장 서류로 이미 만들었으면(출하기록에 지문이 있음) 그 회차. 아니면 None.
+
+    이미 만든 회차가 이번 출하와 맞지 않거나(수량 · CI · DN 서류가 다름) 파일이 없으면(취소하다 멈춤) CidnError — 다시 만들지 않는다.
+    core: 이번 출하의 CI · DN 지문(PL 은 수량과 상관없어 뒤늦게 함께 넣어도 같은 출하로 본다).
+    """
+    mine = [r for r in journal if r.get("PO번호") == plan.po_no and set((r.get("공장서류") or "").split()) & set(prints)]
+    if not mine:
+        return None
+    rounds = sorted({_round(r) for r in mine})
+    where = f"PO {plan.po_no} {', '.join(f'{n}회차' for n in rounds)}"
+    if len(rounds) != 1:
+        raise CidnError(f"이 공장 서류로 만든 출하가 {where} 로 여럿 있어 어느 것인지 알 수 없습니다. 대표에게 알려 주세요")
+    round_no = rounds[0]
+    rows = [r for r in _ship_rows(data) if r.get("PO번호") == plan.po_no and _round(r) == round_no]
+    tags = {t for r in rows for t in (r.get("공장서류") or "").split()}
+    done: dict[str, Decimal] = {}
+    for r in rows:
+        key = part_key(r.get("파트넘버", ""))
+        done[key] = exact(lambda: done.get(key, Decimal(0)) + Decimal(r.get("수량", "0") or "0"))
+    want = {part_key(part): qty for part, qty in plan.quantities.items()}
+    if not set(core) <= tags or done != want:
+        raise CidnError(f"이 공장 서류로 앞서 만들다 멈춘 {where} 가 이번 서류와 맞지 않습니다(서류나 수량이 다름). "
+                        "다시 만들지 않았습니다. 대표에게 알려 주세요")
+    name = rows[0].get("파일", "")
+    xlsx = data / CIDN_OUT / name
+    pdf = xlsx.with_suffix(".pdf")
+    missing = [p.name for p in (xlsx, pdf) if not name or not p.exists()]
+    if missing:
+        raise CidnError(f"이 공장 서류로 만든 {where} 가 출하기록에는 있는데 파일({', '.join(missing) or name})이 없습니다"
+                        f"(취소하다 멈췄을 수 있음). 「PO번호 {plan.po_no} CI DN 취소해 줘」를 다시 한 뒤 이 서류를 다시 넣으세요")
+    note = (f"{ALREADY_MADE}: 앞서 중간에 멈춘 {round_no}회차({xlsx.name})를 새로 만들지 않고 공장서류기록 · "
+            f"{ACCUM_FILE} 만 마저 고쳤습니다")
+    return CidnResult(xlsx, pdf, None, round_no, [note])
+
+
 def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> FactoryResult:
     """이번에 들어온 공장 서류 추출 JSON 모두로 고객 CI · DN 을 만들고 PO누적을 고친다."""
     data = data_folder(repo)
@@ -730,8 +766,17 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> Fa
             kept.append(doc)
     docs = kept
 
+    # 앞 실행이 이 서류들로 고객 CI · DN 과 출하기록까지 만들고 공장서류기록을 쓰기 전에 꺼졌으면(검증2 F1),
+    # 출하기록 「공장서류」 칸에 이 서류들의 지문이 남아 있다. 그 출하는 다시 만들지 않고 기록만 채운다.
+    journal = _journal_rows(data, {d.fingerprint for d in docs})
+    for po_no in dict.fromkeys(r.get("PO번호", "") for r in journal):
+        try:                                           # 앞 실행이 PO누적을 고치기 전에 꺼졌을 수 있다. 출하기록대로 먼저 맞춘다
+            resync_po(data, now, po_no)
+        except Exception:
+            pass                                       # 아래에서 그 PO 를 마무리할 때 다시 맞추고 알린다
     factory = load_factory(data / FACTORY_FILE)
     ledger = read_ledger(data)
+    _add_back(ledger, journal)
 
     def pl_alone(group: list[FactoryDoc]) -> None:
         """CI · DN 은 앞서 만든 번호의 PL 만 들어왔을 때: 고객 PL 만 만든다(CI · DN · PO누적은 그대로)."""
@@ -849,8 +894,15 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> Fa
                 finish(shipment)
 
     for plan in plans:
+        prints = list(dict.fromkeys(d.fingerprint for s in plan.shipments for d in group_of[id(s)]))
+        core = [d.fingerprint for s in plan.shipments for d in group_of[id(s)] if d.kind != "PL"]
+        recovered = False
         try:
-            made = make_cidn(Path(repo), plan.po_no, plan.quantities, now, sync_ledger=False)
+            found = _made_before(data, journal, plan, prints, core)
+            if found is not None:
+                made, recovered = found, True
+            else:
+                made = make_cidn(Path(repo), plan.po_no, plan.quantities, now, sync_ledger=False, factory_prints=prints)
         except Exception as e:       # CidnError 밖의 뜻밖의 오류(추출 파일 등)도 그 PO 만 확인필요로 두고 다른 PO 는 이어 간다
             for shipment in plan.shipments:
                 failed_by[id(shipment)].append(f"PO {plan.po_no}: {e}")
@@ -888,7 +940,15 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> Fa
                 usable.append(s)
         if usable:
             try:
-                pls = make_pl(Path(repo), CustomerShipment(plan.po_no, plan.quantities, usable), factory, made.round_no)
+                targets = [_pl_paths(data, plan.po_no, s.number) for s in usable]
+                if recovered and all(x.exists() and p.exists() for x, p in targets):
+                    pls = targets                         # 앞 실행이 고객 PL 까지 만들었다
+                else:
+                    if recovered:                         # 앞 실행이 PL 을 만들다 꺼져 남은 반쪽 파일은 백업으로 옮기고 다시 만든다
+                        for path in (p for pair in targets for p in pair if p.exists()):
+                            backup_copy(path, data / "백업", now)
+                            path.unlink()
+                    pls = make_pl(Path(repo), CustomerShipment(plan.po_no, plan.quantities, usable), factory, made.round_no)
                 entry.pl_xlsx = ", ".join(x.name for x, _ in pls)
                 entry.pl_pdf = ", ".join(p.name for _, p in pls)
                 for s in usable:

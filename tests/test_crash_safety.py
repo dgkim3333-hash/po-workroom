@@ -1,0 +1,541 @@
+"""중간에 꺼져도 두 번 만들지 않게(검증2 F1 · F3 · F4 · F5) · 기록 파일 안전 쓰기 · 작은 고침(M4 · M6 · M10 · M13).
+
+꺼짐 흉내: 데이터 폴더에 쓰는 N번째 동작(파일 열기 · 교체 · 지우기 · 복사) 직전에 Crash(BaseException)를 일으킨다.
+그 뒤 같은 명령을 다시 실행하고, 장부끼리(출하기록 · PO누적 · 공장서류기록 · TP기록 · 결과 파일)가 맞는지 본다.
+"""
+import builtins
+import io
+import os
+import shutil
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+import openpyxl
+import pytest
+
+from tests.test_cidn import make_template
+from tests.test_cli import run
+from tests.test_process import FOUR_LINES, put_po
+from tests.test_tp import put_codes, put_tp
+from workroom.cidn import SHIP_FILE, CidnError, _ship_rows, build_plan, cancel_last_cidn, make_cidn, shipped_so_far
+from workroom.factory_docs import FACTORY_RECORD, latest_records, pending_factory, read_records
+from workroom.init_data import init_workroom
+from workroom.markup import part_key
+from workroom.po_ledger import read_ledger
+from workroom.process import process_one
+from workroom.records import (
+    RECORD_FILE, RecordFileError, append_record, append_record_csv, fingerprint, read_record_csv, read_records as po_records,
+    work_names,
+)
+from workroom.tp import APPLYING, TP_RECORD, USED, latest_tp, read_tp_records
+
+NOW = datetime(2026, 11, 16, 10, 0, 0)
+LATER = datetime(2026, 11, 16, 11, 0, 0)
+F1, F2 = "ACMEMODEL1-00000001", "ACMEMODEL2-00000002"
+
+
+class Crash(BaseException):
+    """전원 꺼짐 흉내. Exception 이 아니라서 프로그램의 except Exception 에 잡히지 않는다."""
+
+
+class Injector:
+    def __init__(self, root: Path, at: int):
+        self.root = os.path.normcase(os.path.abspath(root))
+        self.at, self.count, self.ops = at, 0, []
+
+    def hit(self, kind, p):
+        try:
+            text = os.path.normcase(os.path.abspath(os.fspath(p)))
+        except TypeError:
+            return
+        if not text.startswith(self.root):
+            return
+        self.count += 1
+        self.ops.append(f"{self.count} {kind} {Path(text).name}")
+        if self.at and self.count == self.at:
+            raise Crash(self.ops[-1])
+
+
+def inject(mp, root, at):
+    """데이터 폴더에 쓰는 동작마다 세고, at 번째 직전에 Crash. at=0 이면 세기만."""
+    inj = Injector(root, at)
+    real_open = builtins.open
+
+    def open_(file, mode="r", *a, **k):
+        if isinstance(file, (str, bytes, os.PathLike)) and any(c in mode for c in "wax+"):
+            inj.hit(f"open[{mode}]", file)
+        return real_open(file, mode, *a, **k)
+    mp.setattr(builtins, "open", open_)
+    mp.setattr(io, "open", open_)
+    for name in ("replace", "rename", "unlink", "remove"):
+        real = getattr(os, name)
+
+        def wrap(src, *a, _real=real, _name=name, **k):
+            inj.hit(_name, src)
+            return _real(src, *a, **k)
+        mp.setattr(os, name, wrap)
+    for name in ("copy2", "copyfile"):
+        real = getattr(shutil, name)
+
+        def wrap(src, dst, *a, _real=real, _name=name, **k):
+            inj.hit(_name, dst)
+            return _real(src, dst, *a, **k)
+        mp.setattr(shutil, name, wrap)
+    return inj
+
+
+def fake_excel(mp):
+    """엑셀 대신: 양식 사본은 그대로 두고 PDF 만 만든다. 값 검증은 통과로 본다."""
+    def job(job):
+        Path(job["pdf"]).write_bytes(b"%PDF fake")
+        return True, ""
+    mp.setattr("workroom.cidn.excel_available", lambda: True)
+    mp.setattr("workroom.cidn.run_excel_job", job)
+    mp.setattr("workroom.cidn._verify", lambda *a, **k: [])
+
+
+def base(tmp_path, name="base"):
+    repo, data = tmp_path / f"{name}_repo", tmp_path / f"{name}_data"
+    repo.mkdir()
+    init_workroom(repo, data)
+    put_codes(data)
+    make_template(data / "CIDN양식.xlsx")
+    return repo, data
+
+
+def clone(tmp_path, repo, data, name):
+    """준비해 둔 상태를 새 폴더에 복사(사례마다 처음 상태에서 시작)."""
+    new_repo, new_data = tmp_path / f"{name}_repo", tmp_path / f"{name}_data"
+    shutil.copytree(data, new_data)
+    shutil.copytree(repo, new_repo)
+    (new_repo / "작업실위치.txt").write_text(str(new_data), encoding="utf-8")
+    return new_repo, new_data
+
+
+def put_factory_ci(data, name, number, lines, order=""):
+    import json
+    pdf = data / "Factory CIDN" / name
+    pdf.write_bytes(b"%PDF fake factory " + name.encode())
+    print_ = fingerprint(pdf)
+    js = work_names(data, print_)[1]
+    js.parent.mkdir(parents=True, exist_ok=True)
+    body = {"원본파일": name, "원본지문": print_, "읽기상태": "읽음", "읽지못한이유": "", "종류": "CI", "번호": number,
+            "날짜": "2026-11-12", "공장주문번호": order, "숫자표기": "1,234.56",
+            "품목": [{"공장품목코드": c, "수량": q, "출하수량": "", "남은수량": ""} for c, q in lines],
+            "짐": [], "합계": {}, "메모": "", "출발지": ""}
+    js.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+    return pdf, js
+
+
+def ship_sums(data):
+    sums = {}
+    for r in _ship_rows(data):
+        key = (r["PO번호"], part_key(r["파트넘버"]))
+        sums[key] = sums.get(key, Decimal(0)) + Decimal(r["수량"])
+    return sums
+
+
+def assert_books_agree(data):
+    """PO누적 출하 = 출하기록 합, 남은 = 주문 − 출하, 출하기록의 파일이 CIDN출력에 있다."""
+    sums = ship_sums(data)
+    for row in read_ledger(data):
+        assert row.shipped == sums.get((row.po_no, part_key(row.part)), Decimal(0)), (row.po_no, row.part, row.shipped)
+        assert row.left == row.ordered - row.shipped
+    for r in _ship_rows(data):
+        assert (data / "CIDN출력" / r["파일"]).exists(), r["파일"]
+
+
+def rounds_of(data, po_no):
+    return sorted({r["회차"] for r in _ship_rows(data) if r["PO번호"] == po_no})
+
+
+# ---- F1 factory-apply: 한 공장 서류 → PO 둘(검증 3 의 15곳 모두) ----
+def _multi_base(tmp_path):
+    repo, data = base(tmp_path)
+    _, js = put_po(data, name="ACME_PO_2001.pdf", content=b"%PDF 2001", PO번호="PO-2001", 품목=[FOUR_LINES[0]], PO합계="97,000")
+    assert process_one(repo, js, NOW).status == "성공"
+    _, js = put_po(data, name="ACME_PO_2002.pdf", content=b"%PDF 2002", PO번호="PO-2002", 품목=[FOUR_LINES[1]], PO합계="7,400")
+    assert process_one(repo, js, NOW).status == "성공"
+    return repo, data
+
+
+def _multi_ok(data, js):
+    assert rounds_of(data, "PO-2001") == ["1"] and rounds_of(data, "PO-2002") == ["1"]
+    assert ship_sums(data) == {("PO-2001", "vts-cdu-300"): Decimal(5), ("PO-2002", "vts-mfd-12"): Decimal(4)}
+    assert_books_agree(data)
+    made = [r for r in read_records(data) if r["상태"] == "만듦"]
+    assert len(made) == 1 and set(made[0]["PO번호"].split(", ")) == {"PO-2001", "PO-2002"}, read_records(data)
+    assert set(made[0]["회차"].split(", ")) == {"PO-2001:1", "PO-2002:1"}
+    assert pending_factory(data) == []
+    names = sorted(p.name for p in (data / "CIDN출력").iterdir())
+    assert names == ["CIDN_PO-2001.pdf", "CIDN_PO-2001.xlsx", "CIDN_PO-2002.pdf", "CIDN_PO-2002.xlsx"]
+    rows = {r.po_no: r for r in read_ledger(data)}
+    assert rows["PO-2001"].left == Decimal(5) and rows["PO-2002"].left == Decimal(0)
+
+
+def test_factory_apply_crash_at_every_write_point_never_doubles(tmp_path, capsys, monkeypatch):
+    fake_excel(monkeypatch)
+    repo0, data0 = _multi_base(tmp_path)
+    lines = [(F1, "5"), (F2, "4")]
+    # 한 번 끝까지 해 보며 쓰기 동작 수를 센다
+    repo, data = clone(tmp_path, repo0, data0, "dry")
+    _, js = put_factory_ci(data, "ci_multi.pdf", "DN-0100", lines)
+    with pytest.MonkeyPatch.context() as mp:
+        inj = inject(mp, data, 0)
+        code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    assert code == 0 and out.splitlines()[0] == "결과: 만듦", out
+    _multi_ok(data, js)
+    total = inj.count
+    assert total >= 15, inj.ops
+    for n in range(1, total + 1):
+        repo, data = clone(tmp_path, repo0, data0, f"n{n:02d}")
+        _, js = put_factory_ci(data, "ci_multi.pdf", "DN-0100", lines)
+        with pytest.MonkeyPatch.context() as mp:
+            inj = inject(mp, data, n)
+            with pytest.raises(Crash):
+                run(capsys, "--repo", str(repo), "factory-apply", str(js))
+        capsys.readouterr()
+        code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))     # 같은 명령을 다시
+        assert code == 0, (n, inj.ops[-1], out)
+        try:
+            _multi_ok(data, js)
+        except AssertionError as e:
+            raise AssertionError(f"{n}번째 쓰기({inj.ops[-1]}) 직전에 꺼진 뒤 다시 실행: {out}") from e
+        code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))     # 한 번 더 해도 그대로
+        assert out.splitlines()[0] == "결과: 건너뜀", out
+        _multi_ok(data, js)
+
+
+def test_factory_apply_recovery_says_it_only_filled_the_records(tmp_path, capsys, monkeypatch):
+    fake_excel(monkeypatch)
+    repo, data = _multi_base(tmp_path)
+    _, js = put_factory_ci(data, "ci_multi.pdf", "DN-0100", [(F1, "5"), (F2, "4")])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("workroom.factory_docs.append_record", lambda *a, **k: (_ for _ in ()).throw(Crash("공장서류기록 직전")))
+        with pytest.raises(Crash):
+            run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    capsys.readouterr()
+    assert {r["공장서류"] for r in _ship_rows(data)} == {fingerprint(data / "Factory CIDN" / "ci_multi.pdf")}
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    assert code == 0 and out.splitlines()[0] == "결과: 만듦", out
+    assert out.count("이미 만든 서류 — 기록을 채움") == 2 and "CIDN_PO-2001_2" not in out, out
+    _multi_ok(data, js)
+
+
+def test_factory_apply_half_cancelled_round_is_not_made_again(tmp_path, capsys, monkeypatch):
+    """출하기록에는 그 서류의 회차가 남았는데 파일이 없으면(취소하다 멈춤) 새로 만들지 않고 취소를 다시 하라고 한다."""
+    fake_excel(monkeypatch)
+    repo, data = _multi_base(tmp_path)
+    _, js = put_factory_ci(data, "ci_one.pdf", "DN-0200", [(F1, "5")])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("workroom.factory_docs.append_record", lambda *a, **k: (_ for _ in ()).throw(Crash("기록 직전")))
+        with pytest.raises(Crash):
+            run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    capsys.readouterr()
+    for name in ("CIDN_PO-2001.xlsx", "CIDN_PO-2001.pdf"):
+        (data / "CIDN출력" / name).unlink()
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    assert out.splitlines()[0] == "결과: 확인필요" and "취소해 줘" in out, out
+    assert rounds_of(data, "PO-2001") == ["1"]
+
+
+def test_factory_apply_old_ship_record_header_is_upgraded(tmp_path, capsys, monkeypatch):
+    """옛 출하기록(공장서류 칸 없음)에 덧붙일 때 머리글을 바꿔 다시 쓰고 옛 줄은 그대로 둔다."""
+    fake_excel(monkeypatch)
+    repo, data = _multi_base(tmp_path)
+    (data / SHIP_FILE).write_bytes("﻿일시,PO번호,회차,파트넘버,수량,파일\r\n2026-11-01 09:00:00,PO-OLD,1,X-1,2,CIDN_PO-OLD.xlsx\r\n"
+                                   .encode("utf-8"))
+    _, js = put_factory_ci(data, "ci_one.pdf", "DN-0300", [(F2, "4")])
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    assert code == 0 and out.splitlines()[0] == "결과: 만듦", out
+    raw = (data / SHIP_FILE).read_bytes().decode("utf-8-sig")
+    assert raw.splitlines()[0] == "일시,PO번호,회차,파트넘버,수량,파일,공장서류"
+    rows = _ship_rows(data)
+    assert [(r["PO번호"], r["공장서류"]) for r in rows] == [("PO-OLD", ""), ("PO-2002", fingerprint(data / "Factory CIDN" / "ci_one.pdf"))]
+
+
+# ---- cidn(사용자 명령): 다시 말해도 같은 회차를 또 만들지 않음 · 기록 없이 남은 파일 ----
+def _golden(tmp_path, capsys, monkeypatch):
+    """PO-1001 정리 + 공장 CI(DN-0001, VTS-CDU-300 4대)로 1회차를 만든 상태."""
+    fake_excel(monkeypatch)
+    repo, data = base(tmp_path)
+    assert process_one(repo, put_po(data)[1], NOW).status == "성공"
+    _, js = put_factory_ci(data, "ci1.pdf", "DN-0001", [(F1, "4")], order="ACME-ORD-1")
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    assert code == 0 and out.splitlines()[0] == "결과: 만듦", out
+    return repo, data
+
+
+def test_cidn_crash_at_every_write_point_then_same_command(tmp_path, capsys, monkeypatch):
+    repo0, data0 = _golden(tmp_path, capsys, monkeypatch)
+    args = ["cidn", "PO-1001", "--qty", "VTS-MFD-12=1"]
+    repo, data = clone(tmp_path, repo0, data0, "dry")
+    with pytest.MonkeyPatch.context() as mp:
+        inj = inject(mp, data, 0)
+        code, out = run(capsys, "--repo", str(repo), *args)
+    assert code == 0, out
+    total = inj.count
+    for n in range(1, total + 1):
+        repo, data = clone(tmp_path, repo0, data0, f"c{n:02d}")
+        with pytest.MonkeyPatch.context() as mp:
+            inj = inject(mp, data, n)
+            with pytest.raises(Crash):
+                run(capsys, "--repo", str(repo), *args)
+        capsys.readouterr()
+        code, out = run(capsys, "--repo", str(repo), *args)
+        assert code == 0, (n, inj.ops[-1], out)
+        assert rounds_of(data, "PO-1001") == ["1", "2"], (n, inj.ops[-1], out)
+        assert (data / "CIDN출력" / "CIDN_PO-1001_2.xlsx").exists() and (data / "CIDN출력" / "CIDN_PO-1001_2.pdf").exists()
+        assert_books_agree(data)
+
+
+def test_cidn_same_command_after_crash_before_ledger_finishes_round(tmp_path, capsys, monkeypatch):
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("workroom.cidn.resync_po", lambda *a, **k: (_ for _ in ()).throw(Crash("PO누적 직전")))
+        with pytest.raises(Crash):
+            run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
+    capsys.readouterr()
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
+    assert code == 0 and "(2회차)" in out and "마무리했습니다" in out, out
+    assert rounds_of(data, "PO-1001") == ["1", "2"]
+    assert_books_agree(data)
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")    # 끝난 뒤 다시 말하면 새 회차
+    assert code == 0 and "(3회차)" in out, out
+
+
+def test_cidn_leftover_file_without_record_is_moved_to_backup(tmp_path, capsys, monkeypatch):
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    (data / "CIDN출력" / "CIDN_PO-1001_2.xlsx").write_bytes(b"half")       # 앞 실행이 엑셀 작업 뒤 기록 전에 꺼져 남은 것
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
+    assert code == 0 and "(2회차)" in out and "백업 폴더로 옮기고" in out, out
+    assert [p.read_bytes() for p in (data / "백업").glob("CIDN_PO-1001_2_*.xlsx")] == [b"half"]
+
+
+# ---- F4 · F5 cidn-cancel ----
+def _cancel_ok(data):
+    assert rounds_of(data, "PO-1001") == []
+    assert not list((data / "CIDN출력").glob("CIDN_PO-1001*"))
+    assert_books_agree(data)
+    latest = latest_records(data)
+    assert [r["상태"] for r in latest.values()] == ["다시 처리"]
+    assert [p.path.name for p in pending_factory(data)] == ["ci1.pdf"]
+
+
+def test_cidn_cancel_crash_at_every_write_point_then_again(tmp_path, capsys, monkeypatch):
+    repo0, data0 = _golden(tmp_path, capsys, monkeypatch)
+    repo, data = clone(tmp_path, repo0, data0, "dry")
+    with pytest.MonkeyPatch.context() as mp:
+        inj = inject(mp, data, 0)
+        code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")
+    assert code == 0, out
+    _cancel_ok(data)
+    total = inj.count
+    assert inj.ops[-1].endswith("replace ~출하기록.csv.tmp"), inj.ops          # 출하기록은 맨 마지막에 임시 파일 + 교체
+    for n in range(1, total + 1):
+        repo, data = clone(tmp_path, repo0, data0, f"k{n:02d}")
+        with pytest.MonkeyPatch.context() as mp:
+            inj = inject(mp, data, n)
+            with pytest.raises(Crash):
+                run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")
+        capsys.readouterr()
+        assert (data / SHIP_FILE).stat().st_size > 0
+        code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")
+        assert code == 0 and "1회차" in out, (n, inj.ops[-1], out)
+        _cancel_ok(data)
+        _, js = put_factory_ci(data, "ci1.pdf", "DN-0001", [(F1, "4")], order="ACME-ORD-1")   # 공장 서류로 다시 만들 수 있다
+        code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+        assert out.splitlines()[0] == "결과: 만듦" and rounds_of(data, "PO-1001") == ["1"], (n, out)
+        assert_books_agree(data)
+
+
+def test_cidn_cancel_torn_write_keeps_ship_record(tmp_path, capsys, monkeypatch):
+    """출하기록을 쓰려고 연 직후 꺼져도(쓰다 만 파일) 진짜 출하기록은 그대로다(F5)."""
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    before = (data / SHIP_FILE).read_bytes()
+    real_open = builtins.open
+
+    def torn(file, mode="r", *a, **k):
+        handle = real_open(file, mode, *a, **k)
+        if "w" in mode and str(file).endswith("출하기록.csv.tmp"):
+            raise Crash("쓰다 만 파일")
+        return handle
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(builtins, "open", torn)
+        mp.setattr(io, "open", torn)
+        with pytest.raises(Crash):
+            cancel_last_cidn(repo, "PO-1001", LATER)
+    import gc
+    gc.collect()
+    assert (data / SHIP_FILE).read_bytes() == before
+    code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")
+    assert code == 0, out
+    _cancel_ok(data)
+
+
+# ---- F3 tp-apply ----
+def _tp_base(tmp_path):
+    repo, data = base(tmp_path)
+    assert process_one(repo, put_po(data)[1], NOW).status == "성공"
+    return repo, data
+
+
+def _tp_ok(repo, data):
+    assert {r.tp for r in read_ledger(data) if r.po_no == "PO-1001"} == {"Q000001"}
+    ws = openpyxl.load_workbook(data / "키인파일출력" / "키인_PO-1001.xlsx")["키인"]
+    assert str(ws["B5"].value).startswith("Q000001 · ")
+    latest = list(latest_tp(data).values())
+    assert [(r["상태"], r["PO번호"]) for r in latest] == [(USED, "PO-1001")]
+    # 같은 품목 · 수량의 새 PO 를 정리해도 이 TP 는 또 쓰지 않는다
+    _, js = put_po(data, name="ACME_PO_1003.pdf", content=b"%PDF 1003", PO번호="PO-1003")
+    assert process_one(repo, js, LATER).status == "성공"
+    assert {r.tp for r in read_ledger(data) if r.po_no == "PO-1003"} == {""}
+
+
+def test_tp_apply_crash_at_every_write_point_then_same_command(tmp_path, capsys):
+    repo0, data0 = _tp_base(tmp_path)
+    repo, data = clone(tmp_path, repo0, data0, "dry")
+    _, tpjs = put_tp(data)
+    with pytest.MonkeyPatch.context() as mp:
+        inj = inject(mp, data, 0)
+        code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+    assert code == 0 and out.splitlines()[0] == "결과: 넣음", out
+    total = inj.count
+    assert "tp기록.csv" in inj.ops[0].lower(), inj.ops                  # 「넣는 중」을 맨 먼저 적는다
+    for n in range(1, total + 1):
+        repo, data = clone(tmp_path, repo0, data0, f"t{n:02d}")
+        _, tpjs = put_tp(data)
+        with pytest.MonkeyPatch.context() as mp:
+            inj = inject(mp, data, n)
+            with pytest.raises(Crash):
+                run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+        capsys.readouterr()
+        code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+        first = out.splitlines()[0]
+        assert code == 0 and (first == "결과: 넣음" or (first == "결과: 건너뜀" and n == total)), (n, inj.ops[-1], out)
+        _tp_ok(repo, data)
+
+
+def test_tp_left_in_ledger_by_old_version_is_finished_not_reused(tmp_path, capsys):
+    """옛 판이 PO누적 · 키인에 넣고 TP기록 전에 꺼진 TP: 다시 넣으면 그 PO 로 마무리하고, 새 PO 에는 쓰지 않는다."""
+    repo, data = _tp_base(tmp_path)
+    _, tpjs = put_tp(data)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("workroom.tp.record", lambda *a, **k: None)          # 옛 판처럼 TP기록 없이 키인 · PO누적만
+        run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+    capsys.readouterr()
+    assert read_tp_records(data) == []
+    from workroom.tp import WAIT, record
+    record(data, NOW, "tp_Q000001.pdf", fingerprint(data / "Approved TP" / "tp_Q000001.pdf"), WAIT, "", "맞는 PO 가 아직 없습니다")
+    _, js = put_po(data, name="ACME_PO_1003.pdf", content=b"%PDF 1003", PO번호="PO-1003")
+    assert process_one(repo, js, LATER).status == "성공"
+    assert {r.tp for r in read_ledger(data) if r.po_no == "PO-1003"} == {""}
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+    assert code == 0 and out.splitlines()[0] == "결과: 넣음" and "PO-1001" in out, out
+    assert {r.tp for r in read_ledger(data)} == {"Q000001", ""}
+
+
+# ---- F5 망가진 기록 파일: 빈 기록으로 보지 않는다 ----
+RECORDS = [RECORD_FILE, SHIP_FILE, FACTORY_RECORD, TP_RECORD]
+
+
+@pytest.mark.parametrize("name", RECORDS)
+@pytest.mark.parametrize("raw, why", [
+    (b"", "0바이트"),
+    ("﻿2026-11-16 10:00:00,a,b,c\r\n".encode("utf-8"), "머리글"),
+    (b"\xff\xfe\x00garbage", "글자"),
+])
+def test_broken_record_file_is_refused_not_empty(tmp_path, name, raw, why):
+    path = tmp_path / name
+    path.write_bytes(raw)
+    with pytest.raises(RecordFileError, match=why):
+        read_record_csv(path, ["처리일시"] if name != SHIP_FILE else ["일시"])
+    with pytest.raises(RecordFileError):
+        append_record_csv(path, ["처리일시", "x"], ["처리일시"], [{"처리일시": "t"}])
+    assert path.read_bytes() == raw
+
+
+def test_truncated_last_line_is_refused_but_complete_last_line_without_newline_is_fine(tmp_path):
+    path = tmp_path / RECORD_FILE
+    head = "﻿처리일시,원본파일,원본지문,상태\r\n2026-11-16 10:00:00,a.pdf,ab,성공\r\n"
+    path.write_bytes((head + "2026-11-16 11:00:00,b.p").encode("utf-8"))
+    with pytest.raises(RecordFileError, match="잘렸"):
+        po_records(path.parent)
+    path.write_bytes((head + "2026-11-16 11:00:00,b.pdf,cd,확인필요").encode("utf-8"))    # 손으로 고쳐 줄바꿈만 없는 파일
+    assert [r["원본파일"] for r in po_records(path.parent)] == ["a.pdf", "b.pdf"]
+    append_record(path.parent, {"처리일시": "2026-11-16 12:00:00", "원본파일": "c.pdf", "원본지문": "ef", "상태": "성공"})
+    assert [r["원본파일"] for r in po_records(path.parent)] == ["a.pdf", "b.pdf", "c.pdf"]
+
+
+def test_missing_record_file_is_still_empty(tmp_path):
+    assert read_record_csv(tmp_path / SHIP_FILE, ["일시"]) == []
+    assert shipped_so_far(tmp_path, "PO-1") == ({}, 0)
+
+
+@pytest.mark.parametrize("name, args", [
+    (RECORD_FILE, ["pending"]),
+    (SHIP_FILE, ["ledger-sync", "PO-1001"]),
+    (SHIP_FILE, ["cidn-cancel", "PO-1001"]),
+    (FACTORY_RECORD, ["factory-pending"]),
+    (TP_RECORD, ["tp-pending"]),
+])
+def test_cli_stops_with_plain_message_on_zero_byte_record(tmp_path, capsys, monkeypatch, name, args):
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    (data / name).write_bytes(b"")
+    ledger = (data / "PO누적" / "PO누적.xlsx").read_bytes()
+    code, out = run(capsys, "--repo", str(repo), *args)
+    assert code == 1 and "망가졌습니다" in out and name in out, out
+    assert (data / "PO누적" / "PO누적.xlsx").read_bytes() == ledger          # ledger-sync 가 출하를 0 으로 덮지 않는다
+
+
+# ---- 작은 고침 ----
+def _plan_ex():
+    from types import SimpleNamespace
+    line = SimpleNamespace(part="VTS-MFD-12", desc="Manifold", qty=Decimal(4), price=Decimal("1850"))
+    return SimpleNamespace(po_no="PO-1", lines=[line])
+
+
+def test_qty_without_value_is_an_error_not_all_shipped():
+    with pytest.raises(CidnError, match="품목코드=수량"):
+        build_plan(_plan_ex(), {}, {}, Decimal(10))
+
+
+def test_fractional_qty_for_whole_unit_item_is_refused():
+    with pytest.raises(CidnError, match="정수"):
+        build_plan(_plan_ex(), {}, {"VTS-MFD-12": Decimal("1.5")}, Decimal(10))
+    assert build_plan(_plan_ex(), {}, {"VTS-MFD-12": Decimal("2.0")}, Decimal(10)).lines[0].qty == Decimal("2.0")
+
+
+def test_cli_qty_without_value(tmp_path, capsys, monkeypatch):
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty")
+    assert code == 1 and "품목코드=수량" in out and "모두 출하" not in out, out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="윈도 읽기 전용 속성")
+def test_read_only_file_is_not_called_open_in_excel(tmp_path, capsys, monkeypatch):
+    import stat
+    from workroom.excel_out import ReadOnlyFileError, is_locked
+    from workroom.locks import open_files
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    ledger = data / "PO누적" / "PO누적.xlsx"
+    os.chmod(ledger, stat.S_IREAD)
+    try:
+        with pytest.raises(ReadOnlyFileError, match="읽기 전용"):
+            is_locked(ledger)
+        code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
+        assert code == 1 and "읽기 전용" in out and "엑셀에 열려" not in out, out
+        assert any("읽기 전용" in name for name in open_files(data, "factory"))
+        assert rounds_of(data, "PO-1001") == ["1"]
+    finally:
+        os.chmod(ledger, stat.S_IREAD | stat.S_IWRITE)
+
+
+@pytest.mark.parametrize("raw", [b"", b"PK\x03\x04broken"])
+def test_broken_keyin_file_gives_plain_error(tmp_path, capsys, raw):
+    repo, data = _tp_base(tmp_path)
+    (data / "키인파일출력" / "키인_PO-1001.xlsx").write_bytes(raw)
+    _, tpjs = put_tp(data)
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+    assert "Traceback" not in out and "키인_PO-1001.xlsx 를 열지 못했습니다" in out, out

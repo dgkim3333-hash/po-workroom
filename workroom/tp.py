@@ -3,8 +3,6 @@
 Claude 는 TP PDF 를 TP 추출 JSON 으로 옮겨 적기만 한다(글자 그대로, 계산 없음). 단가 · 맞추기 · 쓰기는 모두 여기서 한다.
 TP 서류에는 줄 합계만 있다. 단가는 합계 ÷ 수량을 소수 3자리로 반올림한 값이다(반올림 금지의 유일한 예외, 이 모듈의 unit_price 에만 있다).
 """
-import csv
-import io
 import json
 from collections import Counter
 from dataclasses import dataclass
@@ -20,11 +18,13 @@ from workroom.keyin import KeyinError, TpFill, fill_tp
 from workroom.markup import item_code
 from workroom.numbers import AmountError, exact, parse_amount, show_money
 from workroom.po_ledger import ACCUM_FILE, LedgerRow, ledger_path, read_ledger, update_ledger
-from workroom.records import Pending, fingerprint, work_names
+from workroom.records import Pending, append_record_csv, fingerprint, read_record_csv, work_names
 
 TP_RECORD = "TP기록.csv"
 TP_COLUMNS = ["처리일시", "원본파일", "원본지문", "상태", "PO번호", "사유"]
 USED, WAIT, CHECK = "넣음", "아직 쓰지 않음", "확인필요"
+APPLYING = "넣는 중"     # 이 PO 에 넣기로 정하고 키인 · PO누적을 고치기 전에 먼저 적는다(중간에 꺼지면 다시 할 때 같은 PO 에 마저 넣음)
+TP_REQUIRED = ["처리일시", "원본지문", "상태"]   # 없으면 망가진 TP기록
 SKIPPED = "건너뜀"
 _STEP = Decimal("0.001")
 
@@ -261,23 +261,13 @@ def tp_fill(tp: TpDoc, rows: list[LedgerRow], note: str = "") -> TpFill:
 
 # ---- TP기록 ----
 def append_tp_record(data: Path, row: dict) -> None:
-    path = Path(data) / TP_RECORD
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\r\n")
-    new = not path.exists() or path.stat().st_size == 0
-    if new:
-        writer.writerow(TP_COLUMNS)
-    writer.writerow([str(row.get(col, "") or "").replace("\r", " ").replace("\n", " ") for col in TP_COLUMNS])
-    with open(path, "ab") as f:
-        f.write((b"\xef\xbb\xbf" if new else b"") + buffer.getvalue().encode("utf-8"))
+    """TP기록에 한 줄. 망가진 파일이면 RecordFileError."""
+    append_record_csv(Path(data) / TP_RECORD, TP_COLUMNS, TP_REQUIRED, [row])
 
 
 def read_tp_records(data: Path) -> list[dict]:
-    path = Path(data) / TP_RECORD
-    if not path.exists():
-        return []
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        return list(csv.DictReader(f))
+    """TP기록의 줄들. 없으면 빈 목록, 망가졌으면(0바이트 · 머리글 없음 · 잘림) RecordFileError."""
+    return read_record_csv(Path(data) / TP_RECORD, TP_REQUIRED)
 
 
 def latest_tp(data: Path) -> dict[str, dict]:
@@ -345,6 +335,11 @@ def use_waiting_tp(data: Path, new_rows: list[LedgerRow], today: date) -> tuple[
             continue                                    # 추출 JSON 이 없거나 깨졌으면 이번에는 건너뛴다
         if doc.fingerprint != rec.get("원본지문"):
             continue
+        holders = sorted({row.po_no for row in ledger if row.tp.strip() == doc.q_no})
+        if holders:              # 이미 다른 PO 에 들어간 TP(넣다 꺼진 옛 기록)는 또 쓰지 않는다
+            notes.append(f"아직 쓰지 않은 TP {doc.q_no} 는 이미 PO {', '.join(holders)} 에 들어 있어 넣지 않았습니다. "
+                         "「새 TP 왔어」로 그 TP 를 다시 넣으면 기록을 마무리합니다")
+            continue
         result = match_tp(doc, ledger, today)
         if doc.valid_until < today:
             if match_tp(doc, ledger, today, allow_expired=True).po_no == po_no:   # 기간만 지났고 이 PO 에 맞는 TP 는 알린다
@@ -370,7 +365,7 @@ def reset_used_tps(data: Path, now: datetime, po_no: str) -> int:
     """PO 를 다시 처리할 때, 그 PO 에 넣었던 TP 를 「아직 쓰지 않음」으로 되돌린다. 되돌린 개수."""
     count = 0
     for row in list(latest_tp(data).values()):
-        if row.get("상태") == USED and row.get("PO번호") == po_no:
+        if row.get("상태") in (USED, APPLYING) and row.get("PO번호") == po_no:
             record(data, now, row.get("원본파일", ""), row.get("원본지문", ""), WAIT, "", f"PO {po_no} 다시 처리로 되돌림")
             count += 1
     return count
@@ -407,22 +402,36 @@ def apply_tp(data: Path, extraction_path: Path, now: datetime, allow_expired: bo
         return TpOutcome(CHECK, reason=str(e), fingerprint=e.fingerprint)
     except TpError as e:
         return TpOutcome(CHECK, reason=str(e))          # 지문을 믿을 수 없어 기록하지 않는다
-    if latest_tp(data).get(tp.fingerprint, {}).get("상태") == USED:
+    last = latest_tp(data).get(tp.fingerprint, {})
+    if last.get("상태") == USED:
         return TpOutcome(SKIPPED, reason="이미 넣은 TP 입니다", q_no=tp.q_no)
     rows = read_ledger(data)
-    result = match_tp(tp, rows, now.date(), allow_expired)
     note = expired_note(tp, now.date()) if allow_expired and tp.valid_until < now.date() else ""
-    if note and result.po_no is not None:
-        result.reason = f"{result.reason} · {note}"
 
     def done(state: str, reason: str, po_no: str = "") -> TpOutcome:
         record(data, now, tp.source, tp.fingerprint, state, po_no, reason)
         return TpOutcome(state, po_no, reason=reason, q_no=tp.q_no, waiting=_without_tp(read_ledger(data)),
                          fingerprint=tp.fingerprint)
 
+    # 앞 실행이 넣다 꺼졌으면(검증2 F3) 다시 맞추지 않고 그때 정한 PO 에 마저 넣는다(다른 PO 로 가지 않게)
+    resume = last.get("PO번호", "") if last.get("상태") == APPLYING else ""
+    if not resume:
+        holders = sorted({row.po_no for row in rows if row.tp.strip() == tp.q_no})    # 옛 판이 넣다 꺼져 PO누적에만 남은 TP
+        if len(holders) > 1:
+            return done(CHECK, f"TP {tp.q_no} 가 이미 여러 PO({', '.join(holders)})의 {ACCUM_FILE} TP 칸에 있습니다. 대표에게 알려 주세요")
+        resume = holders[0] if holders else ""
+    if resume:
+        result = TpMatch(resume, f"앞서 PO {resume} 에 넣다 중간에 멈춘 TP 를 마저 넣었습니다({tp.q_no})", USED)
+    else:
+        result = match_tp(tp, rows, now.date(), allow_expired)
+    if note and result.po_no is not None:
+        result.reason = f"{result.reason} · {note}"
+
     if result.po_no is None:
         return done(result.state, result.reason)
     po_rows = [row for row in rows if row.po_no == result.po_no]
+    if not po_rows:
+        return done(CHECK, f"앞서 TP 를 넣던 PO {result.po_no} 가 {ACCUM_FILE} 에 없습니다. 대표에게 알려 주세요")
     keyin = data / KEYIN_OUT / po_rows[0].keyin
     if not keyin.is_file():
         return done(CHECK, f"PO {result.po_no} 의 키인 파일 {po_rows[0].keyin} 이 {KEYIN_OUT} 폴더에 없습니다")
@@ -433,9 +442,12 @@ def apply_tp(data: Path, extraction_path: Path, now: datetime, allow_expired: bo
     locked = [name for name, path in ((ACCUM_FILE, ledger_path(data)), (keyin.name, keyin)) if is_locked(path)]
     if locked:
         raise TpError(f"엑셀에 열려 있어 아무것도 바꾸지 않았습니다: {', '.join(locked)}. 닫고 다시 하세요")
+    if not (last.get("상태") == APPLYING and last.get("PO번호") == result.po_no):
+        record(data, now, tp.source, tp.fingerprint, APPLYING, result.po_no,     # 먼저 「이 PO 에 넣는 중」을 남긴다
+               "키인 파일 · PO누적에 넣는 중(여기서 멈췄으면 「새 TP 왔어」를 다시 하면 같은 PO 에 마저 넣습니다)")
     original = keyin.read_bytes()
     try:
-        fill_tp(keyin, fill, data / "백업", now)
+        fill_tp(keyin, fill, data / "백업", now, same_ok=bool(resume))
     except KeyinError as e:
         return done(CHECK, str(e))
 
@@ -536,7 +548,10 @@ def retry_waiting(data: Path, now: datetime, skip: str = "") -> list[str]:
         if doc.fingerprint != print_:
             continue
         try:
-            if match_tp(doc, read_ledger(data), now.date()).po_no is None:
+            ledger = read_ledger(data)
+            if any(row.tp.strip() == doc.q_no for row in ledger):
+                continue                            # 이미 PO누적에 들어간 TP 는 다른 PO 에 맞추지 않는다(tp-apply 가 마무리)
+            if match_tp(doc, ledger, now.date()).po_no is None:
                 continue
             outcome = apply_tp(data, path, now)
         except Exception as e:
