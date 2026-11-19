@@ -275,3 +275,26 @@ def test_late_pl_gets_the_round_of_its_number_and_survives_other_round_cancel(wo
     code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")                                         # 2회차 취소
     assert code == 0 and "2회차" in out, out
     assert (data / "CIDN출력" / "PL_PO-1001_DN-0001.xlsx").exists() and (data / "CIDN출력" / "PL_PO-1001_DN-0001.pdf").exists()
+
+
+# ---- 최종 고침 C2-2: 출하기록을 남긴 뒤의 실행기록 쓰기는 실패해도 CI · DN 을 실패로 하지 않는다 ----
+def test_run_log_failure_after_shipment_is_only_a_note(work, monkeypatch):  # noqa: F811
+    import builtins
+    import workroom.cidn as cidn_mod
+    repo, data = processed(work)
+    fake_excel_cidn(monkeypatch, data)
+    real_open = builtins.open
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        if str(file).endswith(cidn_mod.RUN_LOG) and "a" in mode:
+            raise PermissionError(13, "다른 프로그램이 쓰는 중", str(file))
+        return real_open(file, mode, *args, **kwargs)
+    monkeypatch.setattr(builtins, "open", failing_open)
+    result = make_cidn(repo, "PO-1001", None, NOW)
+    monkeypatch.setattr(builtins, "open", real_open)
+    assert result.round_no == 1 and result.xlsx.exists() and result.pdf.exists()
+    assert any("실행기록" in n for n in result.notes), result.notes
+    with open(data / SHIP_FILE, encoding="utf-8-sig", newline="") as f:
+        rounds = {r["회차"] for r in csv.DictReader(f)}
+    assert rounds == {"1"}
+    assert all(r.left == 0 for r in by_part(data).values())        # PO누적도 출하기록대로 맞춤

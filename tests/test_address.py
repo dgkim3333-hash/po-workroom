@@ -304,3 +304,68 @@ def test_save_address_backs_up_the_table_before_writing(tmp_path):
     assert [c.name for c in copies] == ["고객표_20261115_160005.xlsx"] and copies[0].read_bytes() == before
     save_address(path, "ACME Cooling", "X", "9, Other-ro,", "Busan", "확인 필요", now=NOW)    # 바꿀 것이 없으면 백업도 없다
     assert len(list((tmp_path / "백업").glob("고객표_*.xlsx"))) == 1
+
+
+# ---- 최종 고침 C2-1: 글자 끝이 문장 부호면 그쪽은 경계를 보지 않고, 영문 글자 뒤의 숫자 · 한글은 경계로 본다 ----
+@pytest.mark.parametrize("key, customer, expected", [
+    ("acme co., ltd.", "ACME Co., Ltd.Korea", "X"),        # 글자 끝이 「.」 → 뒤에 영문자가 붙어도 맞음
+    ("a.c.m.e.", "A.C.M.E.KOREA", "X"),
+    ("acme", "ACME2공장", "X"), ("acme", "ACME1", "X"),      # 영문 글자 뒤의 숫자 · 한글은 경계
+    ("acme", "ACMECOOLING", None),                          # 뒤에 영문자가 붙으면 다른 낱말
+    ("acme", "PACMEX", None), ("acme", "2ACME", None),
+    ("sk", "TASK", None), ("sk", "SKY", None), ("sk", "SK2", "X"), ("sk", "SK하이닉스", "X"),
+])
+def test_short_name_boundary_only_on_alphanumeric_ends(key, customer, expected):
+    assert short_name([(key, "X")], customer) == expected
+
+
+# ---- 최종 고침 C2-3: 새 줄의 약칭이 다른 회사 것이면 그 약칭으로 줄을 쓰지 않는다 ----
+def test_save_address_refuses_a_short_name_of_another_company(tmp_path):
+    from workroom.customers import ShortTaken
+    path = table(tmp_path / CUSTOMER_FILE, [["ACME", "ACME", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", None]])
+    before = path.read_bytes()
+    with pytest.raises(ShortTaken) as e:
+        save_address(path, "베타상사", "BETA TRADING CO., LTD", "5, Test-ro,", "Daegu", "확인 필요", "ACME")
+    assert e.value.short == "ACME" and e.value.owner == "ACME COOLING CO., LTD"
+    assert "약칭 ACME 이 다른 회사에 이미 있습니다" in str(e.value)
+    assert path.read_bytes() == before and not (tmp_path / "백업").exists()
+    with pytest.raises(ShortTaken):          # 영어 이름만 저장할 때도(영문 상호를 모르면 같은 회사인지 알 수 없다)
+        save_address(path, "베타상사", "", "", "", "영어 이름만", "ACME")
+    assert path.read_bytes() == before
+    assert find_address(path, "베타상사") is None
+
+
+def test_save_address_same_company_under_its_own_short_is_still_saved(tmp_path):
+    path = table(tmp_path / CUSTOMER_FILE, [["ACME", "ACME", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", None]])
+    assert save_address(path, "에이씨엠이냉각", "Acme Cooling Co., Ltd.", "1, Test-ro,", "Seoul", "확인 필요", "ACME") == "ACME"
+    assert find_address(path, "에이씨엠이냉각").name == "ACME COOLING CO., LTD"
+
+
+def test_remember_address_reports_short_taken_as_check_needed(work):
+    _, data, _ = work
+    table(data / CUSTOMER_FILE, [["ACME", "ACME", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", None]])
+    before = (data / CUSTOMER_FILE).read_bytes()
+    ex = ex_good(customer="베타상사", extra=with_address(고객영문명="ACME Co., Ltd.", 고객영문주소1="5, Test-ro,",
+                                                       고객영문주소2="Daegu", 주소출처="주소변환"))
+    notes = remember_address(data, ex)
+    assert (data / CUSTOMER_FILE).read_bytes() == before
+    assert len(notes) == 1 and notes[0].startswith("확인필요:") and "약칭 ACME 이 다른 회사에 이미 있습니다" in notes[0], notes
+    address, notes = resolve_address(data, data / "CIDN양식.xlsx", ex)    # CI · DN 은 이 PO 의 주소(다른 회사 주소 아님)
+    assert address == "ACME Co., Ltd.\n5, Test-ro,\nDaegu\nSouth Korea"
+    assert any(n.startswith("확인필요:") and "다른 회사" in n for n in notes), notes
+    assert find_address(data / CUSTOMER_FILE, "베타상사") is None
+    only_name = ex_good(customer="베타상사", extra=with_address(고객영문명="ACME Co., Ltd."))
+    notes = remember_address(data, only_name)
+    assert (data / CUSTOMER_FILE).read_bytes() == before
+    assert any(n.startswith("확인필요:") and "다른 회사" in n for n in notes), notes
+
+
+def test_process_reports_short_taken_and_does_not_borrow_the_address(work):
+    from workroom.process import process_one
+    repo, data, _ = work
+    table(data / CUSTOMER_FILE, [["ACME", "ACME", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", None]])
+    _, js = put_po(data, 고객명="베타상사", 고객영문명="ACME Co., Ltd.", 고객영문주소1="5, Test-ro,", 고객영문주소2="Daegu",
+                   주소출처="주소변환")
+    outcome = process_one(repo, js, NOW)
+    assert any("확인필요:" in n and "다른 회사" in n for n in outcome.notes), outcome.notes
+    assert find_address(data / CUSTOMER_FILE, "베타상사") is None

@@ -33,6 +33,24 @@ class CustomerError(Exception):
     """고객표를 쓸 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
 
 
+class ShortTaken(CustomerError):
+    """새 줄에 쓰려던 약칭이 고객표에 이미 다른 회사(영문 상호 · 고객명)의 약칭으로 있을 때. 고객표는 그대로다.
+
+    그 약칭으로 줄을 쓰면 다음부터 find_address 가 그 약칭의 다른 회사 주소를 돌려준다. 부르는 쪽은 확인필요로 알린다.
+    """
+
+    def __init__(self, short: str, owner: str):
+        self.short, self.owner = short, owner
+        super().__init__(f"약칭 {short} 이 다른 회사에 이미 있습니다(고객표의 '{owner}'). 같은 약칭이면 서류에 다른 회사의 "
+                         f"상호 · 주소가 들어갈 수 있어 고객표에 저장하지 않았습니다. 같은 회사면 「customer-link {short} <고객명 글자>」로 "
+                         "잇고, 다른 회사면 고객표에 다른 약칭으로 직접 넣어 주세요")
+
+
+def _same_company(a: str, b: str) -> bool:
+    """영문 상호 둘이 같은 회사인가(대소문자 · Co., Ltd 꼬리 차이는 무시)."""
+    return bool(a and b) and (_norm(a) == _norm(b) or _norm(short_from_english(a)) == _norm(short_from_english(b)))
+
+
 @dataclass
 class Address:
     short: str   # 약칭
@@ -85,12 +103,17 @@ def load_customers(path: Path) -> list[tuple[str, str]]:
 def _contains(name: str, key: str) -> bool:
     """고객명(name)에 글자(key)가 들어 있나. 둘 다 _norm 한 글자.
 
-    영문(ASCII) 글자는 앞뒤가 영문자 · 숫자에 붙지 않은 낱말로만 맞춘다(2~3자 글자도 낱말 하나와 같아야 한다).
+    영문(ASCII) 글자는 낱말로만 맞춘다: 글자 첫 글자가 영문자 · 숫자면 그 앞에 영문자 · 숫자가 붙으면 안 되고,
+    끝 글자가 영문자 · 숫자면 그 뒤에 영문자가 붙으면 안 된다(뒤의 숫자 · 한글은 경계: ACME2공장 · ACME1 은 ACME).
+    글자 끝이 「.」 같은 부호면 그쪽은 경계를 보지 않는다(「acme co., ltd.」 는 「ACME Co., Ltd.Korea」 에 맞음).
+    2~3자 글자도 같은 규칙이라 영문자 사이에 낀 것은 맞지 않는다(TASK 안의 SK).
     한글이 섞인 글자는 들어 있기만 하면 맞는다(여러 줄이 맞으면 short_name 이 긴 쪽을 고른다).
     """
     if not key.isascii():
         return key in name
-    return re.search(r"(?<![a-z0-9])" + re.escape(key) + r"(?![a-z0-9])", name) is not None
+    before = r"(?<![a-z0-9])" if key[:1].isalnum() else ""
+    after = r"(?![a-z])" if key[-1:].isalnum() else ""
+    return re.search(before + re.escape(key) + after, name) is not None
 
 
 def short_name(table: list[tuple[str, str]], customer: str) -> str | None:
@@ -138,6 +161,7 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
     """고객표에 주소를 적는다. 그 고객의 줄이 있으면 그 줄에, 없으면 새 줄에. 이미 주소가 있으면 건드리지 않는다. 약칭을 돌려준다.
 
     새 줄의 약칭은 new_short(주면), 아니면 영문 상호에서 만든다. line1 이 비면 약칭 · 고객명만 적는다(영문 상호 · 주소는 비움).
+    그 약칭이 고객표에 이미 다른 회사(영문 상호가 다르거나, 영문 상호를 몰라 같은 회사인지 알 수 없음)의 것이면 쓰지 않고 ShortTaken.
     고치기 전에 고객표를 같은 폴더의 백업 폴더에 복사해 둔다.
     """
     from workroom.excel_out import is_locked
@@ -180,6 +204,11 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
         row_no = same[0]
     else:
         short = new_short or short_from_english(name) or plain_name(customer)
+        mine = [r for r in used if _norm(text(r, SHORT_COLUMN)) == _norm(short)]
+        names = [text(r, NAME_COLUMN) for r in mine if text(r, NAME_COLUMN)]
+        if mine and not any(_same_company(have, name) for have in names):   # customers-import 의 owner 검사와 같은 뜻
+            wb.close()
+            raise ShortTaken(text(mine[0], SHORT_COLUMN), names[0] if names else text(mine[0], KEYWORD_COLUMN))
         row_no = (used[-1] if used else 1) + 1
         ws.cell(row_no, at[SHORT_COLUMN], short)
         ws.cell(row_no, at[KEYWORD_COLUMN], plain_name(customer))

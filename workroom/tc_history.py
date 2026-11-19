@@ -21,7 +21,7 @@ import openpyxl
 from workroom.factory_codes import FACTORY_FILE, FactoryError, factory_for, load_factory
 from workroom.markup import item_code, part_key
 from workroom.extraction import ExtractionError, Unreadable, load_extraction
-from workroom.numbers import exact, show_money
+from workroom.numbers import EXCEL_DIGITS, exact, show_money, significant_digits
 from workroom.po_ledger import OPEN, LedgerRow, read_ledger, update_ledger
 from workroom.records import SUCCESS, append_record, context_prints, po_key, success_by_po, work_names
 
@@ -30,6 +30,10 @@ SOURCE_PREFIX = "T&C이력 "     # 처리기록 · 추출 JSON 의 원본파일(
 NEED = ("Customer Name", "Customer PO Num", "ITEM CODE", "q'ty")
 AMOUNT_HEAD = re.compile(r"^Revenue Base Amt\(\s*([A-Za-z]{3})\s*\)$")   # 묶음마다 PO 의 통화(KRW · USD …)가 들어간다
 ZERO_NOTE = "품목코드 칸이 숫자라 앞자리 0 이 빠졌을 수 있음"
+# 글자 칸의 숫자: 콤마 없이 쓰거나, 콤마를 세 자리마다 쓰고 소수점은 점(1,234.56). 그 밖(1.234,56 · 12,34 · 1e5)은 애매하다
+_PLAIN_NUMBER = re.compile(r"-?(\d+|\d{1,3}(,\d{3})+)(\.\d+)?")
+_NUMBER_LIKE = re.compile(r"-?[\d.,\s]*\d[\d.,\s]*")
+_THOUSANDS_LOOKALIKE = re.compile(r"-?[1-9]\d{0,2}\.\d{3}")   # 1.234 : 천 단위 점(1234)인지 소수(1.234)인지 알 수 없다
 
 
 class HistoryError(Exception):
@@ -86,7 +90,11 @@ def _amount_column(row) -> "tuple[int, str] | None":
 
 
 def _number(value) -> "Decimal | None | str":
-    """칸의 수. 비었으면 None, 정확한 값을 알 수 없으면(글자 · 소수 끝이 지저분한 실수) 그 까닭 글."""
+    """칸의 수. 비었으면 None, 정확한 값을 알 수 없으면(글자 · 소수 끝이 지저분한 실수 · 애매한 표기) 그 까닭 글.
+
+    글자 칸은 1234.56 · 1,234.56 모양만 받는다. 1.234,56 처럼 기호가 섞이면 조용히 바꾸지 않고 까닭 글을 돌려준다
+    (그 PO 는 problems 에 남아 등록하지 않는다).
+    """
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if isinstance(value, bool):
@@ -97,10 +105,14 @@ def _number(value) -> "Decimal | None | str":
         if not value.is_integer():
             return f"'{value}' 가 정수가 아니라 정확한 값을 알 수 없음"
         return Decimal(int(value))
-    try:
-        return Decimal(str(value).replace(",", "").strip())
-    except Exception:
+    text = str(value).strip()
+    if not _PLAIN_NUMBER.fullmatch(text):
+        if _NUMBER_LIKE.fullmatch(text):
+            return f"'{value}' 는 숫자 표기가 애매해(천 단위 · 소수점 기호가 섞임) 정확한 값을 알 수 없음"
         return f"'{value}' 가 숫자가 아님"
+    if "," not in text and _THOUSANDS_LOOKALIKE.fullmatch(text):
+        return f"'{value}' 는 숫자 표기가 애매해(점이 천 단위인지 소수점인지 알 수 없음) 정확한 값을 알 수 없음"
+    return Decimal(text.replace(",", ""))
 
 
 def _day(value) -> "date | None":
@@ -168,7 +180,7 @@ def read_history(path: Path) -> list[HistoryPo]:
                                                  isinstance(raw_part, (int, float)) and not isinstance(raw_part, bool)))
     finally:
         wb.close()
-    return [p for p in found if p.lines]
+    return [p for p in found if p.lines or p.problems]     # 줄이 모두 애매한 PO 도 남겨 등록 때 까닭을 알린다
 
 
 @dataclass
@@ -282,6 +294,11 @@ def register_po(data: Path, po_no: str, now: datetime) -> str:
             else:
                 zero_notes.append(f"{part}(공장코드표에서 찾지 못해 그대로)")
         parts.append(part)
+    zero = [line.part for line in po.lines if line.qty <= 0]
+    if zero:
+        raise HistoryError(f"T&C 이력의 PO {po.po_no} 에 수량이 0 이하인 줄이 있어 단가를 정할 수 없어 등록하지 않았습니다"
+                           f"({', '.join(zero)}). {redo}")
+    _check_ci_limits(po, parts, redo)
     items = []
     for line in po.lines:
         try:
@@ -329,6 +346,23 @@ def register_po(data: Path, po_no: str, now: datetime) -> str:
         tail += f" {ZERO_NOTE}: {', '.join(zero_notes)}. T&C 이력의 그 칸을 원본 품목코드와 대조하세요."
     return (f"PO번호 {po.po_no}({po.customer}, {po.date or '날짜 없음'}) 를 T&C 이력에서 PO누적에 올렸습니다(품목 {len(items)}줄). "
             f"T&C 묶음 · 키인 파일은 만들지 않았습니다(이미 T&C 이력에 있는 주문). 예전에 출하한 수량은 PO누적에 없습니다.{tail}")
+
+
+def _check_ci_limits(po: HistoryPo, parts: list[str], redo: str) -> None:
+    """고객 CI · DN 을 만들 때 막힐 PO 는 등록 전에 거절한다(같은 품목 두 줄 · 엑셀이 정확히 담지 못하는 자리 수)."""
+    seen: dict[str, str] = {}
+    for part in parts:
+        key = part_key(part)
+        if key in seen:
+            raise HistoryError(f"T&C 이력의 PO {po.po_no} 에 품목코드 {part} 가 두 줄 있어 고객 CI · DN 에서 나눌 수 없어 "
+                               f"등록하지 않았습니다. {redo}")
+        seen[key] = part
+    total = exact(lambda: sum((line.amount for line in po.lines), Decimal(0)))
+    for value, where in [(total, "합계")] + [(v, f"{line.part} {name}") for line in po.lines
+                                             for v, name in ((line.qty, "수량"), (line.amount, "금액"))]:
+        if significant_digits(value) > EXCEL_DIGITS:
+            raise HistoryError(f"T&C 이력의 PO {po.po_no} 의 {where} 가 유효 {EXCEL_DIGITS}자리를 넘어 고객 CI · DN 엑셀에 정확히 "
+                               f"담을 수 없어 등록하지 않았습니다. {redo}")
 
 
 def _check_readable(body: dict, items: list, redo: str) -> None:

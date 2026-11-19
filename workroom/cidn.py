@@ -24,7 +24,8 @@ import openpyxl
 from workroom.backup import backup_copy
 from workroom.config import CIDN_OUT, OLD_OUT, data_folder, load_settings
 from workroom.customers import (
-    CUSTOMER_FILE, CustomerError, find_address, load_customers, plain_name, save_address, short_from_english, short_name,
+    CUSTOMER_FILE, CustomerError, ShortTaken, find_address, load_customers, plain_name, save_address, short_from_english,
+    short_name,
 )
 from workroom.excel_out import is_locked
 from workroom.extraction import SHORT_KEY, Extraction, Unreadable, load_extraction
@@ -231,10 +232,16 @@ def english_short(ex: Extraction) -> str:
     return "" if not text or has_hangul(text) else text
 
 
+def short_taken_note(ex: Extraction, e: ShortTaken) -> str:
+    """새 고객의 약칭이 고객표에서 다른 회사 것일 때의 알림. 「확인필요:」로 시작한다(고객표는 고치지 않았다)."""
+    return f"확인필요: '{ex.customer}' — {e}"
+
+
 def remember_address(data: Path, ex: Extraction) -> list[str]:
     """고객표에 그 고객 주소가 없고 추출 JSON 에 영문 주소가 있으면 고객표에 저장하고 알림 글을 돌려준다(PO 정리 때 부른다).
 
-    저장하지 못해도(엑셀에 열려 있음 등) 실패로 하지 않고 알림만 돌려준다.
+    저장하지 못해도(엑셀에 열려 있음 등) 실패로 하지 않고 알림만 돌려준다. 약칭이 고객표에서 다른 회사 것이면 저장하지 않고
+    「확인필요:」 알림을 돌려준다(그 약칭으로 저장하면 다음부터 다른 회사 주소를 쓰게 된다).
     """
     table = Path(data) / CUSTOMER_FILE
     if find_address(table, ex.customer) is not None:
@@ -247,6 +254,8 @@ def remember_address(data: Path, ex: Extraction) -> list[str]:
             return found[4] if found else []
         try:     # 주소는 없지만 영어 이름은 기억해 다음 PO 부터 묻지 않게(24.14)
             saved = save_address(table, ex.customer, "", "", "", "영어 이름만 입력, 주소 확인 필요", short)
+        except ShortTaken as e:
+            return (found[4] if found else []) + [short_taken_note(ex, e)]
         except CustomerError as e:
             return (found[4] if found else []) + [f"고객표에 영어 이름을 저장하지 못했습니다: {e}. 고객표를 닫아 두면 다음에 저장합니다"]
         return (found[4] if found else []) + [f"고객표에 '{ex.customer}' 의 영어 이름 '{saved}' 를 저장했습니다(주소는 아직 없음). "
@@ -255,6 +264,8 @@ def remember_address(data: Path, ex: Extraction) -> list[str]:
     name, line1, line2, source, warn = found
     try:
         saved = save_address(table, ex.customer, name, line1, line2, f"자동 입력({source}), 확인 필요", given)
+    except ShortTaken as e:
+        return [short_taken_note(ex, e)]
     except CustomerError as e:
         return [f"고객표에 주소를 저장하지 못했습니다: {e}. 고객표를 닫아 두면 다음에 저장합니다"]
     return [f"고객표에 '{saved}' 의 주소를 저장했습니다(출처: {source}). "
@@ -483,10 +494,13 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
         raise CidnError("엑셀이 계산한 값이 프로그램 계산과 달라 파일을 지웠습니다(양식이 바뀌었을 수 있음): "
                         + (", ".join(problems) or "PDF 가 만들어지지 않음"))
     _append_shipments(data, now, ex.po_no, round_no, plan, xlsx.name)
-    with open(data / RUN_LOG, "ab") as f:
-        new = f.tell() == 0
-        f.write((b"\xef\xbb\xbf" if new else b"")
-                + f"{now:%Y-%m-%d %H:%M:%S} CIDN {ex.po_no} {round_no}회차 {xlsx.name}\r\n".encode("utf-8"))
+    try:     # 서류와 출하기록은 이미 남았다. 실행기록을 못 써도 실패로 하지 않는다(실패로 알리면 다시 만들어 회차가 겹친다)
+        with open(data / RUN_LOG, "ab") as f:
+            new = f.tell() == 0
+            f.write((b"\xef\xbb\xbf" if new else b"")
+                    + f"{now:%Y-%m-%d %H:%M:%S} CIDN {ex.po_no} {round_no}회차 {xlsx.name}\r\n".encode("utf-8"))
+    except OSError as e:
+        notes.append(f"CI · DN 은 만들고 출하기록에도 남겼지만 {RUN_LOG} 에 적지 못했습니다({e}). 이 회차를 다시 만들지 마세요")
     if sync_ledger:
         try:
             resync_po(data, now, ex.po_no, refresh={part_key(line.part) for line in plan.lines})

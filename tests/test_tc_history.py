@@ -268,3 +268,74 @@ def test_find_candidates_does_not_print_warning_itself(work, capsys):  # noqa: F
     capsys.readouterr()
     assert [p.po_no for p in find_candidates(pos, {("07654321",): Decimal(3)}, set())] == ["ACME-PO-66"]
     assert capsys.readouterr().out == ""        # 알림은 history-find 명령이 찍는다
+
+
+# ---- 최종 고침 C2-4: 수량 0 줄은 쉬운 말로 거절(나눗셈 오류 없이), 아무것도 등록하지 않는다 ----
+def test_register_po_refuses_zero_quantity_line(work):  # noqa: F811
+    _, data = work
+    put_history(data, _one_po(0, 0))
+    put_codes(data)
+    with pytest.raises(HistoryError, match="수량이 0") as e:
+        register_po(data, "ACME-PO-66", NOW)
+    assert "PO 정리해 줘" in str(e.value)
+    assert not [r for r in read_ledger(data) if r.po_no == "ACME-PO-66"]
+    assert not any(r.get("PO번호") == "ACME-PO-66" for r in latest_by_fingerprint(data).values())
+    assert not list((data / "추출").glob("*.json"))
+
+
+def test_cli_history_register_zero_quantity_has_no_traceback(work, capsys):  # noqa: F811
+    repo, data = work
+    put_history(data, _one_po(1000, 0))
+    put_codes(data)
+    code, out = run(capsys, "--repo", str(repo), "history-register", "ACME-PO-66")
+    assert "수량이 0" in out and "Traceback" not in out and "DivisionByZero" not in out
+
+
+# ---- 최종 고침 C2-5: 글자 칸의 애매한 숫자 표기(1.234,56 등)는 조용히 바꾸지 않고 등록하지 않는다 ----
+@pytest.mark.parametrize("text, expected", [
+    ("1,234.56", Decimal("1234.56")), ("1234.56", Decimal("1234.56")), ("12,345", Decimal(12345)), ("7", Decimal(7)),
+    ("0.125", Decimal("0.125")), (" 1,000 ", Decimal(1000)),
+])
+def test_number_reads_plain_text_numbers(text, expected):
+    from workroom.tc_history import _number
+    assert _number(text) == expected
+
+
+@pytest.mark.parametrize("text", ["1.234,56", "1.234.567", "12,34", "1,23", "1 234", "1e5", "NaN", "1,234.567,8", "1.234"])
+def test_number_refuses_ambiguous_text(text):
+    from workroom.tc_history import _number
+    got = _number(text)
+    assert isinstance(got, str) and ("애매" in got or "숫자가 아님" in got), got
+
+
+def test_register_po_refuses_ambiguous_text_amount(work):  # noqa: F811
+    _, data = work
+    put_history(data, _one_po("1.234,56", 1))
+    put_codes(data)
+    pos = read_history(latest_history_file(data))
+    assert pos[0].problems and not pos[0].lines
+    with pytest.raises(HistoryError, match="정확한 값을 알 수 없는") as e:
+        register_po(data, "ACME-PO-66", NOW)
+    assert "1.234,56" in str(e.value) and "애매" in str(e.value)
+    assert not [r for r in read_ledger(data) if r.po_no == "ACME-PO-66"]
+
+
+# ---- 최종 고침 C2 덤: CI 단계에서 막힐 PO 는 등록 때 미리 거절 ----
+def test_register_po_refuses_duplicate_item_lines(work):  # noqa: F811
+    _, data = work
+    rows = _one_po(9700, 1) + [["", None, None, None, "THERMAL", None, "VTS-CDU-300", "", 9700, 0.03, None, None, 1, None,
+                                None, None, None, None]]
+    put_history(data, rows)
+    put_codes(data)
+    with pytest.raises(HistoryError, match="두 줄"):
+        register_po(data, "ACME-PO-66", NOW)
+    assert not [r for r in read_ledger(data) if r.po_no == "ACME-PO-66"]
+
+
+def test_register_po_refuses_more_than_excel_digits(work):  # noqa: F811
+    _, data = work
+    put_history(data, _one_po("1,234,567,890,123,456", 1))
+    put_codes(data)
+    with pytest.raises(HistoryError, match="15자리"):
+        register_po(data, "ACME-PO-66", NOW)
+    assert not [r for r in read_ledger(data) if r.po_no == "ACME-PO-66"]
