@@ -75,15 +75,40 @@ def test_valid_or_mutated_note_check_then_save_reloads(mutation, iid):
         assert json.loads(path.read_text(encoding="utf-8"))["이슈ID"] == iid
 
 
-@pytest.mark.xfail(strict=True, raises=UnicodeEncodeError,
-                   reason="BUG: JSON 의 \\ud800 같은 짝 없는 서로게이트가 든 메모는 check_issue 를 통과하지만 save_issue 가 "
-                          "UnicodeEncodeError(ValueError) 로 터지고 mail-note 는 OSError 만 잡아 오류 화면")
-def test_lone_surrogate_note_is_refused_or_saved(tmp_path):
+# D5(검증2 고침 G): JSON 의 \ud800 같은 짝 없는 서로게이트는 파일로 쓸 수 없다 — 검사가 그 칸을 알리고,
+# 저장 · mail-note · mail-done 은 오류 화면 없이 「결과: 저장하지 않음」
+def test_lone_surrogate_note_is_refused_or_saved(tmp_path, monkeypatch, capsys):
+    from workroom import __main__ as cli
+    from workroom.mail.issue import IssueError, mark_done
     data, mid = _data_with_mail(tmp_path)
     note = _valid(mid)
-    note["핵심"] = json.loads('"\\ud800 납기"')   # 메모 JSON 에 \ud800 이 적혀 있으면 json.loads 가 이 글자를 만든다
-    assert check_issue(data, note) == []          # 검사는 통과한다
-    save_issue(data, note, NOW)                   # 지금은 UnicodeEncodeError
+    note["핵심"] = json.loads('"\ud800 납기"')   # 메모 JSON 에 \ud800 이 적혀 있으면 json.loads 가 이 글자를 만든다
+    note["초안"] = [{"번호": "1", "받는 사람": "ACME", "제목": "t", "본문": json.loads('"x\udfff"')}]
+    problems = check_issue(data, note)
+    assert any(p.startswith("핵심") for p in problems) and any(p.startswith("초안") for p in problems), problems
+    with pytest.raises(IssueError):
+        save_issue(data, note, NOW)
+    assert not list((mail_root(data) / ISSUES).glob("*.json")) and not list((mail_root(data) / ISSUES).glob(".*"))
+
+    monkeypatch.setattr(cli, "data_folder", lambda repo: data)
+    src = tmp_path / "note.json"
+    src.write_text(json.dumps(note, ensure_ascii=True), encoding="utf-8")    # \ud800 이 글자 그대로 적힌 JSON
+    assert cli.main(["mail-note", str(src)]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("결과: 저장하지 않음") and "핵심" in out
+
+    # 손으로 고친 이슈 파일에 그런 글자가 있으면 mail-done 도 저장하지 않음(지금 판은 그대로)
+    good = _valid(mid)
+    path = save_issue(data, good, NOW)
+    bad = json.loads(path.read_text(encoding="utf-8"))
+    bad["핵심"] = "\ud800"
+    path.write_text(json.dumps(bad, ensure_ascii=True), encoding="utf-8")
+    before = path.read_bytes()
+    with pytest.raises(IssueError):
+        mark_done(data, "ACME-PO-1", [], NOW)
+    assert cli.main(["mail-done", "ACME-PO-1"]) == 1
+    assert capsys.readouterr().out.startswith("결과: 저장하지 않음")
+    assert path.read_bytes() == before
 
 
 # ---------------------------------------------------------------------------------------------- 8. 인용 접기

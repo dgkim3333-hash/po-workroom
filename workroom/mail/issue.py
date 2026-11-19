@@ -25,6 +25,33 @@ class IssueError(Exception):
     """이슈 메모를 찾거나 고칠 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
 
 
+class IssueWriteError(IssueError):
+    """메모를 파일로 쓸 수 없을 때(짝 없는 서로게이트 같은 글자). 지금 판은 그대로 남는다."""
+
+
+def printable(text) -> str:
+    """화면 · 파일에 쓸 수 있는 글자로(짝 없는 서로게이트는 \\ud800 처럼 보이게)."""
+    return str(text).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _unwritable(value) -> bool:
+    """utf-8 로 쓸 수 없는 글자(짝 없는 서로게이트)가 키나 값 어딘가에 있나."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return False
+
+
 def _blank(v) -> bool:
     return v is None or (isinstance(v, str) and not v.strip())
 
@@ -131,6 +158,9 @@ def check_issue(data: Path, note: dict) -> list[str]:
     out: list[str] = []
     if not isinstance(note, dict):
         return ["이슈 메모는 JSON 객체(중괄호)여야 합니다"]
+    for key, value in note.items():   # 파일에 쓸 수 없는 글자(JSON 의 \ud800 같은 짝 없는 서로게이트)
+        if _unwritable(key) or _unwritable(value):
+            out.append(f"{printable(key)}: 파일에 쓸 수 없는 글자(짝 없는 서로게이트, 예: \\ud800)가 있습니다. 그 글자를 지우고 다시 저장하세요")
     iid = note.get("이슈ID")
     if _blank(iid) or not isinstance(iid, str):
         out.append("이슈ID: 비어 있습니다")
@@ -211,7 +241,13 @@ def save_issue(data: Path, note: dict, now: datetime, keep_stamp: bool = False) 
     # 먼저 임시 파일에 다 쓴다. 쓰다 실패해도 지금 판은 그대로 남는다.
     tmp = folder / f".{iid}.tmp"
     try:
-        tmp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+        text = json.dumps(saved, ensure_ascii=False, indent=2)
+        try:
+            data_bytes = text.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise IssueWriteError("이슈 메모에 파일에 쓸 수 없는 글자(짝 없는 서로게이트, 예: \\ud800)가 있어 "
+                                  "저장하지 않았습니다(지금 판은 그대로)") from e
+        tmp.write_bytes(data_bytes)
         _keep_old(folder, path, iid, stamp)
         os.replace(tmp, path)
     except BaseException:

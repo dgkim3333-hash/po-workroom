@@ -196,13 +196,12 @@ def test_read_mail_file_returns_mail_or_mailreaderror(raw):
         _assert_safe_store(data, mail)
 
 
-@pytest.mark.xfail(strict=True, raises=MailReadError, reason="BUG: 날짜가 9999-12-31 -1200 처럼 한국 시각으로 바꾸면 범위를 넘는 메일은 "
-                                       "OverflowError 로 메일 전체를 못 읽는다(parse.py:253 은 TypeError · ValueError 만 잡음)")
+# D4(검증2 고침 G): 한국 시각으로 바꾸면 범위를 넘는 날짜는 모르는 날짜로 보고 파일 시각으로 짐작한다
 @pytest.mark.parametrize("date_text", ["Fri, 31 Dec 9999 23:59:59 -1200", "Fri, 31 Dec 9999 20:00:00 +0000"])
 def test_out_of_range_date_falls_back_to_file_time(tmp_path, date_text):
     path = _write(tmp_path, f"Subject: ACME\r\nFrom: a@acme.example\r\nDate: {date_text}\r\n\r\nbody".encode())
-    mail = read_mail_file(path)   # 지금은 MailReadError
-    assert mail.sent_is_guess
+    mail = read_mail_file(path)
+    assert mail.sent_is_guess and mail.subject == "ACME" and mail.body.strip() == "body"
 
 
 # ---------------------------------------------------------------------------------------------- 4b. 첨부 이름 저장
@@ -309,29 +308,60 @@ def test_find_range_sorted_and_limited(sents, since, until, limit):
         assert total == expected
 
 
-@pytest.mark.xfail(strict=True, raises=TypeError,
-                   reason="BUG: meta.json 의 보낸시각이 null(손상 · 다른 판 프로그램)이면 날짜 조건 찾기가 TypeError 로 멈춘다"
-                          "(find.py:37 은 ValueError 만 잡음)")
-def test_find_skips_meta_with_null_sent(tmp_path):
+# D7(검증2 고침 G): meta.json 의 보낸시각이 null · 없음이면 모르는 시각 — 날짜 조건에는 안 맞고, 날짜 없는 찾기에서는 맨 뒤
+@pytest.mark.parametrize("broken", ["null", "missing", "number"])
+def test_find_skips_meta_with_null_sent(tmp_path, broken):
     import json
     mid, _ = store_mail(tmp_path, Mail("<n@acme.example>", NOW, "n", "a@acme.example", [], [], "s", "b", [], "c", "x"),
                         NOW)
+    other, _ = store_mail(tmp_path, Mail("<o@acme.example>", NOW - timedelta(days=1), "o", "a@acme.example", [], [],
+                                         "s", "b", [], "c", "x"), NOW)
     meta_path = mail_root(tmp_path) / STORE / mid / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    meta["보낸시각"] = None
+    if broken == "missing":
+        del meta["보낸시각"]
+    else:
+        meta["보낸시각"] = None if broken == "null" else 20261119
     meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-    ids, total = find_in_store(tmp_path, Criteria(since=date(2026, 1, 1)))
-    assert total == 0
+    assert find_in_store(tmp_path, Criteria(since=date(2026, 1, 1))) == ([other], 1)
+    assert find_in_store(tmp_path, Criteria()) == ([other, mid], 2)
 
 
-@pytest.mark.xfail(strict=True, raises=MailReadError,
-                   reason="BUG: 받는 사람 · 보낸 사람 머리글 하나가 깨지면(빈 RFC2047 낱말 · 이름 속 줄바꿈) 메일 전체를 못 읽는다. "
-                          "parse.py:239 · 249-250 의 msg[...] · get_all 이 표준 라이브러리 예외(IndexError · ValueError)를 그대로 낸다")
-@pytest.mark.parametrize("raw", [
-    b"Subject: ACME PO-1001\r\nTo: =?utf-8?Q??=\r\n\r\nbody",
-    b"Subject: ACME PO-1001\r\nFrom: =?utf-8?Q?A=0AB?= <buyer@acme.example>\r\n\r\nbody",
-    b"Subject: ACME PO-1001\r\nTo: =?utf-8?Q?A=0D=0AB?= <b@beta.example>\r\n\r\nbody",
+# D3(검증2 고침 G): 받는 사람 · 보낸 사람 머리글 하나가 깨져도(빈 RFC2047 낱말 · 이름 속 줄바꿈) 메일과 첨부는 읽고,
+# 깨진 머리글 이름은 Mail.header_problems(보관하면 meta 「머리글문제」)에 남긴다. 주소는 날 머리글에서 건질 수 있으면 건진다
+@pytest.mark.parametrize("raw, header, addr", [
+    (b"Subject: ACME PO-1001\r\nTo: =?utf-8?Q??=\r\n", "To", None),
+    (b"Subject: ACME PO-1001\r\nFrom: =?utf-8?Q?A=0AB?= <buyer@acme.example>\r\n", "From", "buyer@acme.example"),
+    (b"Subject: ACME PO-1001\r\nTo: =?utf-8?Q?A=0D=0AB?= <b@beta.example>\r\n", "To", "b@beta.example"),
 ], ids=["to-empty-encoded-word", "from-name-newline", "to-name-crlf"])
-def test_one_broken_address_header_does_not_lose_whole_mail(tmp_path, raw):
-    mail = read_mail_file(_write(tmp_path, raw))   # 지금은 MailReadError
-    assert mail.subject == "ACME PO-1001"
+def test_one_broken_address_header_does_not_lose_whole_mail(tmp_path, raw, header, addr):
+    att = base64.b64encode(b"%PDF-1.4 PO").decode()
+    raw += (b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\n"
+            b"Content-Type: text/plain\r\n\r\nbody\r\n--XX\r\nContent-Type: application/pdf\r\n"
+            b"Content-Disposition: attachment; filename=PO-1001.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            + att.encode() + b"\r\n--XX--\r\n")
+    mail = read_mail_file(_write(tmp_path, raw))
+    assert mail.subject == "ACME PO-1001" and mail.body.strip() == "body"
+    assert [a.name for a in mail.attachments] == ["PO-1001.pdf"] and mail.attachments[0].data == b"%PDF-1.4 PO"
+    assert any(p.startswith(header) for p in mail.header_problems), mail.header_problems
+    if addr:
+        assert addr in ([mail.sender_addr] + mail.to)
+    mid, _ = store_mail(tmp_path / "data", mail, NOW)
+    assert load_meta(tmp_path / "data", mid)["머리글문제"] == mail.header_problems
+
+
+def test_good_mail_has_no_header_problems(tmp_path):
+    mail = read_mail_file(_write(tmp_path, b"Subject: ACME\r\nFrom: A <a@acme.example>\r\nTo: b@beta.example\r\n\r\nbody"))
+    assert mail.header_problems == [] and mail.to == ["b@beta.example"]
+    mid, _ = store_mail(tmp_path / "data", mail, NOW)
+    assert "머리글문제" not in load_meta(tmp_path / "data", mid)
+
+
+# 검증2 고침 G: Windows 10 은 위 첨자 COM¹~³ · LPT¹~³ 도 예약 이름으로 본다
+def test_superscript_device_names_are_reserved(tmp_path):
+    assert {"com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³"} <= _RESERVED
+    mail = Mail("<r@acme.example>", NOW, "A", "a@acme.example", [], [], "s", "b",
+                [Attachment("COM¹.txt", b"x", False), Attachment("lpt³.pdf", b"y", False)], "c", "x")
+    mid, _ = store_mail(tmp_path, mail, NOW)
+    saved = [a["저장이름"] for a in load_meta(tmp_path, mid)["첨부"]]
+    assert all(s.startswith("_") for s in saved), saved

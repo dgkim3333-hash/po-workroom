@@ -33,11 +33,18 @@ def _domain(addr: str) -> str:
 
 
 def _sent(meta: dict) -> datetime | None:
+    """meta 의 보낸시각. 없거나 깨졌으면(null · 숫자 · 엉뚱한 글자) None = 모르는 시각."""
     try:
         dt = datetime.fromisoformat(meta.get("보낸시각", ""))
-    except ValueError:
+    except (TypeError, ValueError):
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=KST)
+
+
+def newest_first_key(meta: dict) -> tuple:
+    """최근순 정렬 열쇠(reverse=True 로 씀). 보낸시각을 모르는 메일은 맨 뒤."""
+    sent = _sent(meta)
+    return (sent is not None, sent.isoformat() if sent else "", str(meta.get("메일ID", "")))
 
 
 def _in_range(meta: dict, c: Criteria) -> bool:
@@ -184,7 +191,7 @@ def find_in_store(data: Path, c: Criteria) -> tuple[list[str], int]:
     names = _customer_names(data) if c.company else {}
     hits = [m for m in all_meta(data)
             if match(m, lambda m=m: _body(data, m["메일ID"]), c, settings, names)]
-    hits.sort(key=lambda m: (m.get("보낸시각", ""), m["메일ID"]), reverse=True)
+    hits.sort(key=newest_first_key, reverse=True)
     return [m["메일ID"] for m in hits[:max(c.limit, 0)]], len(hits)
 
 
@@ -225,5 +232,5 @@ def related(data: Path, mail_ids: list[str], po_numbers: list[str]) -> list[str]
         if any(same_conversation(g, m, mine) for g in seeds) or \
                 (pos and any(p in _searchable(m, _body(data, m["메일ID"])) for p in pos)):
             out.append(m)
-    out.sort(key=lambda m: (m.get("보낸시각", ""), m["메일ID"]), reverse=True)
+    out.sort(key=newest_first_key, reverse=True)
     return [m["메일ID"] for m in out]

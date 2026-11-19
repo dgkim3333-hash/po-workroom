@@ -8,6 +8,7 @@ import quopri
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
 from email.policy import EmailPolicy
 from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
@@ -43,6 +44,7 @@ class Mail:
     source: str = ""
     sent_is_guess: bool = False  # 날짜가 없어 파일 수정 시각으로 짐작한 값이면 True
     thread: str = ""  # 답장 머리글(References · In-Reply-To · Thread-Index)로 찾은 대화 뿌리
+    header_problems: list[str] = field(default_factory=list)  # 해석하지 못해 날 글자로 읽은 머리글(「To: …」)
 
 
 def to_kst(dt: datetime) -> datetime:
@@ -233,25 +235,53 @@ def _pick_sender(raw: str) -> tuple[str, str]:
     return raw.strip('"').strip(), ""
 
 
+def _raw_values(msg, name: str) -> list[str]:
+    """해석하지 않은 머리글 값들(이름은 대소문자 무시)."""
+    return [str(v) for k, v in msg.raw_items() if str(k).lower() == name.lower()]
+
+
+def _loose_decode(raw: str) -> str:
+    """깨진 머리글을 글자로: RFC2047 낱말은 풀 수 있으면 풀고, 줄바꿈은 빈칸으로."""
+    try:
+        text = str(make_header(decode_header(raw)))
+    except Exception:
+        text = raw
+    return re.sub(r"[\r\n]+\s*", " ", text).strip()
+
+
+_HEAD_NAMES = ("from", "subject", "date", "message-id")
+
+
 def _read_eml(path: Path) -> Mail:
     raw = path.read_bytes()
     msg = email.message_from_bytes(raw, policy=_POLICY)
-    if not (msg["From"] or msg["Subject"] or msg["Date"] or msg["Message-ID"]):
+    if not any(str(k).lower() in _HEAD_NAMES and str(v).strip() for k, v in msg.raw_items()):
         raise ValueError("메일 머리글을 찾지 못했습니다")
+    problems: list[str] = []
 
     def hdr(name):
+        """머리글 하나. 표준 해석이 실패하면 날 글자로 읽고 머리글문제에 적는다(메일 전체는 계속 읽음)."""
         try:
             return str(msg[name]) if msg[name] is not None else ""
-        except Exception:
-            return ""
+        except Exception as e:
+            problems.append(f"{name}: 해석하지 못해 날 글자로 읽음 ({type(e).__name__})")
+            values = _raw_values(msg, name)
+            return _loose_decode(values[0]) if values else ""
+
+    def addr_list(name):
+        try:
+            return _addrs(msg.get_all(name, []))
+        except Exception as e:
+            problems.append(f"{name}: 해석하지 못해 날 글자로 읽음 ({type(e).__name__})")
+            return [a for a in _addrs([_loose_decode(v) for v in _raw_values(msg, name)]) if "@" in a]
 
     sender_name, sender_addr = _pick_sender(hdr("From"))
-    to = _addrs(msg.get_all("To", []))
-    cc = _addrs(msg.get_all("Cc", []))
+    to = addr_list("To")
+    cc = addr_list("Cc")
     sent_is_guess = False
     try:
         sent = to_kst(parsedate_to_datetime(hdr("Date")))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):   # 날짜 없음 · 깨짐 · 한국 시각으로 바꾸면 범위 밖(9999-12-31)
         sent = to_kst(datetime.fromtimestamp(path.stat().st_mtime))
         sent_is_guess = True
 
@@ -291,7 +321,7 @@ def _read_eml(path: Path) -> Mail:
         sent=sent, sender_name=sender_name, sender_addr=sender_addr,
         to=to, cc=cc, subject=subject, body=body, attachments=atts,
         conversation=mail_conversation(subject, people, thread), source=str(path),
-        sent_is_guess=sent_is_guess, thread=thread,
+        sent_is_guess=sent_is_guess, thread=thread, header_problems=problems,
     )
 
 

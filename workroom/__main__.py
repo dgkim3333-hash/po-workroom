@@ -584,7 +584,7 @@ def _run(args) -> int:
         print("기억했습니다" if added else "이미 있습니다")
         return 0
     if args.command == "mail-note":
-        from workroom.mail.issue import check_issue, save_issue
+        from workroom.mail.issue import IssueWriteError, check_issue, printable, save_issue
         from workroom.mail.parse import KST
         from workroom.mail.settings import ensure_mail_folders
         data = data_folder(repo)
@@ -604,23 +604,29 @@ def _run(args) -> int:
         if problems:
             print("결과: 저장하지 않음")
             for line in problems:
-                print(line)
+                print(printable(line))
             return 1
         try:
             saved = save_issue(data, note, datetime.now(KST))
+        except IssueWriteError as e:   # 파일에 쓸 수 없는 글자
+            print(f"결과: 저장하지 않음\n{e}")
+            return 1
         except OSError as e:      # 다른 프로그램이 이슈 파일을 잡고 있음 · 권한 없음 등
             print(f"결과: 저장하지 않음\n이슈 메모를 쓰지 못했습니다(지금 판은 그대로): {e}")
             return 1
         print(f"결과: 저장함 이슈\\{saved.name}")
         return 0
     if args.command == "mail-done":
-        from workroom.mail.issue import mark_done
+        from workroom.mail.issue import IssueWriteError, mark_done
         from workroom.mail.parse import KST
         from workroom.mail.settings import ensure_mail_folders
         data = data_folder(repo)
         ensure_mail_folders(data)
         try:
             _, done, already = mark_done(data, args.issue_id, args.numbers, datetime.now(KST))
+        except IssueWriteError as e:   # 손으로 고친 메모에 파일에 쓸 수 없는 글자
+            print(f"결과: 저장하지 않음\n{e}")
+            return 1
         except OSError as e:
             print(f"결과: 저장하지 않음\n이슈 메모를 쓰지 못했습니다(지금 판은 그대로): {e}")
             return 1

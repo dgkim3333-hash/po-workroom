@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from workroom.mail import OUTLOOK_STATE, mail_root
-from workroom.mail.find import Criteria, _body, _customer_names, _sent, match
+from workroom.mail.find import Criteria, _body, _customer_names, _sent, match, newest_first_key
 from workroom.mail.parse import KST, Mail, mail_conversation, read_mail_file
 from workroom.mail.settings import load_mail_settings
 from workroom.mail.store import StoreError, all_meta, store_mail
@@ -272,7 +272,7 @@ def _older_in_store(data: Path, c: Criteria, settings, names, lo: datetime, hi: 
             continue
         if match(m, lambda m=m: _body(data, m["메일ID"]), c, settings, names):
             hits.append(m)
-    hits.sort(key=lambda m: (m.get("보낸시각", ""), m["메일ID"]), reverse=True)
+    hits.sort(key=newest_first_key, reverse=True)
     return [m["메일ID"] for m in hits]
 
 

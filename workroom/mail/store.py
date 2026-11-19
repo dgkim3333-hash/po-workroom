@@ -23,8 +23,9 @@ META = "meta.json"
 BODY = "body.txt"
 ATTACH = "첨부"
 NAME_MAX = 100  # 첨부 저장 이름 최대 글자 수(확장자 포함)
+# Windows 예약 이름. Windows 10 은 위 첨자 ¹ ² ³ 이 붙은 COM · LPT 도 장치 이름으로 본다
 _RESERVED = {"con", "prn", "aux", "nul", "conin$", "conout$",
-             *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+             *(f"{dev}{n}" for dev in ("com", "lpt") for n in (*map(str, range(10)), "¹", "²", "³"))}
 _ID_RE = re.compile(r"\d{8}-\d{4}-[0-9a-f]{8}")
 
 
@@ -211,6 +212,8 @@ def store_mail(data: Path, mail: Mail, now: datetime) -> tuple[str, bool]:
         "대화": mail.conversation, "첨부": atts, "원본": mail.source,
         "가져온시각": to_kst(now).isoformat(), "지문": print_,
     }
+    if getattr(mail, "header_problems", None):   # 해석하지 못해 날 글자로 읽은 머리글
+        meta["머리글문제"] = list(mail.header_problems)
     _write_json_atomic(meta_path, meta)
     if not recorded:
         _safe_append(data, _row_from_meta(meta))
