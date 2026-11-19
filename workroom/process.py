@@ -10,7 +10,9 @@ from workroom.backup import backup_copy
 from workroom.cidn import english_short, has_shipments, planned_short, remember_address
 from workroom.compute import TOO_MANY_DIGITS, check, compute, digit_problems, settle_vat
 from workroom.config import KEYIN_OUT, PO_IN, TC_OUT, ConfigError, Settings, data_folder, load_settings, with_old_copy
-from workroom.customers import CUSTOMER_FILE, CustomerError, load_customers, short_name, short_owner, similar_name, similar_note
+from workroom.customers import (
+    CUSTOMER_FILE, CustomerError, link_hint, load_customers, short_name, short_owner, similar_name, similar_note,
+)
 from workroom.factory_codes import FACTORY_FILE, FactoryError, load_factory
 from workroom.excel_out import (
     LedgerError, append_ledger, check_ledger, check_removable, file1_rows, file2_rows, headers, is_locked, ledger_markup_rows,
@@ -356,9 +358,8 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
     elif known is None and planned_short(ex):    # 새 고객의 약칭이 고객표에서 다른 회사 것이면 그 이름으로 만들지 않는다
         owner = short_owner(data / CUSTOMER_FILE, short, " ".join(ex.extra.get("고객영문명", "").split()))
         if owner is not None:
-            reasons.append(f"약칭 {short} 이 다른 회사({owner})에 이미 있습니다. 고객영문약칭 으로 다른 약칭을 정해 주세요"
-                           f"(같은 회사면 「customer-link {short} <고객명>」으로 이은 뒤 다시 실행). "
-                           "T&C · 키인 파일 · PO누적 · 고객표는 만들거나 고치지 않았습니다")
+            reasons.append(f"약칭 {short} 이 다른 회사({owner})에 이미 있습니다. 새 고객이면 고객영문약칭 으로 다른 약칭을 정해 다시 "
+                           "실행하세요. T&C · 키인 파일 · PO누적 · 고객표는 만들거나 고치지 않았습니다. " + link_hint(short, ex.customer, owner))
     if reasons:
         return _finish(data, now, Outcome(CHECK, ex.po_no, reasons, result.zero_parts), ex.source, ex.fingerprint, ex.customer)
 

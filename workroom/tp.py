@@ -315,51 +315,49 @@ class TpUse:
 def use_waiting_tp(data: Path, new_rows: list[LedgerRow], today: date) -> tuple["TpUse | None", list[str]]:
     """TP기록에서 「아직 쓰지 않음」인 TP 를 PO누적 전체 + 이 PO(아직 PO누적에 없는 줄들)와 맞춰 본다.
 
-    모두 맞는 PO 가 딱 하나이고 그것이 이 PO 일 때만 돌려준다. 이 PO 와 다른 PO 가 함께 맞으면 넣지 않고 알린다.
+    tp-apply · tp-pending 과 같은 다툼 규칙(waiting_claims · clash_text, 검증2 E4): 모두 맞는 PO 가 딱 하나이고 그것이 이 PO 이며,
+    이 PO 에 맞는 다른 TP(아직 쓰지 않음 · 확인필요 · 유효기간 지남)가 없을 때만 돌려준다. 다른 TP 가 「넣는 중」인 PO 는 후보가 아니다.
+    유효기간이 지난 TP 가 이 PO 에 맞으면(이미 tp-pending 에서 알렸어도) 한 줄 알린다.
     """
-    waiting = [row for row in latest_tp(data).values() if row.get("상태") == WAIT]
-    if not waiting:
+    latest = latest_tp(data)
+    if not any(row.get("상태") == WAIT for row in latest.values()) and \
+            not any(row.get("상태") == EXPIRED for row in latest.values()):
         return None, []
     if is_locked(Path(data) / TP_RECORD):
         return None, [f"{TP_RECORD} 가 엑셀에 열려 있어 TP 를 넣지 않았습니다. 닫고 「PO번호 다시 처리해 줘」라고 하세요"]
     po_no = new_rows[0].po_no if new_rows else ""
+    busy = applying_pos(latest)
     try:
-        ledger = [row for row in read_ledger(data) if row.po_no != po_no] + list(new_rows)
+        ledger = [row for row in read_ledger(data) if row.po_no != po_no and row.po_no not in busy] + list(new_rows)
     except Exception as e:                              # PO누적을 읽을 수 없으면 TP 는 넣지 않는다(PO 쓰기에서 다시 걸린다)
         return None, [f"{ACCUM_FILE} 를 읽지 못해 아직 쓰지 않은 TP 를 맞춰 보지 않았습니다: {e}"]
-    hits: list[TpDoc] = []
+    others: dict = {}
+    claims, expired = waiting_claims(data, ledger, today, latest, states=(WAIT, CHECK, EXPIRED), others=others)
     notes: list[str] = []
-    for rec in waiting:
-        try:
-            doc = load_tp(work_names(data, rec.get("원본지문", ""))[1])
-        except TpError:
-            continue                                    # 추출 JSON 이 없거나 깨졌으면 이번에는 건너뛴다
-        if doc.fingerprint != rec.get("원본지문"):
-            continue
-        holders = sorted({row.po_no for row in ledger if row.tp.strip() == doc.q_no})
-        if holders:              # 이미 다른 PO 에 들어간 TP(넣다 꺼진 옛 기록)는 또 쓰지 않는다
-            notes.append(f"아직 쓰지 않은 TP {doc.q_no} 는 이미 PO {', '.join(holders)} 에 들어 있어 넣지 않았습니다. "
+    for doc, held in others.get("held", []):
+        if latest.get(doc.fingerprint, {}).get("상태") == WAIT:
+            notes.append(f"아직 쓰지 않은 TP {doc.q_no} 는 이미 PO {', '.join(held)} 에 들어 있어 넣지 않았습니다. "
                          "「새 TP 왔어」로 그 TP 를 다시 넣으면 기록을 마무리합니다")
-            continue
-        result = match_tp(doc, ledger, today)
-        if doc.valid_until < today:
-            if match_tp(doc, ledger, today, allow_expired=True).po_no == po_no:   # 기간만 지났고 이 PO 에 맞는 TP 는 알린다
-                notes.append(f"아직 쓰지 않은 TP {doc.q_no} 가 이 PO 에 맞지만 유효기간({doc.valid_until})이 지나 넣지 않았습니다. "
-                             "넣으려면 「새 TP 왔어」라고 한 뒤 확인하세요")
-            continue
-        if result.po_no == po_no:
-            hits.append(doc)
-        elif result.full and po_no in result.full:
-            notes.append(f"아직 쓰지 않은 TP {doc.q_no} 가 이 PO 와 다른 PO 에 똑같이 맞아 넣지 않았습니다: {', '.join(result.full)}. "
+    for doc, full in others.get("full", []):
+        if po_no in full:
+            notes.append(f"아직 쓰지 않은 TP {doc.q_no} 가 이 PO 와 다른 PO 에 똑같이 맞아 넣지 않았습니다: {', '.join(full)}. "
                          "어느 PO 의 TP 인지 확인해 주세요")
-    if not hits:
+    for doc, late, _ in expired:
+        if late == po_no:
+            notes.append(f"아직 쓰지 않은 TP {doc.q_no} 가 이 PO 에 맞지만 유효기간({doc.valid_until})이 지나 넣지 않았습니다. "
+                         "넣으려면 「새 TP 왔어」라고 한 뒤 확인하세요")
+    mine = claims.get(po_no, [])
+    if not mine:
         return None, notes
-    if len(hits) > 1:
-        return None, notes + [f"아직 쓰지 않은 TP 가 둘 이상 맞아 넣지 않았습니다: {', '.join(d.q_no for d in hits)}. 어느 것이 맞는지 확인해 주세요"]
+    if len(mine) > 1:
+        return None, notes + [clash_text([doc.q_no for doc, _, _ in mine], po_no)]
+    doc, _, state = mine[0]
+    if state != WAIT:
+        return None, notes                          # 확인필요 · 유효기간 지남 TP 는 PO 정리 때 넣지 않는다(「새 TP 왔어」로)
     try:
-        return TpUse(hits[0], tp_fill(hits[0], new_rows)), notes + subtotal_notes(hits[0])
+        return TpUse(doc, tp_fill(doc, new_rows)), notes + subtotal_notes(doc)
     except TpError as e:
-        return None, notes + [f"TP {hits[0].q_no} 를 넣지 못했습니다: {e}"]
+        return None, notes + [f"TP {doc.q_no} 를 넣지 못했습니다: {e}"]
 
 
 def reset_used_tps(data: Path, now: datetime, po_no: str) -> int:
@@ -388,10 +386,12 @@ def applying_pos(latest: dict[str, dict], exclude: str = "") -> dict[str, str]:
 
 
 def waiting_claims(data: Path, ledger: list[LedgerRow], today: date, latest: dict[str, dict], exclude: str = "",
-                   states: tuple[str, ...] = (WAIT,)) -> tuple[dict[str, list[tuple[TpDoc, Path, str]]], list[tuple[TpDoc, str, str]]]:
+                   states: tuple[str, ...] = (WAIT,), others: "dict | None" = None
+                   ) -> tuple[dict[str, list[tuple[TpDoc, Path, str]]], list[tuple[TpDoc, str, str]]]:
     """기다리던 TP(states, Approved TP 폴더에 있는 것)를 ledger(넣는 중 PO 를 뺀 것)와 맞춰 본다.
 
     (PO → [(TP, 추출 JSON, 상태)], 기간만 지난 TP 의 [(TP, 맞는 PO, 지문)]). 이미 PO누적에 들어간 Q번호 · 지문이 바뀐 추출은 뺀다.
+    others 를 주면 알림용으로 「held」(이미 PO누적에 든 TP → 그 PO들) · 「full」(여러 PO 에 똑같이 맞은 TP → 그 PO들)을 모은다.
     """
     present = _present_prints(data)
     claims: dict[str, list[tuple[TpDoc, Path, str]]] = {}
@@ -405,16 +405,23 @@ def waiting_claims(data: Path, ledger: list[LedgerRow], today: date, latest: dic
             doc = load_tp(path)
         except TpError:
             continue                                # 추출 JSON 이 없거나 깨졌으면 건너뛴다(새 TP 로 다시 읽으면 된다)
-        if doc.fingerprint != print_ or any(row.tp.strip() == doc.q_no for row in ledger):
-            continue                                # 이미 PO누적에 들어간 TP 는 다른 PO 에 맞추지 않는다(tp-apply 가 마무리)
+        if doc.fingerprint != print_:
+            continue
+        held = sorted({row.po_no for row in ledger if row.tp.strip() == doc.q_no})
+        if held:                                    # 이미 PO누적에 들어간 TP 는 다른 PO 에 맞추지 않는다(tp-apply 가 마무리)
+            if others is not None:
+                others.setdefault("held", []).append((doc, held))
+            continue
         if doc.valid_until < today:
             late = match_tp(doc, ledger, today, allow_expired=True).po_no
             if late is not None:
                 expired.append((doc, late, print_))
             continue
-        found = match_tp(doc, ledger, today).po_no
-        if found is not None:
-            claims.setdefault(found, []).append((doc, path, state))
+        result = match_tp(doc, ledger, today)
+        if result.po_no is not None:
+            claims.setdefault(result.po_no, []).append((doc, path, state))
+        elif result.full and others is not None:
+            others.setdefault("full", []).append((doc, result.full))
     return claims, expired
 
 
@@ -489,6 +496,11 @@ def apply_tp(data: Path, extraction_path: Path, now: datetime, allow_expired: bo
             if taken in busy:
                 return done(WAIT, f"맞는 PO {taken} 는 다른 TP({busy[taken]})를 넣는 중입니다. 그 TP 를 「새 TP 왔어」로 마저 넣은 뒤에도 "
                                   "이 TP 가 남으면 어느 TP 가 맞는지 확인해 주세요")
+        if result.po_no is not None and busy:     # 넣는 중 PO 를 빼서 남은 PO 에 맞았으면 근거에 적는다(E4)
+            dropped = [po for po in sorted(busy) if match_tp(tp, [r for r in rows if r.po_no in (po, result.po_no)], now.date(),
+                                                             allow_expired).full]
+            for po in dropped:
+                result.reason += f" · PO {po} 는 다른 TP({busy[po]})를 넣는 중이라 빼고 맞춰 봤습니다"
         if result.po_no is not None:     # 기다리던 다른 TP 도 같은 PO 에 맞으면 넣지 않는다(retry_waiting 과 같은 판단)
             claims, _ = waiting_claims(data, free, now.date(), latest, tp.fingerprint, (WAIT, CHECK, EXPIRED))
             rivals = [doc.q_no for doc, _, _ in claims.get(result.po_no, [])]

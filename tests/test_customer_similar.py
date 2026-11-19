@@ -203,3 +203,33 @@ def test_no_address_note_uses_the_po_customer_name_when_similar(work):
     assert block is None
     last = notes[-1]
     assert "'ACME Labs Inc.' 의 주소가 없어" in last and "'ACME' 의 주소가 없어" not in last, notes
+
+
+# ---- 검증2 E4-1: 다른 회사 알림 끝의 길 안내 · 구두점만 다른 옛 줄은 채움 ----
+HINT = "같은 회사야」(customer-link"
+
+
+def test_short_taken_and_similar_notes_end_with_the_link_hint(work):
+    from workroom.cidn import remember_address
+    from workroom.customers import ShortTaken
+    repo, data = work
+    e = ShortTaken("ACME", "ACME COOLING CO., LTD", "ACME Labs Inc.")
+    assert "「ACME Labs Inc. 는 ACME COOLING CO., LTD 와 같은 회사야」(customer-link ACME \"ACME Labs Inc.\")" in str(e), str(e)
+    assert str(e).endswith("아니면 새 고객으로 둡니다")
+    notes = remember_address(data, ex_good(customer="ACME Labs Inc.", extra={"고객영문약칭": "ACME"}))
+    assert any(HINT in n and "아니면 새 고객으로 둡니다" in n for n in notes), notes
+    template = data / "CIDN양식.xlsx"
+    make_template(template, partner_rows=())
+    _, notes = resolve_address(data, template, ex_good(customer="ACME Labs Inc."))
+    assert any(HINT in n for n in notes), notes
+    _, js = put_po(data, 고객명="ACME Labs Inc.")
+    outcome = process_one(repo, js, NOW)
+    assert any(HINT in r for r in outcome.reasons), outcome.reasons
+
+
+def test_name_less_row_differing_only_in_punctuation_is_filled(tmp_path):
+    from workroom.customers import save_address
+    path = table(tmp_path / CUSTOMER_FILE, [["ACME COOLING", "Acme Cooling", None, None, None, None]])
+    assert save_address(path, "ACME COOLING CO., LTD.", "ACME COOLING CO., LTD.", "1, Test-ro,", "Seoul", "확인") == "ACME COOLING"
+    rows = [list(r) for r in openpyxl.load_workbook(path).active.iter_rows(values_only=True)]
+    assert rows[1][:4] == ["ACME COOLING", "Acme Cooling", "ACME COOLING CO., LTD.", "1, Test-ro,"], rows

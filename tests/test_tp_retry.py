@@ -230,3 +230,53 @@ def test_factory_add_precheck_covers_every_spec_fill_target(work, capsys, monkey
     assert code == 1 and "키인_PO-1001.xlsx" in out, out
     assert factory_for(load_factory(data / FACTORY_FILE), "NEW-1") is None
     assert [r.spec for r in read_ledger(data) if r.part == "VTS-SENS-LEAK"] == [""]
+
+
+# ---- 검증2 E4 ----
+def test_po_time_uses_the_same_clash_rule(work, capsys):
+    """E4-2: PO 정리 때도 같은 PO 에 맞는 다른 TP(기다림 · 확인필요)가 있으면 넣지 않고 알린다."""
+    from tests.test_tp import put_tp as put
+    from datetime import datetime as dt
+    from workroom.tp import CHECK, record
+    repo, data = work
+    add_codes(data / FACTORY_FILE, CODES, "시험", PO_NOW, data / "백업")
+    _, js1 = put(data, "tp1.pdf", Q번호="Q000001")
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(js1))
+    assert out.splitlines()[0] == "결과: 아직 쓰지 않음", out
+    _, js2 = put(data, "tp2.pdf", Q번호="Q000002")
+    record(data, PO_NOW, "tp2.pdf", json.loads(js2.read_text(encoding="utf-8"))["원본지문"], CHECK, "", "시험: 확인필요")
+    outcome = process_one(repo, put_po(data)[1], dt(2026, 11, 16, 11, 0, 0))
+    assert outcome.status == "성공", outcome.reasons
+    assert {r.tp for r in read_ledger(data)} == {""}
+    assert any("TP 둘 이상(" in n and "Q000001" in n and "Q000002" in n and "PO-1001" in n for n in outcome.notes), outcome.notes
+
+
+def test_po_time_reports_an_already_notified_expired_tp_again(work, capsys):
+    """E4-2: tp-pending 에서 「유효기간 지남」이 된 TP 도, 맞는 새 PO 를 정리할 때 한 줄 다시 알린다."""
+    from datetime import datetime as dt
+    from workroom.tp import EXPIRED, record
+    repo, data = work
+    add_codes(data / FACTORY_FILE, CODES, "시험", PO_NOW, data / "백업")
+    _, js = put_tp(data, 유효기간="2026-11-12")
+    record(data, PO_NOW, "tp_Q000001.pdf", json.loads(js.read_text(encoding="utf-8"))["원본지문"], EXPIRED, "", "시험")
+    outcome = process_one(repo, put_po(data)[1], dt(2026, 11, 16, 11, 0, 0))
+    assert outcome.status == "성공", outcome.reasons
+    assert any("Q000001" in n and "유효기간" in n for n in outcome.notes), outcome.notes
+    assert {r.tp for r in read_ledger(data)} == {""}
+
+
+def test_apply_reason_says_which_po_was_left_out_for_an_applying_tp(work, capsys):
+    """E4-3: 다른 TP 가 「넣는 중」인 PO 를 빼고 남은 PO 에 넣었으면 근거에 적는다."""
+    from tests.test_tp import put_tp as put
+    from workroom.tp import APPLYING, record
+    repo, data = work
+    add_codes(data / FACTORY_FILE, CODES, "시험", PO_NOW, data / "백업")
+    assert process_one(repo, put_po(data)[1], PO_NOW).status == "성공"
+    _, js = put_po(data, name="ACME_PO_1002.pdf", content=b"%PDF fake 1002", PO번호="PO-1002")
+    assert process_one(repo, js, PO_NOW).status == "성공"
+    _, js1 = put(data, "tp1.pdf", Q번호="Q000001")
+    record(data, PO_NOW, "tp1.pdf", json.loads(js1.read_text(encoding="utf-8"))["원본지문"], APPLYING, "PO-1001", "시험")
+    _, js2 = put(data, "tp2.pdf", Q번호="Q000002")
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(js2))
+    assert out.splitlines()[0] == "결과: 넣음" and "PO번호: PO-1002" in out, out
+    assert "PO PO-1001 는 다른 TP(tp1.pdf)를 넣는 중이라 빼고 맞춰 봤습니다" in out, out

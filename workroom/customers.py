@@ -34,17 +34,24 @@ class CustomerError(Exception):
     """고객표를 쓸 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
 
 
+def link_hint(short: str, customer: str, other: str = "") -> str:
+    """다른 회사일 수 있다는 알림 끝에 붙이는 길 안내(검증2 E4). customer-link 의 인자는 <약칭> <고객명>."""
+    who = customer or "<고객명>"
+    return (f"같은 회사면 「{who} 는 {other or short} 와 같은 회사야」(customer-link {short} \"{who}\"), "
+            "아니면 새 고객으로 둡니다")
+
+
 class ShortTaken(CustomerError):
     """새 줄에 쓰려던 약칭이 고객표에 이미 다른 회사(영문 상호 · 고객명)의 약칭으로 있을 때. 고객표는 그대로다.
 
     그 약칭으로 줄을 쓰면 다음부터 find_address 가 그 약칭의 다른 회사 주소를 돌려준다. 부르는 쪽은 확인필요로 알린다.
     """
 
-    def __init__(self, short: str, owner: str):
-        self.short, self.owner = short, owner
+    def __init__(self, short: str, owner: str, customer: str = ""):
+        self.short, self.owner, self.customer = short, owner, customer
         super().__init__(f"약칭 {short} 이 다른 회사에 이미 있습니다(고객표의 '{owner}'). 같은 약칭이면 서류에 다른 회사의 "
-                         f"상호 · 주소가 들어갈 수 있어 고객표에 저장하지 않았습니다. 같은 회사면 「customer-link {short} <고객명 글자>」로 "
-                         "잇고, 다른 회사면 고객표에 다른 약칭으로 직접 넣어 주세요")
+                         f"상호 · 주소가 들어갈 수 있어 고객표에 저장하지 않았습니다(새 고객이면 다른 약칭을 정해 주세요). "
+                         + link_hint(short, customer, owner))
 
 
 class NoEnglishShort(CustomerError):
@@ -216,8 +223,8 @@ def similar_name(path: Path, customer: str, english: str = "") -> Address | None
 def similar_note(customer: str, found: Address) -> str:
     """「비슷한 이름」 알림. 같은 회사면 잇고, 다른 회사면 영어 약칭을 정하게 한다."""
     return (f"고객 이름 '{customer}' 이 고객표의 글자 '{found.keyword}'(약칭 {found.short} · 영문 상호 {found.name or '없음'})에 일부만 맞습니다. "
-            f"다른 회사일 수 있어 그 약칭 · 주소를 쓰지 않았습니다. 같은 회사면 「customer-link {found.short} \"{customer}\"」로 잇고, "
-            f"다른 회사면 추출 JSON 의 고객영문약칭 칸에 이 회사의 영어 이름을 적어 다시 실행하세요")
+            f"다른 회사일 수 있어 그 약칭 · 주소를 쓰지 않았습니다(새 고객이면 추출 JSON 의 고객영문약칭 칸에 이 회사의 영어 이름을 "
+            f"적어 다시 실행). " + link_hint(found.short, customer, found.name))
 
 
 def short_owner(path: Path, short: str, name: str) -> str | None:
@@ -330,8 +337,8 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
             if not (new_short or short_from_english(name)):    # 새 줄을 만들 영어 이름이 없으면 그 줄에도 쓰지 않는다(E2)
                 wb.close()
                 raise SimilarName(f"고객 이름 '{customer}' 이 고객표의 글자 '{best[0]}'(약칭 {short} · 영문 상호 {names[0] if names else '없음'})에 일부만 "
-                                  "맞습니다(비슷한 이름). 다른 회사일 수 있어 고객표에 쓰지 않았습니다. 같은 회사면 "
-                                  f"「customer-link {short} \"{customer}\"」로 잇고, 다른 회사면 새 고객으로 영어 이름(고객영문약칭)을 정해 주세요")
+                                  "맞습니다(비슷한 이름). 다른 회사일 수 있어 고객표에 쓰지 않았습니다(새 고객이면 영어 이름(고객영문약칭)을 "
+                                  "정해 주세요). " + link_hint(short, customer, names[0] if names else ""))
             short = None          # 다른 회사로 보이는 짧은 글자 줄은 쓰지 않고, 정해 준 영어 이름으로 새 줄(P10)
     if short is not None:
         same = [r for r in used if text(r, SHORT_COLUMN) == short]
@@ -343,8 +350,7 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
         if have and name and not _same_company(have, name):     # 다른 회사의 영문 상호를 그 줄에 쓰지 않는다
             wb.close()
             raise SimilarName(f"고객표의 약칭 {short} 줄은 영문 상호가 '{have}' 인데 이 PO 는 '{name}' 입니다. 다른 회사일 수 있어 "
-                              f"고객표에 쓰지 않았습니다. 같은 회사면 「customer-link {short} \"{customer}\"」, 다른 회사면 새 고객으로 "
-                              "영어 이름(고객영문약칭)을 정해 주세요")
+                              "고객표에 쓰지 않았습니다(새 고객이면 영어 이름(고객영문약칭)을 정해 주세요). " + link_hint(short, customer, have))
         row_no = next((r for r in same if text(r, NAME_COLUMN)), row_no)   # 영문 상호가 적힌 줄에 주소를 채운다
     else:
         short = new_short or short_from_english(name) or plain_name(customer)
@@ -354,7 +360,7 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
         owner = _owner([(text(r, SHORT_COLUMN), text(r, KEYWORD_COLUMN), text(r, NAME_COLUMN)) for r in used], short, name)
         if owner is not None:
             wb.close()
-            raise ShortTaken(short, owner)
+            raise ShortTaken(short, owner, customer)
         row_no = (used[-1] if used else 1) + 1
         ws.cell(row_no, at[SHORT_COLUMN], short)
         ws.cell(row_no, at[KEYWORD_COLUMN], plain_name(customer))
