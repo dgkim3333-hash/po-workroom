@@ -1,0 +1,86 @@
+"""메일 보관함 · 메일기록 · 중복 거르기."""
+import csv
+from datetime import datetime
+
+from workroom.mail import RECORD, STORE, mail_root
+from workroom.mail.parse import KST, Attachment, Mail
+from workroom.mail.store import all_meta, load_meta, mail_print, store_mail
+
+NOW = datetime(2026, 11, 19, 10, 0, tzinfo=KST)
+
+
+def make(**kw):
+    base = dict(
+        message_id="<abc123@acme.example>",
+        sent=datetime(2026, 11, 18, 9, 30, tzinfo=KST),
+        sender_name="ACME 담당", sender_addr="Buyer@Acme.example",
+        to=["me@beta.example"], cc=["cc@beta.example"],
+        subject="PO 1001 문의", body="본문입니다", attachments=[],
+        conversation="po 1001 문의|buyer@acme.example", source="a.eml",
+    )
+    base.update(kw)
+    return Mail(**base)
+
+
+def test_store_writes_meta_body_and_attachments(tmp_path):
+    mail = make(attachments=[Attachment("견적서.pdf", b"PDF1", False),
+                             Attachment("a:b.png", b"IMG", True)])
+    mail_id, new = store_mail(tmp_path, mail, NOW)
+    assert new is True
+    assert mail_id.startswith("20261118-0930-") and len(mail_id) == len("20261118-0930-") + 8
+    folder = mail_root(tmp_path) / STORE / mail_id
+    assert (folder / "body.txt").read_text(encoding="utf-8") == "본문입니다"
+    assert (folder / "첨부" / "견적서.pdf").read_bytes() == b"PDF1"
+    meta = load_meta(tmp_path, mail_id)
+    assert meta["메일ID"] == mail_id and meta["제목"] == "PO 1001 문의"
+    assert meta["보낸시각"].startswith("2026-11-18T09:30:00+09:00")
+    assert [a["이름"] for a in meta["첨부"]] == ["견적서.pdf", "a:b.png"]
+    assert meta["첨부"][1]["저장이름"] == "a_b.png" and meta["첨부"][1]["inline"] is True
+    assert meta["첨부"][0]["크기"] == 4
+    assert all_meta(tmp_path) == [meta]
+
+
+def test_same_mail_eml_and_msg_counts_once(tmp_path):
+    first, new1 = store_mail(tmp_path, make(source="a.eml"), NOW)
+    again, new2 = store_mail(tmp_path, make(message_id=" <ABC123@Acme.example> ", source="a.msg"), NOW)
+    assert new1 is True
+    assert (again, new2) == (first, False)
+    with open(mail_root(tmp_path) / RECORD, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1 and len(all_meta(tmp_path)) == 1
+
+
+def test_no_message_id_uses_content_print(tmp_path):
+    a = make(message_id="", sender_addr="")
+    b = make(message_id="", sender_addr="")
+    assert mail_print(a) == mail_print(b) and len(mail_print(a)) == 16
+    assert mail_print(a) != mail_print(make(message_id="", subject="다른 제목"))
+    assert mail_print(make(message_id="", sender_addr="X@A.example")) == mail_print(
+        make(message_id="", sender_addr="x@a.example"))
+    i1, n1 = store_mail(tmp_path, a, NOW)
+    i2, n2 = store_mail(tmp_path, b, NOW)
+    assert n1 and not n2 and i1 == i2
+
+
+def test_same_attachment_names_do_not_overwrite(tmp_path):
+    mail = make(attachments=[Attachment("a.pdf", b"1", False), Attachment("a.pdf", b"22", False),
+                             Attachment("a.pdf", b"333", False)])
+    mail_id, _ = store_mail(tmp_path, mail, NOW)
+    folder = mail_root(tmp_path) / STORE / mail_id / "첨부"
+    assert (folder / "a.pdf").read_bytes() == b"1"
+    assert (folder / "a (2).pdf").read_bytes() == b"22"
+    assert (folder / "a (3).pdf").read_bytes() == b"333"
+    names = [a["저장이름"] for a in load_meta(tmp_path, mail_id)["첨부"]]
+    assert names == ["a.pdf", "a (2).pdf", "a (3).pdf"]
+
+
+def test_record_csv_bom_once(tmp_path):
+    store_mail(tmp_path, make(), NOW)
+    store_mail(tmp_path, make(message_id="<other@acme.example>", subject="둘째"), NOW)
+    raw = (mail_root(tmp_path) / RECORD).read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf") and raw.count(b"\xef\xbb\xbf") == 1
+    assert raw.count(b"\r\n") == 3 and b"\n" not in raw.replace(b"\r\n", b"")
+    rows = list(csv.DictReader(raw.decode("utf-8-sig").splitlines()))
+    assert [r["제목"] for r in rows] == ["PO 1001 문의", "둘째"]
+    assert list(rows[0]) == ["가져온시각", "메일ID", "보낸시각", "보낸사람", "받는사람",
+                             "제목", "대화", "첨부수", "원본", "지문"]
