@@ -165,3 +165,27 @@ def test_write_table_leaves_no_temp(tmp_path, settings):
     result = compute(ex_good(), table_four())
     write_file(tmp_path, settings.file1, file1_rows(result, settings.file1, NOW))
     assert [p.name for p in tmp_path.iterdir() if p.suffix == ".xlsx"] == ["f.xlsx"]
+
+
+def test_is_locked_waits_out_a_brief_scan(tmp_path, monkeypatch):
+    """막 저장한 파일을 백신 · 검색 프로그램이 잠깐 열고 있으면 「엑셀에 열려 있다」로 잘못 막지 않는다(검증2 마지막 전체 시험에서 가끔 실패)."""
+    import workroom.excel_out as eo
+    path = tmp_path / "x.xlsx"
+    path.write_bytes(b"x")
+    tries, sleeps = [], []
+    monkeypatch.setattr(eo, "_held_by_other", lambda p: (tries.append(p), len(tries) < 3)[1])
+    monkeypatch.setattr(eo.time, "sleep", sleeps.append)
+    assert not is_locked(path)
+    assert len(tries) == 3 and len(sleeps) == 2
+
+
+def test_is_locked_gives_up_after_a_short_wait(tmp_path, monkeypatch):
+    """정말 열려 있으면 1초 안쪽만 기다린 뒤 「열려 있다」."""
+    import workroom.excel_out as eo
+    path = tmp_path / "x.xlsx"
+    path.write_bytes(b"x")
+    sleeps = []
+    monkeypatch.setattr(eo, "_held_by_other", lambda p: True)
+    monkeypatch.setattr(eo.time, "sleep", sleeps.append)
+    assert is_locked(path)
+    assert 0 < sum(sleeps) <= 1.0

@@ -5,6 +5,7 @@
 """
 import os
 import sys
+import time
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -65,6 +66,18 @@ def is_locked(path: Path) -> bool:
     if is_read_only(path):
         raise ReadOnlyFileError(f"{path.name} 는 읽기 전용 파일이라 고칠 수 없습니다(아무것도 바꾸지 않았습니다). 파일을 오른쪽 단추로 눌러 "
                                 "속성 → 「읽기 전용」 표시를 끈 뒤 다시 하세요")
+    for wait in LOCK_WAITS:            # 막 저장한 파일은 백신 · 검색 프로그램이 잠깐 열어 볼 수 있다 — 조금 기다려 다시 본다
+        if not _held_by_other(path):
+            return False
+        time.sleep(wait)
+    return _held_by_other(path)
+
+
+LOCK_WAITS = (0.1, 0.2, 0.3, 0.4)      # 합 1초. 정말 열려 있으면 이만큼만 늦게 알린다
+
+
+def _held_by_other(path: Path) -> bool:
+    """지금 이 순간 다른 프로그램이 파일을 쥐고 있으면 True(혼자 열기가 안 됨)."""
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
