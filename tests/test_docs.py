@@ -13,7 +13,7 @@ SKILLS = ROOT / ".claude" / "skills"
 NAMES = ["po-process", "po-reprocess", "markup-check", "customer-po-learn", "cidn-make",
          "screen-update", "site-check", "work-order", "customer-import", "tp-update", "factory-cidn", "factory-lookup",
          "mail-check", "mail-issue", "mail-today"]
-SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", ".superpowers"}
+SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", ".superpowers", ".hypothesis"}
 
 
 def frontmatter(path):
