@@ -84,3 +84,61 @@ def test_record_csv_bom_once(tmp_path):
     assert [r["제목"] for r in rows] == ["PO 1001 문의", "둘째"]
     assert list(rows[0]) == ["가져온시각", "메일ID", "보낸시각", "보낸사람", "받는사람",
                              "제목", "대화", "첨부수", "원본", "지문"]
+
+
+def test_retry_after_record_failure_does_not_duplicate(tmp_path, monkeypatch):
+    import pytest
+    from workroom.mail import store as st
+    mail = make(attachments=[Attachment("a.pdf", b"1", False)])
+    real = st._append_record
+    calls = {"n": 0}
+
+    def flaky(data, row):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError("잠김")
+        real(data, row)
+
+    monkeypatch.setattr(st, "_append_record", flaky)
+    with pytest.raises(st.StoreError):
+        store_mail(tmp_path, mail, NOW)
+    mail_id, new = store_mail(tmp_path, mail, NOW)
+    assert new is False
+    folder = mail_root(tmp_path) / STORE / mail_id / "첨부"
+    assert sorted(p.name for p in folder.iterdir()) == ["a.pdf"]
+    with open(mail_root(tmp_path) / RECORD, encoding="utf-8-sig", newline="") as f:
+        assert len(list(csv.DictReader(f))) == 1
+
+
+def test_locked_record_raises_before_writing(tmp_path, monkeypatch):
+    import pytest
+    from workroom.mail import store as st
+    monkeypatch.setattr(st, "is_locked", lambda p: True)
+    with pytest.raises(st.StoreError):
+        store_mail(tmp_path, make(), NOW)
+    assert not (mail_root(tmp_path) / STORE).exists()
+
+
+def test_id_collision_with_other_print_raises(tmp_path):
+    import json
+    import pytest
+    from workroom.mail import store as st
+    mail_id, _ = store_mail(tmp_path, make(), NOW)
+    meta_path = mail_root(tmp_path) / STORE / mail_id / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["지문"] = "0000000000000000"
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    (mail_root(tmp_path) / RECORD).unlink()
+    with pytest.raises(st.StoreError):
+        store_mail(tmp_path, make(), NOW)
+
+
+def test_guessed_sent_excluded_from_print_and_flagged(tmp_path):
+    a = make(message_id="", sent_is_guess=True)
+    b = make(message_id="", sent_is_guess=True, sent=datetime(2026, 11, 19, 8, 0, tzinfo=KST))
+    assert mail_print(a) == mail_print(b)
+    assert mail_print(a) != mail_print(make(message_id=""))
+    mail_id, _ = store_mail(tmp_path, a, NOW)
+    assert load_meta(tmp_path, mail_id)["보낸시각추정"] is True
+    mid2, _ = store_mail(tmp_path, make(), NOW)
+    assert load_meta(tmp_path, mid2)["보낸시각추정"] is False

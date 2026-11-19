@@ -5,18 +5,25 @@ import csv
 import hashlib
 import io
 import json
+import shutil
 from datetime import datetime
 from pathlib import Path
 
+from workroom.excel_out import is_locked
 from workroom.mail import RECORD, STORE, mail_root
 from workroom.mail.parse import Mail, to_kst
 from workroom.records import safe_name
 
+_LOCKED_MSG = "메일기록.csv 가 엑셀에 열려 있습니다. 닫고 다시 하세요"
 RECORD_COLUMNS = ["가져온시각", "메일ID", "보낸시각", "보낸사람", "받는사람",
                   "제목", "대화", "첨부수", "원본", "지문"]
 META = "meta.json"
 BODY = "body.txt"
 ATTACH = "첨부"
+
+
+class StoreError(Exception):
+    """보관함에 쓸 수 없을 때. 메시지는 그대로 사용자에게 보여 준다."""
 
 
 def _sha(text: str) -> str:
@@ -28,7 +35,9 @@ def mail_print(mail: Mail) -> str:
     mid = (mail.message_id or "").strip().strip("<>").strip().lower()
     if mid:
         return _sha("id:" + mid)
-    sent = to_kst(mail.sent).isoformat()
+    # 알려진 한계: Message-ID 가 없고 분 · 보낸이 · 제목 · 본문 앞 200자가 같은 두 통은 한 통으로 본다.
+    # 보낸 시각을 파일 수정 시각으로 짐작한 메일은 시각을 지문에서 뺀다(다시 가져와도 같게).
+    sent = "" if mail.sent_is_guess else to_kst(mail.sent).isoformat()
     return _sha("\n".join([sent, (mail.sender_addr or "").strip().lower(),
                            mail.subject or "", (mail.body or "")[:200]]))
 
@@ -72,15 +81,51 @@ def _unique(folder: Path, name: str, used: set[str]) -> str:
     return cand
 
 
+def _safe_append(data: Path, row: dict) -> None:
+    try:
+        _append_record(data, row)
+    except PermissionError as e:
+        raise StoreError(_LOCKED_MSG) from e
+
+
+def _row_from_meta(meta: dict) -> dict:
+    sender = meta.get("보낸사람", {})
+    return {
+        "가져온시각": meta.get("가져온시각", ""), "메일ID": meta["메일ID"],
+        "보낸시각": meta.get("보낸시각", ""),
+        "보낸사람": sender.get("주소") or sender.get("이름", ""),
+        "받는사람": "; ".join(meta.get("받는사람", [])), "제목": meta.get("제목", ""),
+        "대화": meta.get("대화", ""), "첨부수": len(meta.get("첨부", [])),
+        "원본": meta.get("원본", ""), "지문": meta.get("지문", ""),
+    }
+
+
 def store_mail(data: Path, mail: Mail, now: datetime) -> tuple[str, bool]:
-    """(메일ID, 새로 넣었나). 이미 들어 있는 메일이면 기존 ID 와 False."""
+    """(메일ID, 새로 넣었나). 이미 들어 있는 메일이면 기존 ID 와 False.
+
+    쓰기 전에 메일기록.csv 가 열려 있는지 본다(StoreError). 폴더만 있고 기록 줄이 빠진 메일은
+    파일을 다시 쓰지 않고 기록 줄만 채운다.
+    """
     print_ = mail_print(mail)
-    for row in _records(data):
+    if is_locked(mail_root(data) / RECORD):
+        raise StoreError(_LOCKED_MSG)
+    records = _records(data)
+    for row in records:
         if row.get("지문") == print_:
             return row["메일ID"], False
     sent = to_kst(mail.sent)
     mail_id = f"{sent:%Y%m%d-%H%M}-{print_[:8]}"
     folder = mail_root(data) / STORE / mail_id
+    meta_path = folder / META
+    if meta_path.is_file():
+        old = json.loads(meta_path.read_text(encoding="utf-8"))
+        if old.get("지문") != print_:
+            raise StoreError(f"메일ID {mail_id} 가 다른 메일과 겹칩니다. 보관함을 확인하세요")
+        if not any(r.get("메일ID") == mail_id for r in records):
+            _safe_append(data, _row_from_meta(old))
+        return mail_id, False
+    if folder.exists():  # meta 를 쓰기 전에 멈춘 찌꺼기: 비우고 다시 쓴다
+        shutil.rmtree(folder)
     att_dir = folder / ATTACH
     att_dir.mkdir(parents=True, exist_ok=True)
     used: set[str] = set()
@@ -91,21 +136,16 @@ def store_mail(data: Path, mail: Mail, now: datetime) -> tuple[str, bool]:
         atts.append({"이름": a.name, "저장이름": saved, "inline": bool(a.inline),
                      "크기": len(a.data)})
     (folder / BODY).write_text(mail.body or "", encoding="utf-8")
-    imported = to_kst(now).isoformat()
     meta = {
         "메일ID": mail_id, "message_id": mail.message_id, "보낸시각": sent.isoformat(),
+        "보낸시각추정": bool(mail.sent_is_guess),
         "보낸사람": {"이름": mail.sender_name, "주소": mail.sender_addr},
         "받는사람": list(mail.to), "참조": list(mail.cc), "제목": mail.subject,
         "대화": mail.conversation, "첨부": atts, "원본": mail.source,
-        "가져온시각": imported, "지문": print_,
+        "가져온시각": to_kst(now).isoformat(), "지문": print_,
     }
-    (folder / META).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    _append_record(data, {
-        "가져온시각": imported, "메일ID": mail_id, "보낸시각": sent.isoformat(),
-        "보낸사람": mail.sender_addr or mail.sender_name, "받는사람": "; ".join(mail.to),
-        "제목": mail.subject, "대화": mail.conversation, "첨부수": len(atts),
-        "원본": mail.source, "지문": print_,
-    })
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    _safe_append(data, _row_from_meta(meta))
     return mail_id, True
 
 
