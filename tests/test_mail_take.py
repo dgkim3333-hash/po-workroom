@@ -96,3 +96,30 @@ def test_cli_mail_take_first_line(tmp_path, capsys, monkeypatch):
     assert lines[0] == "결과: 가져옴 1통(새 1 · 이미 있던 0)"
     data = json.loads(lines[1])
     assert len(data["메일"]) == 1 and data["읽지못함"] == [] and data["못옮김"] == []
+
+
+def test_cli_mail_take_store_error_exit_1(tmp_path, capsys, monkeypatch):
+    import workroom.mail.take as take
+    from workroom.mail.store import StoreError
+
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    (mail_root(tmp_path) / INBOX).mkdir(parents=True)
+    (mail_root(tmp_path) / INBOX / "a.eml").write_bytes(eml_bytes(1))
+
+    def boom(*a, **k):
+        raise StoreError("메일기록.csv 를 엑셀에서 닫아 주세요")
+
+    monkeypatch.setattr(take, "store_mail", boom)
+    assert cli.main(["mail-take"]) == 1
+    assert "엑셀에서 닫아" in capsys.readouterr().out
+    assert (mail_root(tmp_path) / INBOX / "a.eml").exists()
+
+
+def test_cli_mail_take_only_unreadable_first_line(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    (mail_root(tmp_path) / INBOX).mkdir(parents=True)
+    (mail_root(tmp_path) / INBOX / "bad.msg").write_bytes(b"not a msg")
+    assert cli.main(["mail-take"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "결과: 가져온 메일 없음 · 읽지 못한 파일 1개"
+    assert len(json.loads(lines[1])["읽지못함"]) == 1

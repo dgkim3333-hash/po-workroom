@@ -48,6 +48,7 @@ from workroom.customers import CustomerError
 from workroom.factory_codes import FACTORY_FILE, FactoryError, load_factory
 from workroom.markup import MARKUP_FILE, MarkupError, load_markup
 from workroom.keyin import KeyinError
+from workroom.mail.store import StoreError
 from workroom.factory_docs import FactoryDocError
 from workroom.po_ledger import LedgerError
 from workroom.tp import TpError
@@ -499,6 +500,8 @@ def _run(args) -> int:
         r = take_inbox(data, datetime.now(KST))
         if r.mail_ids:
             print(f"결과: 가져옴 {len(r.mail_ids)}통(새 {r.new} · 이미 있던 {r.already})")
+        elif r.unreadable:
+            print(f"결과: 가져온 메일 없음 · 읽지 못한 파일 {len(r.unreadable)}개")
         else:
             print("결과: 메일입력에 메일이 없습니다")
         print(json.dumps({"메일": r.mail_ids, "읽지못함": [f"{n}: {why}" for n, why in r.unreadable],
@@ -717,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except (ConfigError, MarkupError, FactoryError, FactoryDocError, LedgerError, CustomerError, CidnError, TcFillError, TpError,
-            KeyinError) as e:
+            KeyinError, StoreError) as e:
         print(str(e))
         return 1
 
