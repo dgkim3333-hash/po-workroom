@@ -319,3 +319,9 @@ def test_tp_update_skill_always_rereads_the_pdf():   # 최종 고침 C-7: 2번�
     _, body = frontmatter(SKILLS / "tp-update" / "SKILL.md")
     assert "다시 읽지 않고" not in body
     assert "「아직 쓰지 않음」이어도" in body and "승인TP합계" in body
+
+
+def test_no_control_characters_in_repo_text():
+    """정규식 \b 가 백스페이스 글자(0x08)로 들어가 검사가 아무것도 못 잡은 일이 있었다(검증2). 탭 · 줄바꿈 말고 제어 글자는 없다."""
+    bad = [(p.name, sorted({b for b in p.read_bytes() if b < 32 and b not in (9, 10, 13)})) for p in text_files()]
+    assert [item for item in bad if item[1]] == []
