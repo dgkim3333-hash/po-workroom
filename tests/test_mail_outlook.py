@@ -11,6 +11,13 @@ from workroom.mail.find import Criteria
 from workroom.mail.parse import KST, Mail
 from workroom.mail.store import all_meta
 
+
+@pytest.fixture(autouse=True)
+def _looks_like_data_folder(tmp_path):
+    """tmp_path 를 설치한 자료 폴더처럼(검증2 G3: 메일 명령은 작업실 자료 폴더에서만 메일 폴더를 만든다)."""
+    (tmp_path / "PO입력").mkdir(exist_ok=True)
+
+
 NOW = datetime(2026, 11, 19, 12, 0, tzinfo=KST)
 
 

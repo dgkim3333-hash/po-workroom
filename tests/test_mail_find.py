@@ -2,11 +2,20 @@
 import json
 from datetime import date, datetime
 
+import pytest
+
 from workroom import __main__ as cli
 from workroom.mail.find import Criteria, find_in_store, related
 from workroom.mail.parse import KST, Attachment, Mail
 from workroom.mail.settings import add_company, load_mail_settings
 from workroom.mail.store import store_mail
+
+
+@pytest.fixture(autouse=True)
+def _looks_like_data_folder(tmp_path):
+    """tmp_path 를 설치한 자료 폴더처럼(검증2 G3: 메일 명령은 작업실 자료 폴더에서만 메일 폴더를 만든다)."""
+    (tmp_path / "PO입력").mkdir(exist_ok=True)
+
 
 NOW = datetime(2026, 11, 19, 10, 0, tzinfo=KST)
 

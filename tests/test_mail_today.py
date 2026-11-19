@@ -14,6 +14,13 @@ from workroom.mail.settings import ensure_mail_folders
 from workroom.mail.today import SHEETS, TodayError, build_today
 from workroom.po_ledger import LedgerRow, update_ledger
 
+
+@pytest.fixture(autouse=True)
+def _looks_like_data_folder(tmp_path):
+    """tmp_path 를 설치한 자료 폴더처럼(검증2 G3: 메일 명령은 작업실 자료 폴더에서만 메일 폴더를 만든다)."""
+    (tmp_path / "PO입력").mkdir(exist_ok=True)
+
+
 TODAY_D = date(2026, 11, 19)
 NOW = datetime(2026, 11, 19, 10, 0, tzinfo=KST)
 

@@ -236,8 +236,30 @@ def add_company_domain(data: Path, domain: str) -> bool:
     return True
 
 
+class DataFolderError(MailSettingsError):
+    """자료 폴더가 없거나 작업실 자료 폴더로 보이지 않을 때. 아무것도 만들지 않는다."""
+
+
+# 설치(init)한 자료 폴더에 있는 것들. 하나라도 있으면 작업실 자료 폴더로 본다
+_DATA_MARKS = ("작업실설정.yaml", "PO입력", "Approved TP", "Factory CIDN", "T&C출력", "키인파일출력", "CIDN출력",
+               "PO누적", "확인필요", "추출", "마크업표.xlsx", "고객표.xlsx", "메일")
+
+
+def require_data_folder(data: Path) -> None:
+    """자료 폴더가 있고 작업실 자료 폴더로 보이는지. 아니면 DataFolderError(옮겨졌거나 작업실위치.txt 가 틀림)."""
+    data = Path(data)
+    try:
+        ok = data.is_dir() and any((data / mark).exists() for mark in _DATA_MARKS)
+    except OSError:
+        ok = False
+    if not ok:
+        raise DataFolderError(f"자료 폴더({data})를 찾을 수 없습니다. 작업실위치.txt 를 확인하거나 대표에게 알려 주세요")
+
+
 def ensure_mail_folders(data: Path) -> None:
-    """메일 폴더와 기본 설정 파일을 만든다(이미 있으면 그대로)."""
+    """메일 폴더와 기본 설정 파일을 만든다(이미 있으면 그대로).
+    자료 폴더 자체가 없거나 작업실 자료 폴더로 보이지 않으면 아무것도 만들지 않고 DataFolderError."""
+    require_data_folder(data)
     root = mail_root(data)
     for name in (INBOX, STORE, ISSUES, TODAY):
         (root / name).mkdir(parents=True, exist_ok=True)

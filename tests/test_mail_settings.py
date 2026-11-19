@@ -1,6 +1,14 @@
 """메일 자료 폴더 · 메일설정.yaml 시험(가짜 이름 ACME 만 씀)."""
+import pytest
+
 from workroom.mail import INBOX, ISSUES, MAIL_DIR, SETTINGS, STORE, TODAY, mail_root
 from workroom.mail.settings import add_company, ensure_mail_folders, load_mail_settings
+
+
+@pytest.fixture(autouse=True)
+def _looks_like_data_folder(tmp_path):
+    """tmp_path 를 설치한 자료 폴더처럼(검증2 G3: 메일 명령은 작업실 자료 폴더에서만 메일 폴더를 만든다)."""
+    (tmp_path / "PO입력").mkdir(exist_ok=True)
 
 
 def test_init_makes_mail_folders_and_default_settings(tmp_path):

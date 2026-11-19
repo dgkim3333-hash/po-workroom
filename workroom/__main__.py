@@ -722,11 +722,12 @@ def _run(args) -> int:
         return 0
     if args.command == "mail-show":
         from workroom.mail import MAIL_DIR, STORE
-        from workroom.mail.settings import load_mail_settings
+        from workroom.mail.settings import load_mail_settings, require_data_folder
         from workroom.mail.show import (attachment_text, fold_quoted, ledger_po_numbers, missing_attachments,
                                         po_numbers_seen, waiting)
         from workroom.mail.store import ATTACH, BODY, load_meta
         data = data_folder(repo)
+        require_data_folder(data)   # 옮겨졌거나 없는 자료 폴더면 멈춤(아무것도 만들지 않음)
         metas, bodies = [], {}
         for mid in args.ids:
             try:
