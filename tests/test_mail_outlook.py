@@ -1,5 +1,6 @@
 """클래식 Outlook 읽기 시험. 진짜 Outlook 은 쓰지 않고 가짜 COM 객체를 쓴다."""
 import json
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -34,6 +35,7 @@ class FakeItem:
         self.ReceivedTime = self.SentOn = when
         self.Attachments = FakeAtts(FakeAtt(a) for a in atts)
         self.saved = []
+        self.Class = 43
 
     def SaveAs(self, path, kind):
         assert kind == 3
@@ -41,29 +43,44 @@ class FakeItem:
         Path(path).write_text(json.dumps({"n": self.n}), encoding="utf-8")
 
 
+class FakeReport:
+    """알림(배달 불가 보고서) 같은 메일 아닌 항목: 메일 속성이 없다."""
+    Class = 46
+
+    def __init__(self, when):
+        self.when = when
+
+
 class FakeItems:
     def __init__(self, items):
         self.items = list(items)
-        self.restrict_calls = []
+        self.sort_calls = []
         self.sorted_desc = False
+        self.visited = 0
+        self._pos = 0
 
     @property
     def Count(self):
         return len(self.items)
 
-    def Restrict(self, text):
-        self.restrict_calls.append(text)
-        return self
-
     def Sort(self, prop, desc=False):
+        self.sort_calls.append(prop)
         self.sorted_desc = desc
         self.items.sort(key=lambda i: i.when, reverse=desc)
 
     def GetFirst(self):
-        return self.items[0] if self.items else None
+        self._pos = 0
+        return self._take()
 
-    def __iter__(self):
-        return iter(self.items)
+    def GetNext(self):
+        return self._take()
+
+    def _take(self):
+        if self._pos >= len(self.items):
+            return None
+        self.visited += 1
+        self._pos += 1
+        return self.items[self._pos - 1]
 
 
 class FakeFolder:
@@ -97,7 +114,8 @@ def fake_reader(monkeypatch):
 
 def test_check_prints_counts_with_fake_outlook():
     ns = FakeNS(_items(3), _items(2, start=NOW - timedelta(days=2)))
-    lines = outlook.check(ns)
+    lines = outlook.check(ns, NOW)
+    assert any("최근 90일: 받은편지함 3통 · 보낸편지함 2통" in l for l in lines)
     text = "\n".join(lines)
     assert "계정 2" in text
     assert "받은편지함 3통" in text and "2026-11-18 12:00" in text
@@ -118,17 +136,15 @@ def test_check_error_message_points_to_drag_and_drop():
         outlook.connect(bad_factory)
 
 
-def test_outlook_find_restricts_by_date_and_limits(tmp_path):
+def test_outlook_find_sorts_newest_first_and_limits(tmp_path):
     inbox, sent = FakeFolder(_items(40)), FakeFolder(_items(3, start=NOW - timedelta(days=3)))
     ns = FakeNS([], [])
     ns.folders = {6: inbox, 5: sent}
     ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(limit=30), NOW)
     assert total == 43 and len(ids) == 30
     assert len(all_meta(tmp_path)) == 30
-    r = inbox.Items.restrict_calls[0]
-    assert "[ReceivedTime] >=" in r and "08/21/2026" in r  # since 없으면 90일 전
-    assert "[SentOn] >=" in sent.Items.restrict_calls[0]
-    assert inbox.Items.sorted_desc
+    assert inbox.Items.sort_calls == ["[ReceivedTime]"] and inbox.Items.sorted_desc
+    assert sent.Items.sort_calls == ["[SentOn]"]
     state = json.loads((mail_root(tmp_path) / OUTLOOK_STATE).read_text(encoding="utf-8"))
     assert state["마지막"].startswith("2026-11-18T12")
     assert not (mail_root(tmp_path) / "임시").exists() or not list((mail_root(tmp_path) / "임시").iterdir())
@@ -144,7 +160,7 @@ def test_outlook_find_uses_since_until_and_criteria(tmp_path):
     c = Criteria(po=["123"], since=date(2026, 11, 9), until=date(2026, 11, 15))
     ids, total = outlook.find_in_outlook(tmp_path, ns, c, NOW)
     assert total == 1 and len(ids) == 1
-    assert "11/09/2026" in folder.Items.restrict_calls[0]
+    assert folder.Items.visited == 3  # 11/09 보다 오래된 것은 없어 끝까지 봄
     assert items[1].saved == [] and items[2].saved == []  # 안 맞는 메일은 저장 시도도 안 함
 
 
@@ -175,14 +191,95 @@ def test_outlook_find_cleans_temp_on_error(tmp_path, monkeypatch):
     assert not tmp.exists() or not any(tmp.iterdir())
 
 
+def test_outlook_find_stops_early_at_start_bound(tmp_path):
+    old = [FakeItem(i, datetime(2026, 1, 1, 9, 0) + timedelta(minutes=i)) for i in range(50)]
+    new = _items(3)
+    folder = FakeFolder(old + new)
+    ns = FakeNS([], [])
+    ns.folders = {6: folder, 5: FakeFolder([])}
+    ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(), NOW)
+    assert total == 3 and len(ids) == 3
+    assert folder.Items.visited == 4  # 새 3통 + 90일보다 오래된 첫 1통에서 멈춤
+
+
+def test_outlook_find_skips_non_mail_items(tmp_path):
+    items = _items(2) + [FakeReport(NOW.replace(tzinfo=None) - timedelta(hours=30))]
+    ns = FakeNS(items, [])
+    skipped, errors = [], []
+    ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(), NOW, errors, skipped)
+    assert total == 2 and len(ids) == 2 and len(skipped) == 1 and not errors
+    assert outlook.check(ns, NOW)[1].startswith("받은편지함 3통")  # 알림이 있어도 점검은 통과
+
+
+def test_outlook_find_skips_one_unreadable_mail(tmp_path):
+    items = _items(3)
+    class Locked(FakeItem):
+        @property
+        def Subject(self):
+            raise RuntimeError("암호화된 메일")
+        @Subject.setter
+        def Subject(self, v):
+            pass
+    items[1] = Locked(1, items[1].when)
+    ns = FakeNS(items, [])
+    skipped = []
+    ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(), NOW, skipped=skipped)
+    assert total == 2 and len(ids) == 2 and len(skipped) == 1
+
+
+def test_outlook_find_holds_only_limit_items_but_counts_all(tmp_path):
+    ns = FakeNS(_items(25), [])
+    ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(limit=5), NOW)
+    assert total == 25 and len(ids) == 5
+
+
+def test_outlook_reads_address_and_attachments_only_when_needed(tmp_path):
+    it = FakeItem(1, datetime(2026, 11, 18, 9, 0))
+    it.SenderEmailType = "EX"
+    class Boom:
+        def GetExchangeUser(self):
+            raise AssertionError("주소 풀이는 조건이 없으면 하지 않는다")
+    it.Sender = Boom()
+    class Atts:
+        def __iter__(self):
+            raise AssertionError("첨부 이름은 조건이 없으면 읽지 않는다")
+    it.Attachments = Atts()
+    ids, total = outlook.find_in_outlook(tmp_path, FakeNS([it], []), Criteria(), NOW)
+    assert total == 1 and len(ids) == 1
+
+
+def test_outlook_source_label(tmp_path):
+    ns = FakeNS(_items(1), [])
+    ids, _ = outlook.find_in_outlook(tmp_path, ns, Criteria(), NOW)
+    assert all_meta(tmp_path)[0]["원본"] == "Outlook 받은편지함"
+
+
+def test_com_time_converted_to_kst():
+    local = datetime(2026, 11, 18, 9, 0).astimezone()
+    got = outlook._local(datetime(2026, 11, 18, 9, 0))
+    assert got == local and got.utcoffset() == timedelta(hours=9)
+
+
+import ast
+
+_BAD_ATTRS = {"send", "delete", "permanentdelete", "move", "copy", "display", "close", "save",
+              "unread", "flagrequest", "markastask", "remove", "quit", "reply", "replyall", "forward"}
+
+
 def test_outlook_code_never_changes_mailbox():
-    forbidden = ["Send(", "Delete(", "Move(", ".Copy(", "UnRead", "FlagRequest", ".Save()",
-                 ".Display(", "Close("]
     src_dir = Path(outlook.__file__).parent
-    for py in src_dir.glob("*.py"):
-        text = py.read_text(encoding="utf-8")
-        for bad in forbidden:
+    tree = ast.parse((src_dir / "outlook.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            assert node.attr.lower() not in _BAD_ATTRS, f"outlook.py 에 .{node.attr} 가 있습니다"
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            assert not any(isinstance(t, ast.Attribute) for t in targets), "COM 개체 속성에 값을 넣습니다"
+    for py in src_dir.glob("*.py"):  # 다른 파일: 단순 글자 검사
+        text = py.read_text(encoding="utf-8").lower()
+        for bad in (".delete(", ".send(", ".display(", "flagrequest"):
             assert bad not in text, f"{py.name} 에 {bad} 가 있습니다"
+        assert not re.search(r"unread", text), f"{py.name} 에 UnRead 가 있습니다"
 
 
 def test_cli_mail_check_and_find_outlook(tmp_path, monkeypatch, capsys):

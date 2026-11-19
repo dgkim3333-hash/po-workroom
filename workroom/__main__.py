@@ -536,7 +536,7 @@ def _run(args) -> int:
     if args.command == "mail-check":
         from workroom.mail import outlook
         try:
-            for line in outlook.check(outlook.connect()):
+            for line in outlook.check(outlook.connect(), datetime.now()):
                 print(line)
         except outlook.OutlookError as e:
             print(str(e))
@@ -609,8 +609,9 @@ def _run(args) -> int:
         errors: list[str] = []
         if args.outlook:
             from workroom.mail import outlook
+        skipped: list[str] = []
             try:
-                ids, total = outlook.find_in_outlook(data, outlook.connect(), crit, now, errors)
+                ids, total = outlook.find_in_outlook(data, outlook.connect(), crit, now, errors, skipped)
             except outlook.OutlookError as e:
                 print(str(e))
                 return 1
@@ -631,6 +632,8 @@ def _run(args) -> int:
             out["읽지못함"] = errors
         print(json.dumps(out, ensure_ascii=False))
         return 0
+        if skipped:
+            out["건너뜀"] = len(skipped)
     if args.command in ("site-method", "site-method-record", "site-wait"):
         from workroom import site_method as sm
         if args.command == "site-wait":
