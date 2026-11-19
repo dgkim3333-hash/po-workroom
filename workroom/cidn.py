@@ -492,16 +492,79 @@ def _unfinished_plan(data: Path, ex: Extraction, shipped: dict[str, Decimal], la
     want = {part_key(line.part): line.qty for line in again.lines}
     if want == last_qty:
         return again
-    if last_qty.items() <= want.items():                 # 남은 줄이 이번 요청의 일부: 앞 실행이 회차를 기록하다 끊겼을 수 있다
+    # PO누적만 낡은 것(앞 회차는 끝났는데 PO누적을 못 고침)인지, 회차를 기록하다 끊긴 것인지는 그 회차의 CI 파일로 가린다(H1-4)
+    state = round_file_state(data, last_rows)
+    if state == HALF:
         raise CidnError(half_round_text(ex.po_no, last))
+    if state == UNKNOWN and last_qty.items() <= want.items():
+        raise CidnError(unsure_round_text(ex.po_no, last))
+    if state == SAME:
+        try:
+            resync_po(data, datetime.now(), ex.po_no)    # 끝난 회차다. 낡은 PO누적만 출하기록대로 맞추고 이번 요청은 새 회차로
+        except Exception:
+            pass                                         # 새 회차를 만든 뒤 다시 맞춘다(실패하면 그때 알린다)
     return None
 
 
-def half_round_text(po_no: str, round_no: int) -> str:
+SAME, HALF, UNKNOWN = "같음", "반쪽", "모름"
+_TAIL = "이번 출하 전체를 다시 말해 주세요"
+
+
+def round_lines_in_file(xlsx: Path) -> "dict[str, Decimal] | None":
+    """만든 고객 CI · DN 엑셀의 입력 시트(Customer PO) 9행부터의 품목코드 → 수량. 읽을 수 없으면 None."""
+    try:
+        wb = openpyxl.load_workbook(xlsx, read_only=True)
+    except Exception:
+        return None
+    try:
+        if PO_SHEET not in wb.sheetnames:
+            return None
+        ws = wb[PO_SHEET]
+        found: dict[str, Decimal] = {}
+        for row in ws.iter_rows(min_row=PO_FIRST_ROW, max_row=PO_FIRST_ROW + 15, min_col=2, max_col=7, values_only=True):
+            part, qty = row[0], row[5]
+            if part in (None, ""):
+                break
+            key = part_key(str(part))
+            found[key] = exact(lambda: found.get(key, Decimal(0)) + Decimal(str(qty)))
+        return found
+    except Exception:
+        return None
+    finally:
+        wb.close()
+
+
+def round_file_state(data: Path, rows: list[dict]) -> str:
+    """한 회차의 출하기록 줄들과 그 회차 CI 파일의 품목 · 수량을 견준다. SAME(끝난 회차) · HALF(파일에만 있는 품목 · 수량이 있음,
+    기록하다 끊김) · UNKNOWN(파일이 없거나 읽을 수 없음, 또는 기록에만 있는 품목)."""
+    names = {r.get("파일", "") for r in rows}
+    if len(names) != 1 or not next(iter(names)):
+        return UNKNOWN
+    recorded: dict[str, Decimal] = {}
+    for r in rows:
+        key = part_key(r.get("파트넘버", ""))
+        recorded[key] = exact(lambda: recorded.get(key, Decimal(0)) + Decimal(r.get("수량", "0") or "0"))
+    in_file = round_lines_in_file(Path(data) / CIDN_OUT / next(iter(names)))
+    if not in_file:
+        return UNKNOWN
+    if in_file == recorded:
+        return SAME
+    if recorded.items() <= in_file.items():
+        return HALF
+    return UNKNOWN
+
+
+def half_round_text(po_no: str, round_no: int, tail: str = _TAIL) -> str:
     """서류는 만들었는데 출하기록에는 그 회차의 일부 품목만 남은 회차(기록하다 꺼짐) 안내. 남은 품목만 다시 내면 서류와 이중이 된다."""
     return (f"PO {po_no} 의 {round_no}회차는 서류와 기록이 맞지 않습니다(CI · DN 을 만든 뒤 출하기록에 일부 품목만 남고 멈춤). "
-            f"새로 만들지 않았습니다. 「PO {po_no} CI DN 취소해 줘」(cidn-cancel {po_no})로 이 회차를 지운 뒤, "
-            "이번 출하 전체를 다시 말해 주세요")
+            f"새로 만들지 않았습니다. 「PO {po_no} CI DN 취소해 줘」(cidn-cancel {po_no})로 이 회차를 지운 뒤, {tail}")
+
+
+def unsure_round_text(po_no: str, round_no: int, tail: str = _TAIL) -> str:
+    """마지막 회차가 PO누적에 안 들어갔는데 그 회차 파일을 읽지 못해 끝난 회차인지 알 수 없을 때의 안내."""
+    return (f"PO {po_no} 의 {round_no}회차가 {ACCUM_FILE} 에 아직 들어가지 않았는데, 그 회차 CI 파일을 읽지 못해 끝난 회차인지 알 수 없어 "
+            f"새로 만들지 않았습니다. 방금 끝난 회차가 맞다면 `ledger-sync {po_no}` 뒤 다시 말해 주세요. 중간에 꺼졌던 회차면 "
+            f"「PO {po_no} CI DN 취소해 줘」(cidn-cancel {po_no})로 이 회차를 지운 뒤, {tail}")
 
 
 def _set_aside_orphans(data: Path, now: datetime, paths: list[Path]) -> list[str]:

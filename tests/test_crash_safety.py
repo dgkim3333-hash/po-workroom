@@ -86,8 +86,19 @@ def inject(mp, root, at):
 
 
 def fake_excel(mp):
-    """엑셀 대신: 양식 사본은 그대로 두고 PDF 만 만든다. 값 검증은 통과로 본다."""
+    """엑셀 대신: 양식 사본의 입력 시트(Customer PO)에 품목 · 수량만 적고 PDF 를 만든다. 값 검증은 통과로 본다."""
     def job(job):
+        sets = [op for op in job["ops"] if op["op"] == "set" and op["sheet"] == "Customer PO"]
+        wb = openpyxl.load_workbook(job["xlsx"])
+        ws = wb["Customer PO"]
+        for op in job["ops"]:                                   # 양식에 남은 예전 품목 칸을 지운다(진짜 엑셀 작업처럼)
+            if op["op"] == "clear" and op["sheet"] == "Customer PO":
+                for row in ws[op["range"]]:
+                    for cell in row:
+                        cell.value = None
+        for op in sets:
+            ws[op["addr"]] = Decimal(op["value"]) if op["kind"] == "number" else op["value"]
+        wb.save(job["xlsx"])
         Path(job["pdf"]).write_bytes(b"%PDF fake")
         return True, ""
     mp.setattr("workroom.cidn.excel_available", lambda: True)
@@ -700,7 +711,17 @@ def test_cancel_again_after_crash_logs_once(tmp_path, capsys, monkeypatch):
 
 
 # ==== 고침 H1-3(검토 결과) ====
-def _half_round(data):
+def _round_xlsx(path, lines):
+    """만든 고객 CI 엑셀처럼 입력 시트(Customer PO) 9행부터 품목코드(B) · 수량(G)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Customer PO"
+    for i, (part, qty) in enumerate(lines):
+        ws.cell(9 + i, 2).value, ws.cell(9 + i, 7).value = part, qty
+    wb.save(path)
+
+
+def _half_round(data, readable=True):
     """2회차(VTS-MFD-12 1 · VTS-QD-DN25 2)의 서류는 다 만들었는데 출하기록에는 앞 줄만 남고 꺼진 상태."""
     append_record_csv(data / SHIP_FILE, ["일시", "PO번호", "회차", "파트넘버", "수량", "파일", "공장서류"],
                       ["일시", "PO번호", "회차", "파트넘버", "수량"],
@@ -708,6 +729,8 @@ def _half_round(data):
                         "수량": "1", "파일": "CIDN_PO-1001_2.xlsx"}])
     for suffix in (".xlsx", ".pdf"):
         (data / "CIDN출력" / f"CIDN_PO-1001_2{suffix}").write_bytes(b"x")
+    if readable:
+        _round_xlsx(data / "CIDN출력" / "CIDN_PO-1001_2.xlsx", [("VTS-MFD-12", 1), ("VTS-QD-DN25", 2)])
 
 
 def test_half_round_guidance_is_cancel_then_whole_shipment(tmp_path, capsys, monkeypatch):
@@ -741,6 +764,9 @@ def test_factory_half_round_guidance_is_cancel(tmp_path, capsys, monkeypatch):
                         "수량": "5", "파일": "CIDN_PO-1001.xlsx", "공장서류": pdf_print}])
     for suffix in (".xlsx", ".pdf"):
         (data / "CIDN출력" / f"CIDN_PO-1001{suffix}").write_bytes(b"x")
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))      # 파일을 읽을 수 없으면 솔직하게 둘 다 안내
+    assert out.splitlines()[0] == "결과: 확인필요" and "ledger-sync" in out and "CI DN 취소해 줘" in out, out
+    _round_xlsx(data / "CIDN출력" / "CIDN_PO-1001.xlsx", [("VTS-CDU-300", 5), ("VTS-MFD-12", 2)])
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
     assert out.splitlines()[0] == "결과: 확인필요" and "서류와 기록이 맞지 않습니다" in out and "CI DN 취소해 줘" in out, out
     assert "공장 서류를 다시 넣어" in out, out
@@ -804,3 +830,27 @@ def test_cli_customer_address_similar_row_without_address(tmp_path, capsys, monk
     code, out = run(capsys, "--repo", str(tmp_path), "customer-address", "ACME Labs Inc.")
     assert code == 0 and out.startswith("비슷한 이름") and "다른 회사일 수 있음" in out and "customer-link" in out, out
     assert "새 고객" in out and "주소 없음" in out, out
+
+
+# ==== 고침 H1-4: PO누적만 낡은 끝난 회차는 반쪽으로 보지 않는다 ====
+def test_finished_round_with_stale_ledger_is_not_a_half_round(tmp_path, capsys, monkeypatch):
+    from workroom.po_ledger import LedgerError
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    with pytest.MonkeyPatch.context() as mp:                  # PO누적이 잠겨 있어 2회차 뒤 맞추지 못함(알림만)
+        mp.setattr("workroom.cidn.resync_po", lambda *a, **k: (_ for _ in ()).throw(LedgerError("PO누적.xlsx 가 엑셀에 열려 있습니다")))
+        code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
+    assert code == 0 and "(2회차)" in out and "고치지 못했습니다" in out, out
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1", "VTS-QD-DN25=2")
+    assert code == 0 and "(3회차)" in out and "맞지 않습니다" not in out, out
+    assert rounds_of(data, "PO-1001") == ["1", "2", "3"]
+    assert ship_sums(data) == {("PO-1001", "vts-cdu-300"): Decimal(4), ("PO-1001", "vts-mfd-12"): Decimal(2),
+                               ("PO-1001", "vts-qd-dn25"): Decimal(2)}
+    assert_books_agree(data)
+
+
+def test_half_round_with_unreadable_file_gives_both_ways(tmp_path, capsys, monkeypatch):
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    _half_round(data, readable=False)
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1", "VTS-QD-DN25=2")
+    assert code == 1 and "ledger-sync PO-1001" in out and "CI DN 취소해 줘" in out and "전체" in out, out
+    assert rounds_of(data, "PO-1001") == ["1", "2"]
