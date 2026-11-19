@@ -151,3 +151,22 @@ def test_unreadable_file_raises_plain_error(tmp_path):
     with pytest.raises(MailReadError) as e2:
         read_mail_file(q)
     assert "x.txt" in str(e2.value)
+
+
+def test_sent_is_guess_false_when_eml_has_date(tmp_path):
+    mail = read_mail_file(_write_eml(tmp_path, _basic()))
+    assert mail.sent_is_guess is False
+
+
+def test_sent_is_guess_true_when_eml_has_no_date(tmp_path):
+    msg = _basic()
+    del msg["Date"]
+    mail = read_mail_file(_write_eml(tmp_path, msg))
+    assert mail.sent_is_guess is True
+
+
+@pytest.mark.skipif(not FIXTURE.exists(), reason="msg 시험 자료 없음")
+def test_msg_fixture_without_date_marks_guess():
+    mail = read_mail_file(FIXTURE)
+    assert mail.sent_is_guess is True
+    assert mail.to == ["buyer@acme.example"]

@@ -37,6 +37,7 @@ class Mail:
     attachments: list[Attachment] = field(default_factory=list)
     conversation: str = ""
     source: str = ""
+    sent_is_guess: bool = False  # 날짜가 없어 파일 수정 시각으로 짐작한 값이면 True
 
 
 def to_kst(dt: datetime) -> datetime:
@@ -100,10 +101,12 @@ def _read_eml(path: Path) -> Mail:
     sender_name, sender_addr = (sender[0] if sender else ("", ""))
     to = _addrs(msg.get_all("To", []))
     cc = _addrs(msg.get_all("Cc", []))
+    sent_is_guess = False
     try:
         sent = to_kst(parsedate_to_datetime(hdr("Date")))
     except (TypeError, ValueError):
         sent = to_kst(datetime.fromtimestamp(path.stat().st_mtime))
+        sent_is_guess = True
 
     body = ""
     body_part = msg.get_body(preferencelist=("plain", "html"))
@@ -137,7 +140,7 @@ def _read_eml(path: Path) -> Mail:
         message_id=hdr("Message-ID").strip(),
         sent=sent, sender_name=sender_name, sender_addr=sender_addr,
         to=to, cc=cc, subject=subject, body=body, attachments=atts,
-        conversation=conversation_key(subject, people), source=str(path),
+        conversation=conversation_key(subject, people), source=str(path), sent_is_guess=sent_is_guess,
     )
 
 
@@ -170,7 +173,9 @@ def _read_msg(path: Path) -> Mail:
         for r in (m.recipients or []):
             addr = (getattr(r, "email", None) or "").strip()
             if not addr and "@" in str(getattr(r, "name", None) or ""):
-                addr = str(r.name).strip()  # 저장 안 된 항목은 주소가 이름 칸에 들어 있다
+                # 저장 안 된 항목은 주소가 이름 칸에 들어 있다("이름 <주소>" 꼴도 있음)
+                found = [a for _, a in getaddresses([str(r.name)]) if "@" in a]
+                addr = found[0].strip() if found else ""
             if not addr:
                 continue
             rtype = getattr(r, "type", None)
@@ -190,7 +195,8 @@ def _read_msg(path: Path) -> Mail:
                 d = None
         if not isinstance(d, datetime):
             d = getattr(m, "parsedDate", None)
-        sent = to_kst(d) if isinstance(d, datetime) else to_kst(
+        sent_is_guess = not isinstance(d, datetime)
+        sent = to_kst(d) if not sent_is_guess else to_kst(
             datetime.fromtimestamp(path.stat().st_mtime))
         body = m.body or ""
         if isinstance(body, bytes):
@@ -209,7 +215,7 @@ def _read_msg(path: Path) -> Mail:
             message_id=mid, sent=sent, sender_name=sender_name,
             sender_addr=sender_addr, to=to, cc=cc, subject=subject, body=body,
             attachments=atts, conversation=conversation_key(subject, people),
-            source=str(path),
+            source=str(path), sent_is_guess=sent_is_guess,
         )
     finally:
         m.close()
