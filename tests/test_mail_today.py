@@ -163,15 +163,19 @@ def test_locked_file_changes_nothing(data, monkeypatch):
     assert not list(p.parent.glob("*.tmp")) and not list(p.parent.glob("~*"))
 
 
+FIXED = datetime(2026, 11, 20, 10, 0, tzinfo=KST)
+
+
 def test_cli_mail_today_prints_top_actions(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    monkeypatch.setattr("workroom.mail.today.now_kst", lambda: FIXED)
     ensure_mail_folders(tmp_path)
     put_mail(tmp_path, "m1")
     save_issue(tmp_path, note(), NOW)
     code = cli.main(["--repo", str(tmp_path), "mail-today"])
     out = capsys.readouterr().out.splitlines()
     assert code == 0
-    assert out[0].startswith("결과: 만듦 ") and out[0].endswith("업무정리_" + date.today().isoformat() + ".xlsx")
+    assert out[0].startswith("결과: 만듦 ") and out[0].endswith("업무정리_2026-11-20.xlsx")
     assert out[1] == "오늘 할 일 1건"
     assert out[2] == "- 2026-11-18 · PO4500001234-ACME · 공장 · 승인 여부 묻기"
 
@@ -179,8 +183,32 @@ def test_cli_mail_today_prints_top_actions(tmp_path, monkeypatch, capsys):
 def test_cli_locked_prints_message(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
     monkeypatch.setattr("workroom.mail.today.is_locked", lambda path: True)
+    monkeypatch.setattr("workroom.mail.today.now_kst", lambda: FIXED)
     ensure_mail_folders(tmp_path)
-    p = mail_root(tmp_path) / TODAY / f"업무정리_{date.today().isoformat()}.xlsx"
+    p = mail_root(tmp_path) / TODAY / "업무정리_2026-11-20.xlsx"
     p.write_bytes(b"x")
     code = cli.main(["--repo", str(tmp_path), "mail-today"])
     assert code == 1 and "닫고 다시" in capsys.readouterr().out
+
+
+def test_naive_timestamp_treated_as_kst(data):
+    p = mail_root(data) / ISSUES / "N1.json"
+    n = note("N1")
+    n["정리일시"] = "2026-11-01T09:00:00"    # 시간대 없음
+    p.write_text(json.dumps(n, ensure_ascii=False), encoding="utf-8")
+    issues = sheet(build_today(data, TODAY_D, NOW), "이슈 목록")
+    assert issues[1][0] == "N1" and issues[1][4] == "✔"
+
+
+def test_malformed_notes_are_skipped(data):
+    folder = mail_root(data) / ISSUES
+    (folder / "broken.json").write_text("{not json", encoding="utf-8")
+    bad = note("BAD", **{"다음 할 일": [{"순서": 1, "무엇을": "언제 없음"}, "문자열", None,
+                                    {"순서": 2, "언제": "2026-11-19", "누구에게": "공장", "무엇을": "남는 일"}],
+                         "follow-up": "목록 아님", "초안": {"번호": "A"}, "빠진 첨부": "목록 아님", "PO번호들": "문자열"})
+    bad["정리일시"] = "2026-11-19T09:00:00+09:00"
+    (folder / "BAD.json").write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+    p = build_today(data, TODAY_D, NOW)
+    rows = sheet(p, "오늘 할 일")
+    assert [r[4] for r in rows[1:] if r[4]] == ["남는 일"]
+    assert sheet(p, "③ 공장 문의")[1:] == [] and sheet(p, "④ 빠진 첨부")[1:] == []

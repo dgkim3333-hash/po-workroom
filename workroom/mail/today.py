@@ -14,7 +14,7 @@ from openpyxl.styles import Font
 
 from workroom.excel_out import _fit, _save, is_locked
 from workroom.mail import ISSUES, TODAY, mail_root
-from workroom.mail.parse import to_kst
+from workroom.mail.parse import KST, to_kst
 from workroom.po_ledger import LedgerError, read_ledger
 
 SHEETS = ("오늘 할 일", "① 답할 메일", "② PO 진행", "③ 공장 문의", "④ 빠진 첨부", "이슈 목록")
@@ -27,6 +27,15 @@ ALL_PO = "이슈 전체"
 
 class TodayError(Exception):
     """모아 보기를 만들 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
+
+
+def now_kst() -> datetime:
+    """지금 한국 시각(시험에서 바꿔 끼울 수 있게 따로 둠)."""
+    return datetime.now(KST)
+
+
+def _lst(v) -> list:
+    return v if isinstance(v, list) else []
 
 
 def _s(v) -> str:
@@ -63,7 +72,7 @@ def _iid(n: dict) -> str:
 def _draft_text(n: dict, no) -> str:
     if no in (None, ""):
         return ""
-    for d in n.get("초안") or []:
+    for d in _lst(n.get("초안")):
         if isinstance(d, dict) and _s(d.get("번호")) == _s(no):
             return f"{_s(d.get('번호'))} · {_s(d.get('제목'))}"
     return _s(no)
@@ -73,14 +82,14 @@ def all_actions(notes: list[dict]) -> list[dict]:
     """모든 메모의 다음 할 일 + follow-up 을 날짜 · 순서 순으로."""
     out = []
     for n in notes:
-        for a in n.get("다음 할 일") or []:
+        for a in _lst(n.get("다음 할 일")):
             if not isinstance(a, dict) or _date(a.get("언제")) is None:
                 continue
             order = a.get("순서")
             out.append({"날짜": _date(a["언제"]), "순서": order if isinstance(order, int) else 99, "이슈": _iid(n),
                         "누구에게": _s(a.get("누구에게")), "무엇을": _s(a.get("무엇을")),
                         "초안": _draft_text(n, a.get("초안 번호")), "추정": "추정" if a.get("추정") is True else ""})
-        for f in n.get("follow-up") or []:
+        for f in _lst(n.get("follow-up")):
             if not isinstance(f, dict) or _date(f.get("날짜")) is None:
                 continue
             out.append({"날짜": _date(f["날짜"]), "순서": 99, "이슈": _iid(n), "누구에게": _s(f.get("대상")),
@@ -103,7 +112,7 @@ def _owes_reply(n: dict) -> bool:
     """우리 차례인 이슈: 우리차례 칸이 참이거나, 고객 · 공장에게 「답/회신/reply」 할 일이 있는 메모."""
     if n.get("우리차례"):
         return True
-    for a in n.get("다음 할 일") or []:
+    for a in _lst(n.get("다음 할 일")):
         if isinstance(a, dict) and _s(a.get("누구에게")) in ("고객", "공장"):
             what = _s(a.get("무엇을")).lower()
             if any(w in what for w in ("답", "회신", "reply")):
@@ -124,14 +133,14 @@ def _po_rows(notes: list[dict], ledger) -> list[list[str]]:
     po_order = list(groups)
     for n in notes:
         status = n.get("상태") if isinstance(n.get("상태"), dict) else {}
-        for po in [p for p in n.get("PO번호들") or [] if isinstance(p, str)] + [k for k in status if k != ALL_PO]:
+        for po in [p for p in _lst(n.get("PO번호들")) if isinstance(p, str)] + [k for k in status if k != ALL_PO]:
             if po not in groups and po not in po_order:
                 po_order.append(po)
     rows = []
     for po in po_order:
         lines = groups.get(po, [])
         with_status = [n for n in notes if isinstance(n.get("상태"), dict) and isinstance(n["상태"].get(po), dict)]
-        with_po = [n for n in notes if po in (n.get("PO번호들") or [])]
+        with_po = [n for n in notes if po in (_lst(n.get("PO번호들")))]
         latest = (with_status or with_po or [None])[-1]    # notes 는 정리일시 순이라 마지막이 가장 최근
         stages = latest["상태"].get(po, {}) if latest and with_status else {}
         evid: list[str] = []
@@ -163,9 +172,9 @@ def _is_factory(n: dict, addr: str, linked: bool) -> bool:
 def _factory_rows(notes: list[dict]) -> list[list[str]]:
     rows = []
     for n in notes:
-        to_factory = {_s(a.get("초안 번호")) for a in n.get("다음 할 일") or []
+        to_factory = {_s(a.get("초안 번호")) for a in _lst(n.get("다음 할 일"))
                       if isinstance(a, dict) and a.get("누구에게") == "공장" and a.get("초안 번호") not in (None, "")}
-        for d in n.get("초안") or []:
+        for d in _lst(n.get("초안")):
             if not isinstance(d, dict):
                 continue
             addr = _s(d.get("받는 사람"))
@@ -179,7 +188,7 @@ def _factory_rows(notes: list[dict]) -> list[list[str]]:
 def _missing_rows(notes: list[dict]) -> list[list[str]]:
     rows = []
     for n in notes:
-        for m in n.get("빠진 첨부") or []:
+        for m in _lst(n.get("빠진 첨부")):
             text = " · ".join(f"{k}: {_s(v)}" for k, v in m.items()) if isinstance(m, dict) else _s(m)
             rows.append([_iid(n), text])
     return rows
@@ -235,8 +244,9 @@ def build_today(data: Path, today: date, now: datetime) -> Path:
     for n in notes:
         stamp = _s(n.get("정리일시"))
         try:
-            old = datetime.fromisoformat(stamp) < old_before
-        except ValueError:
+            then = datetime.fromisoformat(stamp)
+            old = (then if then.tzinfo else then.replace(tzinfo=KST)) < old_before
+        except (ValueError, TypeError):
             old = False
         listing.append([_iid(n), _s(n.get("제목")), _s(n.get("상대")), stamp, "✔" if old else ""])
     _put(wb.create_sheet(SHEETS[5]), ["이슈ID", "제목", "상대", "정리일시", "오래됨"], listing)

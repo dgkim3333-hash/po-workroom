@@ -578,12 +578,11 @@ def _run(args) -> int:
         print(found["_경로"] if found else "없음")
         return 0
     if args.command == "mail-today":
-        from workroom.mail.parse import KST
         from workroom.mail.settings import ensure_mail_folders
-        from workroom.mail.today import build_today, due_actions
+        from workroom.mail.today import build_today, due_actions, now_kst
         data = data_folder(repo)
         ensure_mail_folders(data)
-        now = datetime.now(KST)
+        now = now_kst()
         path = build_today(data, now.date(), now)
         due = due_actions(data, now.date())
         print(f"결과: 만듦 {path}")
