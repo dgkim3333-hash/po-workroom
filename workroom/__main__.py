@@ -38,6 +38,7 @@
   mail-show <메일ID ...>  보관함 메일의 머리 · 본문 · 첨부 글을 Claude 가 읽을 글로 보여 주고 맨 끝에 「## 프로그램이 센 것」 JSON 한 줄(기다림 · follow-up · PO번호 · 빠진 첨부 후보)
   mail-note <이슈JSON파일>  Claude 가 쓴 이슈 메모의 모양을 검사해 이슈 폴더에 저장(이전 판은 지난판으로). 첫 줄 「결과: 저장함 이슈\\<ID>.json」 또는 「결과: 저장하지 않음」 + 문제 줄들
   mail-issue-of <메일ID ...> [--po PO번호 ...]   같은 메일 · 같은 PO 를 가진 가장 최근 이슈 메모 경로(없으면 「없음」). 다시 정리할 때 이전 메모를 읽으려고
+  mail-today              저장된 이슈 메모 + PO누적을 모아 오늘의업무\\업무정리_날짜.xlsx 로 만듦(열려 있으면 안 씀). 첫 줄 「결과: 만듦 경로」 + 「오늘 할 일 n건」 + 위에서 5건
   mail-check              클래식 Outlook 에 읽기만 연결해 계정 수 · 받은편지함 · 보낸편지함 개수와 가장 최근 시각을 보여 줌
   mail-company <회사 이름> <도메인>   그 회사의 메일 도메인을 메일설정.yaml 에 기억(기억했습니다 / 이미 있습니다)
   pc-setup                PC 준비(기본 MCP 서버 · 전역 지침 · 붙여 넣을 Claude 지침)
@@ -56,6 +57,7 @@ from workroom.factory_codes import FACTORY_FILE, FactoryError, load_factory
 from workroom.markup import MARKUP_FILE, MarkupError, load_markup
 from workroom.keyin import KeyinError
 from workroom.mail.store import StoreError
+from workroom.mail.today import TodayError
 from workroom.factory_docs import FactoryDocError
 from workroom.po_ledger import LedgerError
 from workroom.tp import TpError
@@ -111,6 +113,7 @@ def _parser() -> argparse.ArgumentParser:
     mi.add_argument("ids", nargs="*")
     mi.add_argument("--po", nargs="*", default=[])
     sub.add_parser("mail-check")
+    sub.add_parser("mail-today")
     mc = sub.add_parser("mail-company")
     mc.add_argument("name")
     mc.add_argument("domain")
@@ -574,6 +577,20 @@ def _run(args) -> int:
         found = find_issue(data, args.ids, args.po)
         print(found["_경로"] if found else "없음")
         return 0
+    if args.command == "mail-today":
+        from workroom.mail.parse import KST
+        from workroom.mail.settings import ensure_mail_folders
+        from workroom.mail.today import build_today, due_actions
+        data = data_folder(repo)
+        ensure_mail_folders(data)
+        now = datetime.now(KST)
+        path = build_today(data, now.date(), now)
+        due = due_actions(data, now.date())
+        print(f"결과: 만듦 {path}")
+        print(f"오늘 할 일 {len(due)}건")
+        for a in due[:5]:
+            print(f"- {a['날짜'].isoformat()} · {a['이슈']} · {a['누구에게']} · {a['무엇을']}")
+        return 0
     if args.command == "mail-check":
         from workroom.mail import outlook
         try:
@@ -890,7 +907,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except (ConfigError, MarkupError, FactoryError, FactoryDocError, LedgerError, CustomerError, CidnError, TcFillError, TpError,
-            KeyinError, StoreError) as e:
+            KeyinError, StoreError, TodayError) as e:
         print(str(e))
         return 1
 

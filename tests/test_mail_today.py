@@ -1,0 +1,186 @@
+"""mail-today: 오늘 할 일 모아 보기 엑셀 시험. 가짜 ACME 자료만 쓴다."""
+import json
+from datetime import date, datetime
+from decimal import Decimal
+
+import openpyxl
+import pytest
+
+from workroom import __main__ as cli
+from workroom.mail import ISSUES, STORE, TODAY, mail_root
+from workroom.mail.issue import save_issue
+from workroom.mail.parse import KST
+from workroom.mail.settings import ensure_mail_folders
+from workroom.mail.today import SHEETS, TodayError, build_today
+from workroom.po_ledger import LedgerRow, update_ledger
+
+TODAY_D = date(2026, 11, 19)
+NOW = datetime(2026, 11, 19, 10, 0, tzinfo=KST)
+
+
+def put_mail(data, mid):
+    d = mail_root(data) / STORE / mid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "meta.json").write_text(json.dumps({"메일ID": mid}, ensure_ascii=False), encoding="utf-8")
+
+
+def note(iid="PO4500001234-ACME", po="4500001234", **over):
+    n = {
+        "이슈ID": iid, "제목": "납기 문의", "PO번호들": [po], "고객": "ACME", "상대": "고객",
+        "찾은 조건": "보낸 회사 ACME", "읽은 메일": ["m1"],
+        "지금 상황": ["a", "b", "c"], "핵심": "공장 승인이 안 보임",
+        "상태": {po: {"시스템 입력": {"값": "✔", "근거메일": ["m1"], "메모": ""},
+                     "공장 승인": {"값": "?", "근거메일": [], "메모": ""},
+                     "납기 회신": {"값": "-", "근거메일": [], "메모": ""}}},
+        "다음 할 일": [{"순서": 1, "언제": "2026-11-18", "누구에게": "공장", "무엇을": "승인 여부 묻기",
+                       "초안 번호": "A", "추정": False}],
+        "follow-up": [], "초안": [{"번호": "A", "받는 사람": "f@factory.example", "제목": "Status", "본문": "Hello\nbye"}],
+        "빠진 첨부": [],
+    }
+    n.update(over)
+    return n
+
+
+def ledger_row(po="4500001234", line=1, ordered="10", shipped="6", tp="TP-1"):
+    return LedgerRow(po, "ACME", date(2026, 11, 1), line, "VTS-1", "", "", Decimal(ordered), Decimal(shipped),
+                     Decimal(ordered) - Decimal(shipped), tp, "", "키인_x.xlsx", "", "진행 중")
+
+
+@pytest.fixture
+def data(tmp_path):
+    ensure_mail_folders(tmp_path)
+    for m in ("m1", "m2", "m3"):
+        put_mail(tmp_path, m)
+    return tmp_path
+
+
+def sheet(path, name):
+    ws = openpyxl.load_workbook(path)[name]
+    return [[c for c in row] for row in ws.iter_rows(values_only=True)]
+
+
+def test_sheet_order_and_headers(data):
+    save_issue(data, note(), NOW)
+    p = build_today(data, TODAY_D, NOW)
+    assert p == mail_root(data) / TODAY / "업무정리_2026-11-19.xlsx"
+    wb = openpyxl.load_workbook(p)
+    assert wb.sheetnames == ["오늘 할 일", "① 답할 메일", "② PO 진행", "③ 공장 문의", "④ 빠진 첨부", "이슈 목록"]
+    assert tuple(wb.sheetnames) == SHEETS
+    assert [c.value for c in wb["② PO 진행"][1]] == ["PO번호", "고객", "PO 받음", "시스템 입력", "공장 승인", "TP", "출하",
+                                                    "납기 회신", "다음 할 일", "근거 메일", "비고"]
+    assert [c.value for c in wb["오늘 할 일"][1]] == ["날짜", "지난 날 수", "이슈", "누구에게", "무엇을", "초안", "추정"]
+
+
+def test_no_formulas_all_text(data):
+    save_issue(data, note(), NOW)
+    wb = openpyxl.load_workbook(build_today(data, TODAY_D, NOW))
+    for ws in wb:
+        for row in ws.iter_rows():
+            for c in row:
+                assert c.value is None or isinstance(c.value, str)
+                assert not (isinstance(c.value, str) and c.value.startswith("="))
+
+
+def test_due_and_overdue_actions_first(data):
+    a = note("A1", "4500000001", **{"다음 할 일": [
+        {"순서": 1, "언제": "2026-11-19", "누구에게": "공장", "무엇을": "오늘 일", "추정": False},
+        {"순서": 2, "언제": "2026-11-15", "누구에게": "고객", "무엇을": "묵은 일", "추정": True},
+        {"순서": 3, "언제": "2026-11-23", "누구에게": "사내", "무엇을": "곧 일", "추정": False},
+        {"순서": 4, "언제": "2026-12-30", "누구에게": "사내", "무엇을": "먼 일", "추정": False}],
+        "초안": []})
+    save_issue(data, a, NOW)
+    rows = sheet(build_today(data, TODAY_D, NOW), "오늘 할 일")
+    texts = [r[4] for r in rows[1:] if r[4]]
+    assert texts[:2] == ["묵은 일", "오늘 일"]
+    assert rows[1][:2] == ["2026-11-15", "4"] and rows[1][6] == "추정"
+    assert "곧 일" in texts and "먼 일" not in texts
+    assert texts.index("곧 일") > texts.index("오늘 일")
+    assert any(r[0] and "곧 할 일" in r[0] for r in rows)
+
+
+def test_followup_included(data):
+    save_issue(data, note(**{"follow-up": [{"날짜": "2026-11-17", "무엇을": "재촉", "대상": "공장"}]}), NOW)
+    rows = sheet(build_today(data, TODAY_D, NOW), "오늘 할 일")
+    assert any(r[4] == "재촉" and r[3] == "공장" and r[1] == "2" for r in rows)
+
+
+def test_po_row_merges_ledger_and_latest_issue(data):
+    save_issue(data, note("OLD", "4500001234", **{"상태": {"4500001234": {
+        "공장 승인": {"값": "?", "근거메일": [], "메모": ""}}}}), datetime(2026, 11, 10, 9, 0, tzinfo=KST))
+    save_issue(data, note("NEW", "4500001234"), NOW)
+    update_ledger(data, NOW, lambda old: old + [ledger_row(line=1), ledger_row(line=2, ordered="4", shipped="0", tp="")])
+    rows = sheet(build_today(data, TODAY_D, NOW), "② PO 진행")
+    assert len(rows) == 2
+    r = dict(zip(rows[0], rows[1]))
+    assert r["PO번호"] == "4500001234" and r["고객"] == "ACME" and r["PO 받음"] == "✔"
+    assert r["시스템 입력"] == "✔" and r["공장 승인"] == "?" and r["납기 회신"] == "-"
+    assert r["TP"] == "TP-1" and r["출하"] == "6 / 10 · 0 / 4"
+    assert "m1" in r["근거 메일"] and "승인 여부 묻기" in r["다음 할 일"]
+    assert not r["비고"]
+
+
+def test_po_not_in_ledger_marked(data):
+    save_issue(data, note(), NOW)
+    rows = sheet(build_today(data, TODAY_D, NOW), "② PO 진행")
+    r = dict(zip(rows[0], rows[1]))
+    assert r["비고"] == "PO누적에 없음" and not r["PO 받음"] and r["시스템 입력"] == "✔"
+
+
+def test_reply_factory_missing_and_list_sheets(data):
+    save_issue(data, note("R1", "4500000002", **{
+        "다음 할 일": [{"순서": 1, "언제": "2026-11-19", "누구에게": "고객", "무엇을": "납기 회신하기", "추정": False}],
+        "빠진 첨부": [{"파일": "견적.pdf", "메일": "m1"}], "초안": []}), NOW)
+    save_issue(data, note("F1", "4500000003", **{"상대": "공장"}), NOW)
+    p = build_today(data, TODAY_D, NOW)
+    reply = sheet(p, "① 답할 메일")
+    assert reply[0] == ["이슈", "상대", "핵심", "기다린 날", "근거 메일"]
+    assert [r[0] for r in reply[1:]] == ["R1"]
+    fac = sheet(p, "③ 공장 문의")
+    assert any("f@factory.example" in (r[0] or "") and r[3] == "Status" and r[4] == "Hello" for r in fac[1:])
+    miss = sheet(p, "④ 빠진 첨부")
+    assert any(r[0] == "R1" and "견적.pdf" in r[1] for r in miss[1:])
+    issues = sheet(p, "이슈 목록")
+    assert issues[0] == ["이슈ID", "제목", "상대", "정리일시", "오래됨"]
+    assert {r[0] for r in issues[1:]} == {"R1", "F1"}
+
+
+def test_old_issue_flagged_and_archive_ignored(data):
+    save_issue(data, note(), datetime(2026, 11, 1, 9, 0, tzinfo=KST))
+    save_issue(data, note(), datetime(2026, 11, 2, 9, 0, tzinfo=KST))   # 앞 판은 지난판으로 감
+    issues = sheet(build_today(data, TODAY_D, NOW), "이슈 목록")
+    assert len(issues) == 2 and issues[1][4] == "✔"
+
+
+def test_locked_file_changes_nothing(data, monkeypatch):
+    save_issue(data, note(), NOW)
+    p = build_today(data, TODAY_D, NOW)
+    before = p.read_bytes()
+    monkeypatch.setattr("workroom.mail.today.is_locked", lambda path: True)
+    with pytest.raises(TodayError) as e:
+        build_today(data, TODAY_D, datetime(2026, 11, 19, 11, 0, tzinfo=KST))
+    assert "닫고 다시" in str(e.value)
+    assert p.read_bytes() == before
+    assert not list(p.parent.glob("*.tmp")) and not list(p.parent.glob("~*"))
+
+
+def test_cli_mail_today_prints_top_actions(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    ensure_mail_folders(tmp_path)
+    put_mail(tmp_path, "m1")
+    save_issue(tmp_path, note(), NOW)
+    code = cli.main(["--repo", str(tmp_path), "mail-today"])
+    out = capsys.readouterr().out.splitlines()
+    assert code == 0
+    assert out[0].startswith("결과: 만듦 ") and out[0].endswith("업무정리_" + date.today().isoformat() + ".xlsx")
+    assert out[1] == "오늘 할 일 1건"
+    assert out[2] == "- 2026-11-18 · PO4500001234-ACME · 공장 · 승인 여부 묻기"
+
+
+def test_cli_locked_prints_message(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    monkeypatch.setattr("workroom.mail.today.is_locked", lambda path: True)
+    ensure_mail_folders(tmp_path)
+    p = mail_root(tmp_path) / TODAY / f"업무정리_{date.today().isoformat()}.xlsx"
+    p.write_bytes(b"x")
+    code = cli.main(["--repo", str(tmp_path), "mail-today"])
+    assert code == 1 and "닫고 다시" in capsys.readouterr().out
