@@ -399,3 +399,26 @@ def test_eml_inner_mail_that_cannot_be_written_is_recorded(tmp_path, monkeypatch
     mail = read_mail_file(p)
     assert [a.name for a in mail.attachments] == ["안쪽.eml"]
     assert mail.attachments[0].data == b"" and "못 씀" in mail.attachments[0].error
+
+
+def test_eml_forwarded_mail_wrapped_in_base64_is_decoded(tmp_path):
+    inner = EmailMessage()
+    inner["Subject"] = "Inner Q"
+    inner["From"] = "a@acme.example"
+    inner.set_content("please confirm delivery")
+    outer = _basic()
+    outer.add_attachment(inner.as_bytes(), maintype="message", subtype="rfc822",
+                         filename="q.eml")
+    raw = outer.as_bytes()
+    assert b"Content-Transfer-Encoding: base64" in raw
+    p = tmp_path / "b64.eml"
+    p.write_bytes(raw)
+    mail = read_mail_file(p)
+    assert [a.name for a in mail.attachments] == ["q.eml"]
+    assert not mail.attachments[0].error
+    import email as _email
+    from email import policy as _policy
+    back = _email.message_from_bytes(mail.attachments[0].data, policy=_policy.default)
+    assert str(back["Subject"]) == "Inner Q"
+    assert b"Subject: Inner Q" in mail.attachments[0].data
+    assert "please confirm delivery" in back.get_body().get_content()

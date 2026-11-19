@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import email
 import html
+import quopri
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -170,6 +171,23 @@ def _leaf_parts(msg):
 
 def _inner_mail(part) -> Attachment:
     """메일 속 메일 조각을 .eml 첨부로. 바이트로 만들지 못하면 이유를 담은 빈 첨부."""
+    cte = str(part.get("Content-Transfer-Encoding", "") or "").strip().lower()
+    if cte in ("base64", "quoted-printable"):
+        # base64 · quoted-printable 로 감싼 전달 메일: 풀린 바이트가 메일로 읽히면 그대로 .eml
+        try:
+            data = part.get_payload(decode=True)
+            if data is None:  # 메일로 한 번 더 풀린 조각: 겉 바이트를 되살려 직접 푼다
+                inner0 = part.get_payload()[0]
+                rawb = inner0.as_bytes()
+                data = (base64.b64decode(rawb) if cte == "base64"
+                        else quopri.decodestring(rawb))
+            probe = email.message_from_bytes(data)
+            if data and (probe["Subject"] is not None or probe["From"] is not None):
+                fname = part.get_filename()
+                name = fname if fname and fname.lower().endswith(".eml") else                     f"{str(probe['Subject'] or '').strip() or '첨부메일'}.eml"
+                return Attachment(name, data, False)
+        except Exception:
+            pass
     payload = part.get_payload()
     inner = payload[0] if isinstance(payload, list) and payload else None
     if inner is None:
