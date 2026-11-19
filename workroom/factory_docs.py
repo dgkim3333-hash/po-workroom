@@ -742,7 +742,13 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> Fa
             check(group, f"번호 {number} 의 고객 CI · DN 이 어느 PO 로 만들어졌는지 하나로 정할 수 없어 고객 PL 을 만들지 않았습니다")
             return
         po_no = pos[0]
-        round_no = shipped_so_far(data, po_no)[1]
+        # 그 번호의 CI · DN 을 만든 회차(공장서류기록의 회차 칸). 옛 기록이라 회차가 없을 때만 마지막 회차로 본다
+        own = {r for rec in mine for p, r in _rounds(rec.get("회차", "")) if p == po_no}
+        if len(own) > 1:
+            check(group, f"번호 {number} 의 고객 CI · DN 이 PO {po_no} 의 여러 회차({', '.join(map(str, sorted(own)))})에 걸려 "
+                         "어느 회차의 PL 인지 정할 수 없어 고객 PL 을 만들지 않았습니다")
+            return
+        round_no = own.pop() if own else shipped_so_far(data, po_no)[1]
         if round_no < 1:
             check(group, f"PO {po_no} 의 출하기록이 없어 어느 회차의 PL 인지 알 수 없습니다. 고객 PL 을 만들지 않았습니다")
             return
@@ -812,13 +818,44 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> Fa
     made_by: dict[int, list[str]] = {id(s): [] for s, _, _ in work}
     rounds_by: dict[int, list[str]] = {id(s): [] for s, _, _ in work}     # 이 출하로 만든 「PO번호:회차」
     failed_by: dict[int, list[str]] = {id(s): [] for s, _, _ in work}
+    group_of = {id(s): g for s, g, _ in work}
+    waiting = dict(po_count)                         # 출하마다 아직 해 보지 않은 PO 수. 0 이 되면 그 출하의 서류를 바로 기록한다
+    finished: set[int] = set()
+
+    def finish(shipment: Shipment) -> None:
+        """그 출하의 PO 를 모두 해 봤으면 공장 서류를 기록한다(뒤 PO 에서 무슨 일이 나도 만든 CI 의 서류가 대기로 돌아오지 않게)."""
+        if id(shipment) in finished:
+            return
+        finished.add(id(shipment))
+        group = group_of[id(shipment)]
+        made_pos, failed = made_by[id(shipment)], failed_by[id(shipment)]
+        if made_pos:
+            reason = ("고객 CI · DN 을 만들었습니다" + (f". 못 만든 것: {'; '.join(failed)} (cidn 명령으로 손으로 만드세요)" if failed else ""))
+            for doc in group:
+                if doc.kind == "PL" and id(shipment) in pl_problem:      # 고객 PL 을 못 만들었으면 그 PL 은 다시 넣을 수 있게 남긴다
+                    record(doc, CHECK, ", ".join(made_pos), pl_problem[id(shipment)])
+                    continue
+                record(doc, DONE_STATE, ", ".join(made_pos), reason, ", ".join(rounds_by[id(shipment)]))
+                result.used.append(doc.fingerprint)
+                drop_reading(data, doc.fingerprint)
+        else:
+            for doc in group:
+                record(doc, CHECK, reason="; ".join(failed))
+
+    def tried(plan: CustomerShipment) -> None:
+        for shipment in plan.shipments:
+            waiting[id(shipment)] -= 1
+            if waiting[id(shipment)] <= 0:
+                finish(shipment)
+
     for plan in plans:
         try:
             made = make_cidn(Path(repo), plan.po_no, plan.quantities, now, sync_ledger=False)
-        except CidnError as e:
+        except Exception as e:       # CidnError 밖의 뜻밖의 오류(추출 파일 등)도 그 PO 만 확인필요로 두고 다른 PO 는 이어 간다
             for shipment in plan.shipments:
                 failed_by[id(shipment)].append(f"PO {plan.po_no}: {e}")
             result.checks.append((f"PO {plan.po_no} (공장 번호 {', '.join(s.number for s in plan.shipments)})", str(e)))
+            tried(plan)
             continue
         for shipment in plan.shipments:
             made_by[id(shipment)].append(plan.po_no)
@@ -871,20 +908,10 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> Fa
                 entry.notes.append(f"번호 {s.number} 의 공장 PL 을 읽지 못해 고객 PL 은 만들지 않았습니다. 고객 CI · DN 은 만들었습니다. "
                                    "고친 뒤 같은 PL 을 다시 넣으면 PL 만 만듭니다")
         result.made.append(entry)
+        tried(plan)
 
-    for shipment, group, _ in work:
-        made_pos, failed = made_by[id(shipment)], failed_by[id(shipment)]
-        if made_pos:
-            reason = ("고객 CI · DN 을 만들었습니다" + (f". 못 만든 것: {'; '.join(failed)} (cidn 명령으로 손으로 만드세요)" if failed else ""))
-            for doc in group:
-                if doc.kind == "PL" and id(shipment) in pl_problem:      # 고객 PL 을 못 만들었으면 그 PL 은 다시 넣을 수 있게 남긴다
-                    record(doc, CHECK, ", ".join(made_pos), pl_problem[id(shipment)])
-                    continue
-                record(doc, DONE_STATE, ", ".join(made_pos), reason, ", ".join(rounds_by[id(shipment)]))
-                result.used.append(doc.fingerprint)
-        else:
-            for doc in group:
-                record(doc, CHECK, reason="; ".join(failed))
-    for print_ in result.used:
+    for shipment, _, _ in work:                       # 어느 PO 에도 걸리지 않은 출하(남은 것)
+        finish(shipment)
+    for print_ in result.used:                        # PL 만 만든 서류 등(지우기는 여러 번 해도 같다)
         drop_reading(data, print_)
     return result

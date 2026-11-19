@@ -246,3 +246,32 @@ def test_old_factory_record_without_round_column_is_upgraded(work, capsys, monke
     assert (rows[0]["원본파일"], rows[0]["회차"]) == ("old.pdf", "") and rows[1]["회차"] == "PO-1001:1"
     with open(data / FACTORY_RECORD, encoding="utf-8-sig", newline="") as f:
         assert all(len(r) == len(FACTORY_COLUMNS) for r in csv.reader(f))
+
+
+# ---- 최종 고침 C-6: 늦게 온 PL 은 그 번호의 회차로 적고, 다른 회차 취소가 그 PL 을 지우지 않는다 ----
+def test_late_pl_gets_the_round_of_its_number_and_survives_other_round_cancel(work, capsys, monkeypatch):
+    repo, data = processed(work)
+    fake_excel_cidn(monkeypatch, data)
+    pl_calls = []
+
+    def make_pl(repo_, plan, factory, round_no):
+        pl_calls.append(round_no)
+        made = []
+        for shipment in plan.shipments:
+            stem = f"PL_{plan.po_no}_{shipment.number}"
+            for suffix in (".xlsx", ".pdf"):
+                (data / "CIDN출력" / (stem + suffix)).write_bytes(b"pl")
+            made.append((data / "CIDN출력" / f"{stem}.xlsx", data / "CIDN출력" / f"{stem}.pdf"))
+        return made
+    monkeypatch.setattr("workroom.factory_docs.make_pl", make_pl)
+    run(capsys, "--repo", str(repo), "factory-apply", str(ci_json(data, "4")[1]))                                   # 1회차 DN-0001
+    run(capsys, "--repo", str(repo), "factory-apply", str(ci_json(data, "3", name="ci2.pdf", number="DN-0002")[1]))  # 2회차 DN-0002
+    pkg = [{"짐번호": "1", "길이": "120", "너비": "80", "높이": "60", "부피": "0,576", "순중량": "450,000", "총중량": "520,500"}]
+    _, pl = put_factory(data, "pl.pdf", 종류="PL", 번호="DN-0001", 날짜="", 공장주문번호="", 품목=[], 짐=pkg,
+                        합계={"짐수": "1", "부피": "0,576", "순중량": "450,000", "총중량": "520,500"})
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(pl))                                         # DN-0001 의 PL 이 늦게
+    assert out.splitlines()[0] == "결과: 만듦" and pl_calls == [1], out
+    assert [r["회차"] for r in records(data) if r["종류"] == "PL"] == ["PO-1001:1"]
+    code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")                                         # 2회차 취소
+    assert code == 0 and "2회차" in out, out
+    assert (data / "CIDN출력" / "PL_PO-1001_DN-0001.xlsx").exists() and (data / "CIDN출력" / "PL_PO-1001_DN-0001.pdf").exists()

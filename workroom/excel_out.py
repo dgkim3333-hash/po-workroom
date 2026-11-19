@@ -233,17 +233,36 @@ def append_ledger(path: Path, sheet: str, header: list[str], rows: list[list], m
     _save(wb, path)
 
 
+def _removable(path: Path, sheet: str):
+    """줄을 지울 장부를 열어 시트 · 원본지문 열을 확인한다. (통합 문서, 원본지문 열 번호). 안 되면 LedgerError."""
+    try:
+        wb = openpyxl.load_workbook(path)
+    except Exception as e:
+        raise LedgerError(f"장부 {path.name} 를 열 수 없습니다(망가졌거나 엑셀 파일이 아님: {e}). 대표에게 알려 주세요") from None
+    if sheet not in wb.sheetnames:
+        wb.close()
+        raise LedgerError(f"장부 {path.name} 에 시트 '{sheet}' 가 없습니다. 장부 이름 · 시트를 바꿨다면 대표에게 알려 주세요")
+    header = [c.value for c in wb[sheet][1]]
+    if FINGERPRINT_HEADER not in header:
+        wb.close()
+        raise LedgerError(f"장부 {path.name} 에 '{FINGERPRINT_HEADER}' 열이 없습니다")
+    return wb, header.index(FINGERPRINT_HEADER) + 1
+
+
+def check_removable(path: Path, sheet: str) -> None:
+    """remove_ledger_rows 가 그 장부에서 줄을 지울 수 있는지 먼저 확인한다(없으면 지울 것도 없으므로 통과). 안 되면 LedgerError."""
+    path = Path(path)
+    if path.exists():
+        _removable(path, sheet)[0].close()
+
+
 def remove_ledger_rows(path: Path, sheet: str, fingerprint: str) -> int:
     """원본지문이 같은 줄을 지운다. 지운 줄 수."""
     path = Path(path)
     if not path.exists():
         return 0
-    wb = openpyxl.load_workbook(path)
+    wb, at = _removable(path, sheet)
     ws = wb[sheet]
-    header = [c.value for c in ws[1]]
-    if FINGERPRINT_HEADER not in header:
-        raise LedgerError(f"장부 {path.name} 에 '{FINGERPRINT_HEADER}' 열이 없습니다")
-    at = header.index(FINGERPRINT_HEADER) + 1
     removed = 0
     for row_no in range(ws.max_row, 1, -1):
         if ws.cell(row_no, at).value == fingerprint:

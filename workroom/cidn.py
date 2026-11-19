@@ -29,7 +29,7 @@ from workroom.customers import (
 from workroom.excel_out import is_locked
 from workroom.extraction import SHORT_KEY, Extraction, Unreadable, load_extraction
 from workroom.juso import has_hangul, two_lines
-from workroom.markup import part_key
+from workroom.markup import item_code, part_key
 from workroom.numbers import EXCEL_DIGITS, exact, significant_digits
 from workroom.po_ledger import ACCUM_FILE, ledger_path, resync_po
 from workroom.records import safe_name, success_by_po
@@ -98,10 +98,18 @@ def build_plan(ex: Extraction, shipped: dict[str, Decimal], quantities: dict[str
     if quantities is not None:
         for code, qty in quantities.items():
             key = part_key(code)
-            if key not in by_key:
-                raise CidnError(f"PO {ex.po_no} 에 품목코드 {code} 가 없습니다")
+            if key not in by_key:      # 글자가 달라도 같은 품목(「모델-코드」와 코드만)이면 그 줄(item_code 규칙)
+                same = [k for k in by_key if item_code(k) == item_code(code)]
+                if len(same) > 1:
+                    raise CidnError(f"PO {ex.po_no} 에 품목코드 {code} 와 같은 품목이 두 줄 이상 있어 "
+                                    f"({', '.join(by_key[k].part for k in same)}) 어느 줄인지 정할 수 없습니다. PO 에 적힌 글자 그대로 적어 주세요")
+                if not same:
+                    raise CidnError(f"PO {ex.po_no} 에 품목코드 {code} 가 없습니다")
+                key = same[0]
             if qty <= 0:
                 raise CidnError(f"품목 {code} 의 출하 수량이 0 이하입니다")
+            if key in wanted:
+                raise CidnError(f"품목 {by_key[key].part} 의 출하 수량이 두 번 적혀 있습니다({code}). 한 번만 적어 주세요")
             wanted[key] = qty
     lines = []
     for key, line in by_key.items():
@@ -203,17 +211,18 @@ def _english_address(ex: Extraction) -> tuple[str, str, str, str, list[str]] | N
 
 
 def planned_short(ex: Extraction) -> str | None:
-    """고객표에 맞는 줄이 없을 때 remember_address 가 새로 만들 줄의 약칭(설계 24.3). 저장할 영문 주소가 없으면 None.
+    """고객표에 맞는 줄이 없을 때 remember_address 가 새로 만들 줄의 약칭(설계 24.3). 영어 이름이 없으면 None.
 
     T&C 묶음 · PO누적에 고객표와 같은 약칭이 들어가도록, 고객표에 저장하기 전에(PO 정리 앞부분에서) 부른다.
+    영문 주소가 없거나 쓸 수 없어도 영문 상호가 있으면 그것으로 만든다(주소는 비워 두고 따로 알린다).
     """
     given = english_short(ex)
     if given:
         return given
-    found = _english_address(ex)
-    if found is None or found[4]:
-        return None
-    return short_from_english(found[0]) or None     # 영문 상호가 없으면 한글 이름으로 만들지 않는다(24.14)
+    name = " ".join(ex.extra.get("고객영문명", "").split())
+    if not name or has_hangul(name):
+        return None                                  # 영문 상호가 없으면 한글 이름으로 만들지 않는다(24.14)
+    return short_from_english(name) or None
 
 
 def english_short(ex: Extraction) -> str:
@@ -233,13 +242,15 @@ def remember_address(data: Path, ex: Extraction) -> list[str]:
     found = _english_address(ex)
     given = english_short(ex)
     if found is None or found[4]:
-        if not given or short_name(load_customers(table), ex.customer) is not None:
+        short = given or planned_short(ex)       # 고른 영어 이름, 없으면 영문 상호로 만든 약칭(T&C 에 넣은 이름과 같게)
+        if not short or short_name(load_customers(table), ex.customer) is not None:
             return found[4] if found else []
-        try:     # 주소는 없지만 고른 영어 이름은 기억해 다음 PO 부터 묻지 않게(24.14)
-            saved = save_address(table, ex.customer, "", "", "", "영어 이름만 입력, 주소 확인 필요", given)
+        try:     # 주소는 없지만 영어 이름은 기억해 다음 PO 부터 묻지 않게(24.14)
+            saved = save_address(table, ex.customer, "", "", "", "영어 이름만 입력, 주소 확인 필요", short)
         except CustomerError as e:
             return (found[4] if found else []) + [f"고객표에 영어 이름을 저장하지 못했습니다: {e}. 고객표를 닫아 두면 다음에 저장합니다"]
         return (found[4] if found else []) + [f"고객표에 '{ex.customer}' 의 영어 이름 '{saved}' 를 저장했습니다(주소는 아직 없음). "
+                                              "고객 CI · DN 을 만들기 전에 고객표에 영문 주소를 넣어 주세요. "
                                               "다음 PO 부터는 묻지 않고 이 이름을 씁니다"]
     name, line1, line2, source, warn = found
     try:

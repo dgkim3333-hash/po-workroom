@@ -906,7 +906,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except (ConfigError, MarkupError, FactoryError, FactoryDocError, LedgerError, CustomerError, CidnError, TcFillError, TpError,
-            KeyinError, StoreError, TodayError) as e:
+            KeyinError, StoreError, TodayError,
+            __import__("workroom.extraction", fromlist=["ExtractionError"]).ExtractionError,     # 추출 파일 오류
+            __import__("workroom.excel_out", fromlist=["LedgerError"]).LedgerError) as e:        # 장부(파일 1 · 2 쪽) 오류
         print(str(e))
         return 1
 

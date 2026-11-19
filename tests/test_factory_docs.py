@@ -470,3 +470,85 @@ def test_late_dn_with_same_quantity_is_recorded_as_done(work, capsys, monkeypatc
     _, d = put_factory(data, "dn.pdf", 종류="DN", 품목=[{"공장품목코드": F1, "수량": "", "출하수량": "4", "남은수량": "6"}])
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(d))
     assert "다릅니다" not in out and records(data)[-1]["상태"] == DONE_STATE, out
+
+
+# ---- 최종 고침 C-1: 한 PO 에서 뜻밖의 오류가 나도 앞서 만든 PO 의 공장 서류는 기록된다 ----
+def _two_pos(data):
+    put_codes(data)
+    from workroom.po_ledger import update_ledger
+    update_ledger(data, NOW, lambda old: old + [lrow("PO-A", part="VTS-CDU-300", left="5"), lrow("PO-B", part="VTS-MFD-12", left="4")])
+
+
+def _raise_for_po_b(monkeypatch, error):
+    import workroom.factory_docs as fd
+    inner = fd.make_cidn
+
+    def make(repo, po_no, quantities, now, **kw):
+        if po_no == "PO-B":
+            raise error
+        return inner(repo, po_no, quantities, now, **kw)
+    monkeypatch.setattr("workroom.factory_docs.make_cidn", make)
+
+
+def test_factory_apply_unexpected_error_in_one_po_keeps_the_other_recorded(work, capsys, monkeypatch):
+    from workroom.extraction import ExtractionError
+    repo, data = work
+    _two_pos(data)
+    calls = []
+    fake_cidn(monkeypatch, calls)
+    _raise_for_po_b(monkeypatch, ExtractionError("숫자 표기가 애매합니다"))
+    _, a = ci_json(data, "5", name="a.pdf", number="N-A", code=F1)
+    _, b = ci_json(data, "4", name="b.pdf", number="N-B", code=F2)
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(a), str(b))
+    assert code == 0 and out.splitlines()[0] == "결과: 일부만 만듦", out
+    assert "PO-B" in out and "숫자 표기가 애매합니다" in out
+    by = {r["원본파일"]: r for r in records(data)}
+    assert (by["a.pdf"]["상태"], by["a.pdf"]["PO번호"], by["a.pdf"]["회차"]) == ("만듦", "PO-A", "PO-A:1")
+    assert by["b.pdf"]["상태"] == "확인필요" and "숫자 표기가 애매합니다" in by["b.pdf"]["사유"]
+    code, out = run(capsys, "--repo", str(repo), "factory-pending")
+    assert '"a.pdf"' not in out and '"b.pdf"' in out and out.strip().splitlines()[-1] == "대기 1건", out
+
+
+def test_factory_apply_unexpected_error_on_shared_doc_does_not_offer_it_again(work, capsys, monkeypatch):
+    from workroom.extraction import ExtractionError
+    repo, data = work
+    _two_pos(data)
+    calls = []
+    fake_cidn(monkeypatch, calls)
+    _raise_for_po_b(monkeypatch, ExtractionError("숫자 표기가 애매합니다"))
+    _, js = put_factory(data, "two.pdf", 품목=[{"공장품목코드": F1, "수량": "5", "출하수량": "", "남은수량": ""},
+                                             {"공장품목코드": F2, "수량": "4", "출하수량": "", "남은수량": ""}])
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    assert code == 0 and out.splitlines()[0] == "결과: 일부만 만듦", out
+    assert [(r["상태"], r["PO번호"]) for r in records(data)] == [("만듦", "PO-A")]
+    code, out = run(capsys, "--repo", str(repo), "factory-pending")
+    assert '"two.pdf"' not in out, out
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))       # 같은 서류를 다시 넣어도 PO-A 를 두 번 만들지 않는다
+    assert [c[0] for c in calls] == ["PO-A"]
+
+
+def test_factory_apply_records_each_done_doc_before_a_later_crash(work, capsys, monkeypatch):
+    repo, data = work
+    _two_pos(data)
+    fake_cidn(monkeypatch, [])
+    _raise_for_po_b(monkeypatch, KeyboardInterrupt())
+    _, a = ci_json(data, "5", name="a.pdf", number="N-A", code=F1)
+    _, b = ci_json(data, "4", name="b.pdf", number="N-B", code=F2)
+    with pytest.raises(KeyboardInterrupt):
+        run(capsys, "--repo", str(repo), "factory-apply", str(a), str(b))
+    assert [(r["원본파일"], r["상태"], r["PO번호"]) for r in records(data)] == [("a.pdf", "만듦", "PO-A")]
+
+
+@pytest.mark.parametrize("make_error", [
+    lambda: __import__("workroom.extraction", fromlist=["x"]).ExtractionError("추출 파일이 이상합니다"),
+    lambda: __import__("workroom.excel_out", fromlist=["x"]).LedgerError("장부가 이상합니다"),
+])
+def test_main_prints_extraction_and_excel_ledger_errors_without_traceback(work, capsys, monkeypatch, make_error):
+    repo, _ = work
+    error = make_error()
+
+    def boom(*a, **kw):
+        raise error
+    monkeypatch.setattr("workroom.factory_docs.apply_factory", boom)
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", "x.json")
+    assert code == 1 and str(error) in out

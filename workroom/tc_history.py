@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import re
+import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, Inexact
@@ -19,13 +20,16 @@ import openpyxl
 
 from workroom.factory_codes import FACTORY_FILE, FactoryError, factory_for, load_factory
 from workroom.markup import item_code, part_key
+from workroom.extraction import ExtractionError, Unreadable, load_extraction
 from workroom.numbers import exact, show_money
 from workroom.po_ledger import OPEN, LedgerRow, read_ledger, update_ledger
 from workroom.records import SUCCESS, append_record, context_prints, po_key, success_by_po, work_names
 
 HISTORY_DIR = "T&C이력"
 SOURCE_PREFIX = "T&C이력 "     # 처리기록 · 추출 JSON 의 원본파일(PDF 가 아님)
-NEED = ("Customer Name", "Customer PO Num", "ITEM CODE", "Revenue Base Amt(KRW)", "q'ty")
+NEED = ("Customer Name", "Customer PO Num", "ITEM CODE", "q'ty")
+AMOUNT_HEAD = re.compile(r"^Revenue Base Amt\(\s*([A-Za-z]{3})\s*\)$")   # 묶음마다 PO 의 통화(KRW · USD …)가 들어간다
+ZERO_NOTE = "품목코드 칸이 숫자라 앞자리 0 이 빠졌을 수 있음"
 
 
 class HistoryError(Exception):
@@ -37,7 +41,8 @@ class HistoryLine:
     part: str        # T&C 의 ITEM CODE(고객 품목코드) 글자 그대로
     desc: str
     qty: Decimal
-    amount: Decimal  # Revenue Base Amt(KRW) — 고객 금액(부가세 없음)
+    amount: Decimal  # Revenue Base Amt(통화) — 고객 금액(부가세 없음)
+    numeric: bool = False   # 품목코드 칸이 엑셀 숫자였다(앞자리 0 이 빠졌을 수 있다)
 
 
 @dataclass
@@ -51,6 +56,7 @@ class HistoryPo:
     row: int
     lines: list[HistoryLine] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)   # 정확한 수량 · 금액을 알 수 없는 줄(있으면 등록하지 않는다)
+    currency: str = "KRW"   # 그 묶음 머리글 Revenue Base Amt(통화) 의 통화
 
 
 def latest_history_file(data: Path) -> Path | None:
@@ -68,6 +74,15 @@ def _text(value) -> str:
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     return str(value).strip()
+
+
+def _amount_column(row) -> "tuple[int, str] | None":
+    """머리글 줄에서 Revenue Base Amt(통화) 칸의 위치와 통화. 없으면 None."""
+    for i, value in enumerate(row):
+        found = AMOUNT_HEAD.match(_text(value))
+        if found:
+            return i, found.group(1).upper()
+    return None
 
 
 def _number(value) -> "Decimal | None | str":
@@ -111,11 +126,13 @@ def read_history(path: Path) -> list[HistoryPo]:
     try:
         for ws in wb.worksheets:
             rows = list(ws.iter_rows(values_only=True))
-            head_at = next((i for i, r in enumerate(rows[:10]) if all(n in [_text(v) for v in r] for n in NEED)), None)
+            head_at = next((i for i, r in enumerate(rows[:10])
+                            if all(n in [_text(v) for v in r] for n in NEED) and _amount_column(r)), None)
             if head_at is None:
                 continue
             head = [_text(v) for v in rows[head_at]]
             at = {name: head.index(name) for name in head if name}
+            amount_at, currency = _amount_column(rows[head_at])
 
             def cell(r, name):
                 i = at.get(name)
@@ -128,21 +145,27 @@ def read_history(path: Path) -> list[HistoryPo]:
                 part = _text(cell(r, "ITEM CODE"))
                 if po == "Customer PO Num" or part == "ITEM CODE" or (po and "TOTAL" in po.upper()):
                     current = None                                  # 다시 나온 머리글 · 합계 줄
+                    again = _amount_column(r)
+                    if again is not None and again[0] == amount_at:  # 붙여 넣은 다음 묶음의 통화(달러 PO 묶음 등)
+                        currency = again[1]
                     continue
                 if po and customer:
                     current = HistoryPo(po, customer, _day(cell(r, "YYYYMMDD")), _text(cell(r, "PJT/USD")),
-                                        _text(cell(r, "eOPF")), ws.title, no)
+                                        _text(cell(r, "eOPF")), ws.title, no, currency=currency)
                     found.append(current)
                 if current is None or not part:
                     continue
-                qty, amount = _number(cell(r, "q'ty")), _number(cell(r, "Revenue Base Amt(KRW)"))
+                qty = _number(cell(r, "q'ty"))
+                amount = _number(r[amount_at] if amount_at < len(r) else None)
                 if qty is None or amount is None:
                     continue                                        # 수량이나 금액이 빈 줄: 품목이 아닌 메모
                 if isinstance(qty, str) or isinstance(amount, str):
                     current.problems.append(f"{ws.title} {no}번째 줄({part}): " + "; ".join(
                         f"{name} {why}" for name, why in (("수량", qty), ("금액", amount)) if isinstance(why, str)))
                     continue
-                current.lines.append(HistoryLine(part, _text(cell(r, "Item Description")), qty, amount))
+                raw_part = cell(r, "ITEM CODE")
+                current.lines.append(HistoryLine(part, _text(cell(r, "Item Description")), qty, amount,
+                                                 isinstance(raw_part, (int, float)) and not isinstance(raw_part, bool)))
     finally:
         wb.close()
     return [p for p in found if p.lines]
@@ -172,11 +195,25 @@ def customer_names(pos: list[HistoryPo]) -> list[CustomerName]:
     return sorted(seen.values(), key=lambda c: (c.last or date.min, c.count), reverse=True)
 
 
-def _keys(part: str) -> set[str]:
-    """T&C 품목 칸 글자에서 비교 열쇠들(「코드 -- 공장번호」처럼 덧붙인 글이 있어도 코드를 찾는다)."""
+def _keys(part: str, numeric: bool = False, lengths: "set[int] | frozenset[int]" = frozenset()) -> set[str]:
+    """T&C 품목 칸 글자에서 비교 열쇠들(「코드 -- 공장번호」처럼 덧붙인 글이 있어도 코드를 찾는다).
+
+    칸이 엑셀 숫자였으면 앞자리 0 이 빠졌을 수 있어, 찾는 숫자 코드의 길이(lengths)만큼 0 을 채운 열쇠도 더한다.
+    """
     keys = {item_code(part)}
     keys.update(part_key(t) for t in re.split(r"[\s\-]+", part) if t)
+    if numeric and part.isdigit():
+        keys.update(part.zfill(n) for n in lengths if n > len(part))
     return {k for k in keys if k}
+
+
+def zero_warning(pos: list[HistoryPo]) -> str:
+    """품목코드 칸이 숫자인 PO 가 있으면 알림 글(없으면 빈 글자)."""
+    names = list(dict.fromkeys(p.po_no for p in pos if any(line.numeric for line in p.lines)))
+    if not names:
+        return ""
+    return (f"주의: {', '.join(names)} 의 {ZERO_NOTE}. 앞자리 0 을 채워 맞춰 봤습니다. "
+            "T&C 이력 파일의 그 칸을 원본 품목코드와 대조하세요")
 
 
 def find_candidates(pos: list[HistoryPo], needs: dict, registered: set[str]) -> list[HistoryPo]:
@@ -185,17 +222,22 @@ def find_candidates(pos: list[HistoryPo], needs: dict, registered: set[str]) -> 
     열쇠는 고객 품목코드 하나이거나, 공장 품목코드 하나에 이어진 고객 품목코드가 여럿이면 그 묶음(tuple, 하나만 맞으면 됨).
     """
     want = [(tuple(item_code(c) for c in (code if isinstance(code, tuple) else (code,))), qty) for code, qty in needs.items()]
+    lengths = {len(k) for keys, _ in want for k in keys if k.isdigit()}
     hits = []
     for po in pos:
         if po_key(po.po_no) in registered:
             continue
         have: dict[str, Decimal] = {}
         for line in po.lines:
-            for key in _keys(line.part):
+            for key in _keys(line.part, line.numeric, lengths):
                 have[key] = exact(lambda: have.get(key, Decimal(0)) + line.qty)
         if all(any(have.get(key, Decimal(0)) >= qty for key in keys) for keys, qty in want):
             hits.append(po)
-    return sorted(hits, key=lambda p: (p.date or date.min, p.po_no))
+    hits.sort(key=lambda p: (p.date or date.min, p.po_no))
+    note = zero_warning(hits)
+    if note:            # history-find 출력에 함께 보인다(명령 쪽을 고치지 않고 알리려고 여기서 찍는다)
+        print(note)
+    return hits
 
 
 def registered_keys(data: Path) -> set[str]:
@@ -225,6 +267,24 @@ def register_po(data: Path, po_no: str, now: datetime) -> str:
                            "고객 PO PDF 를 PO입력에 넣고 「PO 정리해 줘」로 처리하세요(그때 만들어지는 T&C 묶음은 붙여 넣지 마세요)")
     if po_key(po.po_no) in registered_keys(data) or success_by_po(data, po.po_no):
         raise HistoryError(f"PO번호 {po.po_no} 는 이미 PO누적에 있습니다. 「공장 CI 왔어」를 다시 하면 그 PO 로 만듭니다")
+    try:
+        factory = load_factory(data / FACTORY_FILE)
+    except FactoryError as e:
+        raise HistoryError(str(e)) from None
+    redo = "고객 PO PDF 를 PO입력에 넣고 「PO 정리해 줘」로 처리하세요(그때 만들어지는 T&C 묶음은 이미 이력에 있으니 붙여 넣지 마세요)"
+    parts: list[str] = []
+    zero_notes: list[str] = []
+    for line in po.lines:          # 숫자 칸 품목코드: 공장코드표에 0 을 채운 코드가 하나만 있으면 그 코드로
+        part = line.part
+        if line.numeric and part.isdigit() and factory_for(factory, part) is None:
+            padded = {part.zfill(n) for n in {len(k) for k in factory if k.isdigit()} if n > len(part)}
+            known = [code for code in sorted(padded) if factory_for(factory, code) is not None]
+            if len(known) == 1:
+                zero_notes.append(f"{part} → {known[0]}")
+                part = known[0]
+            else:
+                zero_notes.append(f"{part}(공장코드표에서 찾지 못해 그대로)")
+        parts.append(part)
     items = []
     for line in po.lines:
         try:
@@ -234,10 +294,6 @@ def register_po(data: Path, po_no: str, now: datetime) -> str:
                                "나눠떨어지지 않아 단가를 정할 수 없습니다. 고객 PO PDF 를 PO입력에 넣고 「PO 정리해 줘」로 처리하세요"
                                "(그때 만들어지는 T&C 묶음은 이미 이력에 있으니 붙여 넣지 마세요)") from None
         items.append((line, price))
-    try:
-        factory = load_factory(data / FACTORY_FILE)
-    except FactoryError as e:
-        raise HistoryError(str(e)) from None
     file_print = hashlib.sha256(path.read_bytes()).hexdigest()
     print_ = hashlib.sha256(f"T&C이력|{po_key(po.po_no)}|{file_print}".encode("utf-8")).hexdigest()
     source = f"{SOURCE_PREFIX}{po.po_no}"
@@ -245,19 +301,22 @@ def register_po(data: Path, po_no: str, now: datetime) -> str:
     body = {
         "원본파일": source, "원본지문": print_, "읽기상태": "읽음", "읽지못한이유": "",
         "PO번호": po.po_no, "발주일_원문": po.date.isoformat() if po.date else "", "발주일": po.date.isoformat() if po.date else "",
-        "고객명": po.customer, "통화": "KRW", "숫자표기": "1,234.56",
-        "품목": [{"파트넘버": line.part, "품명": line.desc,
-                 "수량": format(line.qty, "f"), "단가": format(price, "f"), "금액": format(line.amount, "f")} for line, price in items],
-        "PO합계": format(total, "f"), "기타금액": [], "현장": po.site,
+        "고객명": po.customer, "통화": po.currency, "숫자표기": "1,234.56",
+        # 천 단위 콤마를 넣어 적는다(콤마가 없으면 125.625 같은 단가가 천 단위인지 소수인지 애매해 다시 읽지 못한다)
+        "품목": [{"파트넘버": part, "품명": line.desc,
+                 "수량": show_money(line.qty), "단가": show_money(price), "금액": show_money(line.amount)}
+                for part, (line, price) in zip(parts, items)],
+        "PO합계": show_money(total), "기타금액": [], "현장": po.site,
         "메모": f"T&C 이력({path.name} · {po.sheet} {po.row}번째 줄)에서 등록. eOPF {po.eopf}".rstrip(),
         "출처": "T&C이력",
     }
     if not body["발주일_원문"]:
         body["발주일_원문"] = "(T&C 이력에 날짜 없음)"
+    _check_readable(body, items, redo)       # 다시 읽히지 않는 추출 JSON 이면 PO누적에 올리기 전에 멈춘다
     new_rows = []
-    for no, (line, _) in enumerate(items, start=1):
-        found = factory_for(factory, line.part)
-        new_rows.append(LedgerRow(po.po_no, po.customer, po.date, no, line.part, found.factory if found else "",
+    for no, (part, (line, _)) in enumerate(zip(parts, items), start=1):
+        found = factory_for(factory, part)
+        new_rows.append(LedgerRow(po.po_no, po.customer, po.date, no, part, found.factory if found else "",
                                   found.spec if found else "", line.qty, Decimal(0), line.qty, "", "", "", "", OPEN))
     update_ledger(data, now, lambda old: old + new_rows)      # 열려 있으면 여기서 멈춘다(아무것도 쓰지 않음)
     target = work_names(data, print_)[1]
@@ -267,7 +326,24 @@ def register_po(data: Path, po_no: str, now: datetime) -> str:
            "PO번호": po.po_no, "고객명": po.customer, "사유": "T&C 이력에서 등록(T&C 묶음 · 키인 파일 없음)"}
     row.update(context_prints(data, po.customer))
     append_record(data, row)
-    missing = [line.part for line, _ in items if factory_for(factory, line.part) is None]
+    missing = [part for part in parts if factory_for(factory, part) is None]
     tail = f" 공장코드표에 없는 품목: {', '.join(missing)}." if missing else ""
+    if zero_notes:
+        tail += f" {ZERO_NOTE}: {', '.join(zero_notes)}. T&C 이력의 그 칸을 원본 품목코드와 대조하세요."
     return (f"PO번호 {po.po_no}({po.customer}, {po.date or '날짜 없음'}) 를 T&C 이력에서 PO누적에 올렸습니다(품목 {len(items)}줄). "
             f"T&C 묶음 · 키인 파일은 만들지 않았습니다(이미 T&C 이력에 있는 주문). 예전에 출하한 수량은 PO누적에 없습니다.{tail}")
+
+
+def _check_readable(body: dict, items: list, redo: str) -> None:
+    """등록할 추출 JSON 을 CI · DN 이 쓰는 읽기 검사(load_extraction)로 미리 읽어 본다. 못 읽거나 값이 달라지면 HistoryError."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "check.json"
+        path.write_bytes(json.dumps(body, ensure_ascii=False, indent=1).encode("utf-8"))
+        try:
+            ex = load_extraction(path)
+        except ExtractionError as e:
+            raise HistoryError(f"T&C 이력의 PO {body['PO번호']} 를 등록하면 고객 CI · DN 을 만들 때 읽을 수 없어 등록하지 않았습니다"
+                               f"({e}). {redo}") from None
+    got = [] if isinstance(ex, Unreadable) else [(l.qty, l.price, l.amount) for l in ex.lines]
+    if got != [(line.qty, price, line.amount) for line, price in items]:
+        raise HistoryError(f"T&C 이력의 PO {body['PO번호']} 를 등록용으로 옮겨 적은 값이 다시 읽은 값과 달라 등록하지 않았습니다. {redo}")

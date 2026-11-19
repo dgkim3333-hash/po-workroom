@@ -202,7 +202,7 @@ def test_reprocess_backs_up_and_cancels(work):
     assert "PO-1001" in message
     assert "PO_PO-1001.xlsx" not in outputs(data)
     assert len(rows_of(data / "T&C출력" / "누적장부_PO값.xlsx")) == 1
-    assert len(list((data / "백업").iterdir())) == 4   # 장부 둘 + 키인 파일 + PO누적
+    assert len(list((data / "백업").iterdir())) == 5   # 장부 둘 + 키인 파일 + PO누적 + T&C 묶음(최종 고침 C-9)
     assert [p.fingerprint for p in pending(data, NOW.date())] == [fingerprint(pdf)]
     assert latest_by_fingerprint(data)[fingerprint(pdf)]["상태"] == "취소"
 
@@ -585,3 +585,35 @@ def test_missing_po_inbox_gives_a_readable_reason(work):
     shutil.rmtree(data / "PO입력")
     outcome = process_one(repo, js, NOW)
     assert outcome.status == "확인필요" and "PO입력 폴더가 없습니다" in outcome.reasons[0], outcome.reasons
+
+
+# ---- 최종 고침 C-8 · C-9: 다시 처리는 지우기 전에 장부를 모두 확인하고, T&C 묶음은 백업한다 ----
+def test_reprocess_broken_extra_ledger_stops_before_changing_anything(work):
+    from workroom.config import FINGERPRINT_HEADER
+    from workroom.po_ledger import read_ledger
+    repo, data = work
+    pdf, js = put_po(data)
+    process_one(repo, js, NOW)
+    ledger = data / "T&C출력" / "누적장부_PO값.xlsx"
+    wb = openpyxl.load_workbook(ledger)
+    ws = wb.active
+    for cell in ws[1]:
+        if cell.value == FINGERPRINT_HEADER:
+            cell.value = "다른 머리글"
+    wb.save(ledger)
+    message = reprocess(repo, "PO-1001", NOW)
+    assert FINGERPRINT_HEADER in message and "아무것도 바꾸지 않았습니다" in message, message
+    assert len(read_ledger(data)) == 4
+    assert "T&C_PO-1001.xlsx" in outputs(data) and (data / "키인파일출력" / "키인_PO-1001.xlsx").exists()
+    assert latest_by_fingerprint(data)[fingerprint(pdf)]["상태"] == "성공"
+    assert list((data / "백업").iterdir()) == []
+
+
+def test_reprocess_backs_up_the_tc_bundle_before_deleting_it(work):
+    repo, data = work
+    _, js = put_po(data)
+    process_one(repo, js, NOW)
+    before = (data / "T&C출력" / "T&C_PO-1001.xlsx").read_bytes()
+    reprocess(repo, "PO-1001", NOW)
+    copies = [p for p in (data / "백업").iterdir() if p.name.startswith("T&C_PO-1001_")]
+    assert len(copies) == 1 and copies[0].read_bytes() == before

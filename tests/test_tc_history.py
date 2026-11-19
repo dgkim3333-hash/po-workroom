@@ -193,3 +193,69 @@ def test_cli_history_customers_without_file(work, capsys):  # noqa: F811
     repo, data = work
     code, out = run(capsys, "--repo", str(repo), "history-customers")
     assert code == 0 and out.startswith("결과: T&C 이력 파일이 없습니다")
+
+
+# ---- 최종 고침 C-2: 등록한 추출 JSON 이 다시 읽히지 않으면 PO누적에 올리지 않는다 ----
+def _one_po(price_amount, qty, code="VTS-CDU-300", po="ACME-PO-66", head=None):
+    return [head or HEAD, ["", datetime(2026, 5, 2), "ACME", po, "THERMAL", None, code, "", price_amount, 0.03, None, None, qty,
+                           None, None, None, None, None]]
+
+
+def test_register_po_writes_thousand_commas_so_three_decimal_price_is_readable(work):  # noqa: F811
+    _, data = work
+    put_history(data, _one_po(1005, 8))                               # 단가 125.625(점 뒤 3자리)
+    put_codes(data)
+    register_po(data, "ACME-PO-66", NOW)
+    ex = load_po_extraction(data, "ACME-PO-66")
+    assert [(l.qty, l.price, l.amount) for l in ex.lines] == [(Decimal(8), Decimal("125.625"), Decimal(1005))]
+    assert ex.total == Decimal(1005)
+
+
+def test_register_po_refuses_before_ledger_when_extraction_would_be_ambiguous(work):  # noqa: F811
+    _, data = work
+    put_history(data, _one_po(1, 8))                                  # 단가 0.125 · 금액 1 · 합계 1: 콤마가 들어갈 자리가 없다
+    put_codes(data)
+    with pytest.raises(HistoryError, match="PO 정리해 줘") as e:
+        register_po(data, "ACME-PO-66", NOW)
+    assert "애매" in str(e.value)
+    assert not [r for r in read_ledger(data) if r.po_no == "ACME-PO-66"]
+    assert not any(r.get("PO번호") == "ACME-PO-66" for r in latest_by_fingerprint(data).values())
+    assert not list((data / "추출").glob("*.json"))
+
+
+# ---- 최종 고침 C-11: 숫자 칸 품목코드 · 달러 묶음 ----
+def test_numeric_item_code_cell_is_matched_with_leading_zeros_and_warned(work, capsys):  # noqa: F811
+    from workroom.factory_codes import add_codes
+    repo, data = work
+    put_codes(data)
+    add_codes(data / FACTORY_FILE, [("07654321", "ACMEMODEL9-00000009", "")], "시험", NOW, data / "백업")
+    put_history(data, _one_po(30000, 3, code=7654321))                # 엑셀이 07654321 을 숫자 7654321 로 바꿔 둔 칸
+    pos = read_history(latest_history_file(data))
+    assert [p.po_no for p in find_candidates(pos, {("07654321",): Decimal(3)}, set())] == ["ACME-PO-66"]
+    _, js = ci_json(data, "3", code="ACMEMODEL9-00000009")
+    code, out = run(capsys, "--repo", str(repo), "history-find", str(js))
+    assert "후보: ACME-PO-66" in out and "품목코드 칸이 숫자라 앞자리 0 이 빠졌을 수 있음" in out, out
+    message = register_po(data, "ACME-PO-66", NOW)
+    assert [r.part for r in read_ledger(data) if r.po_no == "ACME-PO-66"] == ["07654321"]
+    assert "앞자리 0" in message
+
+
+def test_usd_bundle_in_history_is_read_with_its_own_currency(work):  # noqa: F811
+    _, data = work
+    usd_head = [h.replace("(KRW)", "(USD)") if isinstance(h, str) else h for h in HEAD]
+    rows = history_rows()[:4] + [usd_head] + _one_po(1005, 8, po="ACME-PO-USD")[1:] + [
+        ["", None, None, "TOTAL(USD)", None, None, None, None, 1005, None, None, None, None, None, None, None, None, None],
+        HEAD] + _one_po(9700, 1, po="ACME-PO-KRW")[1:]
+    put_history(data, rows)
+    put_codes(data)
+    pos = {p.po_no: p for p in read_history(latest_history_file(data))}
+    assert (pos["ACME-PO-77"].currency, pos["ACME-PO-USD"].currency, pos["ACME-PO-KRW"].currency) == ("KRW", "USD", "KRW")
+    register_po(data, "ACME-PO-USD", NOW)
+    assert load_po_extraction(data, "ACME-PO-USD").currency == "USD"
+
+
+def test_history_starting_with_usd_bundle_is_found(work):  # noqa: F811
+    _, data = work
+    usd_head = [h.replace("(KRW)", "(USD)") if isinstance(h, str) else h for h in HEAD]
+    put_history(data, _one_po(1005, 8, po="ACME-PO-USD", head=usd_head))
+    assert [(p.po_no, p.currency) for p in read_history(latest_history_file(data))] == [("ACME-PO-USD", "USD")]

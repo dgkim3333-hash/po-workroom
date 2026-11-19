@@ -1,7 +1,7 @@
 """고객표.xlsx: PO 에 적힌 고객 이름 → T&C 에 적는 짧은 이름(약칭), 그리고 CI · DN 에 넣는 영문 상호 · 주소.
 
 첫 시트 1행 머리글에 '약칭' 과 '고객명에 들어가는 글자'. PO 고객명 안에 그 글자가 들어 있으면 그 약칭을 쓴다
-(대소문자 무시, 여러 줄이 맞으면 글자가 긴 쪽). 표가 없거나 맞는 줄이 없으면 PO 의 고객명을 그대로 쓰고 알린다.
+(대소문자 무시, 여러 줄이 맞으면 글자가 긴 쪽). 영문 글자는 낱말 단위로만 맞춘다(TASK 안의 SK, PACMEX 안의 ACME 는 아님). 표가 없거나 맞는 줄이 없으면 PO 의 고객명을 그대로 쓰고 알린다.
 '영문 상호' · '주소 1' · '주소 2' · '확인' 열은 없어도 된다(옛 고객표). 프로그램이 새 고객의 주소를 넣을 때 열을 더한다.
 """
 import io
@@ -82,10 +82,21 @@ def load_customers(path: Path) -> list[tuple[str, str]]:
     return _table(*_read(path))
 
 
+def _contains(name: str, key: str) -> bool:
+    """고객명(name)에 글자(key)가 들어 있나. 둘 다 _norm 한 글자.
+
+    영문(ASCII) 글자는 앞뒤가 영문자 · 숫자에 붙지 않은 낱말로만 맞춘다(2~3자 글자도 낱말 하나와 같아야 한다).
+    한글이 섞인 글자는 들어 있기만 하면 맞는다(여러 줄이 맞으면 short_name 이 긴 쪽을 고른다).
+    """
+    if not key.isascii():
+        return key in name
+    return re.search(r"(?<![a-z0-9])" + re.escape(key) + r"(?![a-z0-9])", name) is not None
+
+
 def short_name(table: list[tuple[str, str]], customer: str) -> str | None:
-    """고객명에 맞는 약칭. 없으면 None."""
+    """고객명에 맞는 약칭. 없으면 None. 여러 줄이 맞으면 글자가 긴 쪽."""
     name = _norm(customer)
-    hits = [(len(key), short) for key, short in table if key in name]
+    hits = [(len(key), short) for key, short in table if _contains(name, key)]
     return max(hits)[1] if hits else None
 
 
@@ -122,10 +133,12 @@ def short_from_english(name: str) -> str:
     return text.upper()
 
 
-def save_address(path: Path, customer: str, name: str, line1: str, line2: str, note: str, new_short: str = "") -> str:
+def save_address(path: Path, customer: str, name: str, line1: str, line2: str, note: str, new_short: str = "",
+                 now: datetime | None = None) -> str:
     """고객표에 주소를 적는다. 그 고객의 줄이 있으면 그 줄에, 없으면 새 줄에. 이미 주소가 있으면 건드리지 않는다. 약칭을 돌려준다.
 
     새 줄의 약칭은 new_short(주면), 아니면 영문 상호에서 만든다. line1 이 비면 약칭 · 고객명만 적는다(영문 상호 · 주소는 비움).
+    고치기 전에 고객표를 같은 폴더의 백업 폴더에 복사해 둔다.
     """
     from workroom.excel_out import is_locked
     path = Path(path)
@@ -177,6 +190,8 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
     ws.cell(row_no, at[NOTE_COLUMN], note or None)
     temp = path.with_name(path.name + ".tmp")
     try:
+        if path.exists():
+            backup_copy(path, path.parent / "백업", now or datetime.now())
         wb.save(temp)
         os.replace(temp, path)
     except OSError as e:

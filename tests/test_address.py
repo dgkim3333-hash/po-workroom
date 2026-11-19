@@ -258,3 +258,49 @@ def test_po_time_address_note_points_to_the_customer_table(work):
     with open(data / CUSTOMER_FILE, "rb"):
         notes = remember_address(data, ex_good(customer="Other Corp", extra=with_address(고객영문주소1="2, Test-ro,")))
     assert len(notes) == 1 and "저장하지 못했습니다" in notes[0] and "CI · DN" not in notes[0], notes
+
+
+# ---- 최종 고침 C-3: 영문 글자는 낱말 단위로 맞춘다(TASK 에 SK, PACMEX 에 ACME 가 걸리지 않게) ----
+@pytest.mark.parametrize("customer, expected", [
+    ("TASK Systems", None), ("PACMEX Ltd", None), ("Skyline Co", None),
+    ("ACME Cooling", "ACME"), ("(주)ACME냉각", "ACME"), ("acme-korea", "ACME"), ("SK Hynix", "SK"), ("sk", "SK"),
+])
+def test_short_name_matches_english_keywords_as_whole_words(customer, expected):
+    table_ = [("acme", "ACME"), ("sk", "SK")]
+    assert short_name(table_, customer) == expected
+
+
+def test_short_name_english_phrase_and_korean_longest_match():
+    assert short_name([("acme cooling", "AC")], "ACME COOLING CO., LTD") == "AC"
+    assert short_name([("acme cooling", "AC")], "ACME COOLINGS") is None
+    korean = [("에이씨엠이", "A"), ("에이씨엠이 냉각", "B")]
+    assert short_name(korean, "(주)에이씨엠이 냉각") == "B" and short_name(korean, "에이씨엠이전자") == "A"
+
+
+def test_find_and_save_address_do_not_borrow_a_shorter_english_name(tmp_path):
+    path = table(tmp_path / CUSTOMER_FILE, [["ACME", "ACME", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", None],
+                                            ["SK", "SK", "SK CORP", "3, Test-ro,", "Ulsan", None]])
+    assert find_address(path, "PACMEX Ltd") is None and find_address(path, "TASK Systems") is None
+    short = save_address(path, "PACMEX Ltd", "PACMEX LTD", "5, Test-ro,", "Daegu", "확인 필요")
+    assert short == "PACMEX" and rows_of(path)[-1][:4] == ["PACMEX", "PACMEX Ltd", "PACMEX LTD", "5, Test-ro,"]
+    assert find_address(path, "PACMEX Ltd").line2 == "Daegu" and find_address(path, "ACME Cooling").line2 == "Seoul"
+
+
+def test_cli_customer_address_uses_whole_words(tmp_path, capsys, monkeypatch):
+    from tests.test_cli import run
+    import workroom.__main__ as cli
+    table(tmp_path / CUSTOMER_FILE, [["SK", "SK", "SK CORP", "3, Test-ro,", "Ulsan", None]])
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    assert run(capsys, "--repo", str(tmp_path), "customer-address", "TASK Systems")[1].strip() == "주소 없음"
+    assert run(capsys, "--repo", str(tmp_path), "customer-address", "SK Hynix")[1].startswith("주소 있음: SK CORP")
+
+
+# ---- 최종 고침 C-4: 고객표를 고치기 전에 백업한다 ----
+def test_save_address_backs_up_the_table_before_writing(tmp_path):
+    path = table(tmp_path / CUSTOMER_FILE, [["OTHER", "Other", "OTHER CORP", "2, Test-ro,", "Busan", None]])
+    before = path.read_bytes()
+    save_address(path, "ACME Cooling", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", "확인 필요", now=NOW)
+    copies = list((tmp_path / "백업").glob("고객표_*.xlsx"))
+    assert [c.name for c in copies] == ["고객표_20261115_160005.xlsx"] and copies[0].read_bytes() == before
+    save_address(path, "ACME Cooling", "X", "9, Other-ro,", "Busan", "확인 필요", now=NOW)    # 바꿀 것이 없으면 백업도 없다
+    assert len(list((tmp_path / "백업").glob("고객표_*.xlsx"))) == 1

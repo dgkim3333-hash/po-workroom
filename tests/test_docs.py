@@ -313,3 +313,9 @@ def test_chrome_guide_has_install_and_test_steps():
 def test_chrome_guide_is_linked_from_readme_and_pc_guide():
     for path in (ROOT / "README.md", ROOT / "pc-setup" / "PC준비_안내.md"):
         assert "크롬확장_설치_안내.md" in path.read_text(encoding="utf-8"), path.name
+
+
+def test_tp_update_skill_always_rereads_the_pdf():   # 최종 고침 C-7: 2번과 3번이 서로 다른 말을 하지 않게
+    _, body = frontmatter(SKILLS / "tp-update" / "SKILL.md")
+    assert "다시 읽지 않고" not in body
+    assert "「아직 쓰지 않음」이어도" in body and "승인TP합계" in body

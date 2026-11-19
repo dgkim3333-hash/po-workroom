@@ -113,3 +113,25 @@ def test_keyin_customer_cell_new_customer_short_name(work):  # noqa: F811
     _, js = put_po(data, **NEW_CUSTOMER)
     assert process_one(repo, js, NOW).status == "성공"
     assert keyin_customer(data) == "BETA COOLING"
+
+
+# ---- 최종 고침 C-5: 영문 상호만 있고 영문 주소가 없어도 약칭은 영문 상호에서 만든다 ----
+def test_english_name_without_english_address_still_makes_the_short_name(work):  # noqa: F811
+    repo, data = work
+    _, js = put_po(data, **{"고객명": "베타냉각", "고객영문명": "BETA COOLING CO., LTD"})
+    outcome = process_one(repo, js, NOW)
+    assert outcome.status == "성공", outcome.reasons
+    assert tc_customer(data) == "BETA COOLING" and ledger_customers(data) == {"BETA COOLING"}
+    assert load_short(data, "베타냉각") == "BETA COOLING"                       # 고객표에도 같은 약칭(주소는 아직 없음)
+    assert find_address(data / CUSTOMER_FILE, "베타냉각") is None
+    assert any("주소" in n and "BETA COOLING" in n for n in outcome.notes)
+
+
+def test_planned_short_ignores_a_hangul_address_but_uses_the_english_name():
+    from tests.helpers import ex_good
+    from workroom.cidn import planned_short
+    ex = ex_good()
+    ex.extra.update({"고객영문명": "BETA COOLING CO., LTD", "고객영문주소1": "서울 시험로 1", "고객영문주소2": ""})
+    assert planned_short(ex) == "BETA COOLING"
+    ex.extra.update({"고객영문명": "베타냉각", "고객영문주소1": ""})
+    assert planned_short(ex) is None

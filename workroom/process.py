@@ -12,8 +12,8 @@ from workroom.config import KEYIN_OUT, PO_IN, TC_OUT, ConfigError, Settings, dat
 from workroom.customers import CUSTOMER_FILE, CustomerError, load_customers, short_name
 from workroom.factory_codes import FACTORY_FILE, FactoryError, load_factory
 from workroom.excel_out import (
-    LedgerError, append_ledger, check_ledger, file1_rows, file2_rows, headers, is_locked, ledger_markup_rows, ledger_po_rows,
-    money_headers, remove_ledger_rows, write_table,
+    LedgerError, append_ledger, check_ledger, check_removable, file1_rows, file2_rows, headers, is_locked, ledger_markup_rows,
+    ledger_po_rows, money_headers, remove_ledger_rows, write_table,
 )
 from workroom.extraction import FREIGHT_KEY, SHORT_KEY, SITE_KEY, ExtractionError, Unreadable, load_extraction
 from workroom.juso import has_hangul
@@ -321,6 +321,11 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
     locked = [p.name for p in watch if is_locked(p)]
     if locked:
         return f"열려 있는 파일이 있어 다시 처리를 준비하지 못했습니다: {', '.join(locked)}. 닫고 다시 말해 주세요"
+    for ledger, sheet in ((ledger_po, settings.ledger_po.sheet), (ledger_markup, settings.ledger_markup.sheet)):
+        try:       # PO누적 줄을 빼기 전에, 뒤에서 줄을 지울 장부(파일 1 · 2 쪽)를 지울 수 있는지 먼저 본다
+            check_removable(ledger, sheet)
+        except LedgerError as e:
+            return f"{e}. 아무것도 바꾸지 않았습니다"
     accum_removed = 0
     if accum.exists():
         def drop(rows):
@@ -339,6 +344,9 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
     removed += remove_ledger_rows(ledger_markup, settings.ledger_markup.sheet, print_)
     if keyin_file.exists():
         backup_copy(keyin_file, data / "백업", now)
+    for path in with_old_copy(tc_file, data):    # T&C 묶음은 eOPF · OSC · SALES 를 채웠을 수 있어 지우기 전에 백업한다
+        if path.exists():
+            backup_copy(path, data / "백업", now)
     for path in results + [keyin_file]:
         path.unlink(missing_ok=True)
     cancel = {print_: row}

@@ -305,3 +305,22 @@ def test_fill_operations_cleans_template_leftovers_for_the_customer():
     ops2 = fill_operations(plan, "PO-1001", None)
     sets2 = {(o["sheet"], o["addr"]): o["value"] for o in ops2 if o["op"] == "set"}
     assert sets2[("Customer PO", "E2")] == "(주소 확인 필요)" and sets2[("Customer PO", "E3")] == "" and sets2[("Customer PO", "E4")] == ""
+
+
+# ---- 최종 고침 C-12: --qty 품목코드는 같은 품목 규칙(item_code)으로 맞춘다 ----
+def test_build_plan_qty_code_matches_the_same_item_written_differently():
+    ex = ex_good(lines=[Line(1, "ACMEMOD-01234567", "Coolant unit", D("10"), D("100"), D("1000")),
+                        Line(2, "VTS-MFD-12", "Manifold", D("4"), D("50"), D("200"))])
+    plan = build_plan(ex, {"acmemod-01234567": D("3")}, {"01234567": D("6")}, VAT)
+    assert [(l.part, l.qty, l.amount) for l in plan.lines] == [("ACMEMOD-01234567", D("6"), D("600"))]
+    with pytest.raises(CidnError, match="남은 수량"):                  # 이미 출하한 3 을 같은 품목으로 센다
+        build_plan(ex, {"acmemod-01234567": D("3")}, {"01234567": D("8")}, VAT)
+    with pytest.raises(CidnError, match="없습니다"):
+        build_plan(ex, {}, {"07654321": D("1")}, VAT)
+
+
+def test_build_plan_qty_code_matching_two_lines_is_refused():
+    ex = ex_good(lines=[Line(1, "ACMEMOD-01234567", "A", D("1"), D("1"), D("1")),
+                        Line(2, "OTHERMOD-01234567", "B", D("1"), D("1"), D("1"))])
+    with pytest.raises(CidnError, match="두 줄"):
+        build_plan(ex, {}, {"01234567": D("1")}, VAT)
