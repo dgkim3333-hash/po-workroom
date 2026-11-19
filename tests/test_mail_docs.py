@@ -82,3 +82,8 @@ def test_mail_issue_temp_note_and_related():
     assert "안에는 쓰지 않는다" in text
     assert "`메일\이슈` (없으면" not in text
     assert "M 이 N 보다" in text and "내주소설정" in text and "읽지못함" in text
+
+
+def test_mail_issue_mentions_header_problems():
+    text = _skill("mail-issue")
+    assert "머리글 문제" in text and "우리 차례" in text.split("머리글 문제", 1)[1].split("\n", 1)[0]

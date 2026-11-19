@@ -397,3 +397,23 @@ def test_my_mail_to_another_party_is_not_a_reply():
 def test_no_my_address_message_points_to_saying_it():
     w = waiting([meta("m1", "2026-11-20T09:00:00+09:00", "b@beta.example")], MailSettings(), date(2026, 11, 20))
     assert w["우리차례"] == "내 주소 설정 없음(「내 메일 주소는 ○○ 야」라고 알려 주세요)"
+
+
+# ---- 검증2 고침 G2: 머리글을 일부만 읽은 메일은 mail-show 머리에 알린다 ----
+
+def test_cli_mail_show_prints_header_problems(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    from workroom.mail.settings import ensure_mail_folders
+    ensure_mail_folders(tmp_path)
+    base = dict(sent=datetime(2026, 11, 18, 9, 0, tzinfo=KST), sender_name="Buyer", sender_addr="b@beta.example",
+                to=[], cc=[], subject="PO 문의", body="본문", conversation="c", source="a.eml")
+    bad, _ = store_mail(tmp_path, Mail(message_id="<bad@x>", header_problems=["To: 해석하지 못해 날 글자로 읽음 (IndexError)"],
+                                       **base), NOW)
+    good, _ = store_mail(tmp_path, Mail(message_id="<good@x>", **base), NOW)
+    assert cli.main(["mail-show", bad, good]) == 0
+    out = capsys.readouterr().out
+    bad_part = out.split(f"### {bad}", 1)[1].split("----- 본문 시작 -----", 1)[0]
+    good_part = out.split(f"### {good}", 1)[1].split("----- 본문 시작 -----", 1)[0]
+    assert "머리글 문제: To: 해석하지 못해 날 글자로 읽음 (IndexError)" in bad_part
+    assert "우리 차례" in bad_part.split("머리글 문제:", 1)[1]
+    assert "머리글 문제" not in good_part

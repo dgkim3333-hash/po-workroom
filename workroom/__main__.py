@@ -766,6 +766,10 @@ def _run(args) -> int:
             print(f"받는 사람: {', '.join(m.get('받는사람', []))}")
             print(f"참조: {', '.join(m.get('참조', []))}")
             print(f"제목: {m.get('제목', '')}")
+            problems = m.get("머리글문제")
+            if problems:   # 해석하지 못해 날 글자로 읽은 머리글: 보낸 사람 · 받는 사람 · 참조가 빠졌거나 틀릴 수 있다
+                print("머리글 문제: " + " · ".join(str(p) for p in problems)
+                      + " — 보낸 사람 · 받는 사람 · 참조가 빠졌거나 틀릴 수 있어 이 메일로 우리 차례를 단정하지 마세요")
             body = bodies[m["메일ID"]]
             if not args.full:
                 body, _ = fold_quoted(body, m["메일ID"])
