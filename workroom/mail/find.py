@@ -1,6 +1,7 @@
 """보관함에서 조건으로 메일 찾기. 항목끼리는 AND, 한 항목 안의 여러 값은 OR, 대소문자 무시."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -57,6 +58,11 @@ def _searchable(meta: dict, body: str) -> str:
     return _low(" ".join([meta.get("제목", ""), body, names]))
 
 
+def _domain_hit(q: str, domain: str) -> bool:
+    """도메인을 . 와 - 로 쪼갠 낱말이 q 와 같거나 q 로 시작하는가."""
+    return any(t == q or t.startswith(q) for t in re.split(r"[.\-]", domain) if t)
+
+
 def _company_hit(q: str, meta: dict, settings: MailSettings, customer_names: dict[str, str]) -> bool:
     sender = meta.get("보낸사람", {})
     domain, name = _domain(sender.get("주소", "")), _low(sender.get("이름", ""))
@@ -68,30 +74,27 @@ def _company_hit(q: str, meta: dict, settings: MailSettings, customer_names: dic
         if q in _low(comp):
             if any(domain == _low(d) or domain.endswith("." + _low(d)) for d in domains):
                 return True
+    if len(q) < 3:  # 짧은 이름은 오탐이 많아 설정의 회사 짝만 쓴다
+        return False
     # ② 보낸 주소 도메인에 회사 이름 ③ 표시 이름
-    if q in domain or q in name:
+    if _domain_hit(q, domain) or q in name:
         return True
     # ④ 고객표 약칭 ↔ 영문 상호
     for short, eng in customer_names.items():
         s, e = _low(short), _low(eng)
-        if q in s or (e and q in e):
-            if s and (s in domain or s in name):
-                return True
-            if e and (e in name or e in domain):
+        if not (q in s or (e and q in e)):
+            continue
+        for key in (s, e):
+            if len(key) >= 3 and (_domain_hit(key, domain) or key in name):
                 return True
     return False
 
 
-def match(meta: dict, body: str, c: Criteria, settings: MailSettings,
+def match(meta: dict, body, c: Criteria, settings: MailSettings,
           customer_names: dict[str, str]) -> bool:
+    """body 는 글자 또는 글자를 돌려주는 함수(본문은 다른 조건이 맞은 뒤에만 읽는다)."""
     if not _in_range(meta, c):
         return False
-    if c.po or c.words:
-        text = _searchable(meta, body)
-        if c.po and not any(_low(p) in text for p in c.po if p):
-            return False
-        if c.words and not any(_low(w) in text for w in c.words if w):
-            return False
     if c.sender:
         s = meta.get("보낸사람", {})
         hay = _low(s.get("이름", "")) + " " + _low(s.get("주소", ""))
@@ -99,6 +102,12 @@ def match(meta: dict, body: str, c: Criteria, settings: MailSettings,
             return False
     if c.company and not any(_company_hit(q, meta, settings, customer_names) for q in c.company):
         return False
+    if c.po or c.words:
+        text = _searchable(meta, body() if callable(body) else body)
+        if c.po and not any(_low(p) in text for p in c.po if p):
+            return False
+        if c.words and not any(_low(w) in text for w in c.words if w):
+            return False
     return True
 
 
@@ -117,7 +126,7 @@ def find_in_store(data: Path, c: Criteria) -> tuple[list[str], int]:
     settings = load_mail_settings(data)
     names = _customer_names(data) if c.company else {}
     hits = [m for m in all_meta(data)
-            if match(m, _body(data, m["메일ID"]) if (c.po or c.words) else "", c, settings, names)]
+            if match(m, lambda m=m: _body(data, m["메일ID"]), c, settings, names)]
     hits.sort(key=lambda m: (m.get("보낸시각", ""), m["메일ID"]), reverse=True)
     return [m["메일ID"] for m in hits[:max(c.limit, 0)]], len(hits)
 

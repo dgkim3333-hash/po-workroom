@@ -94,3 +94,40 @@ def test_cli_mail_find_output(tmp_path, capsys, monkeypatch):
     assert data["메일"] == [a] and data["조건"]["since"] == "2026-11-01"
     assert cli.main(["mail-find", "--po", "NONE"]) == 0
     assert capsys.readouterr().out.splitlines()[0] == "결과: 찾은 메일이 없습니다"
+
+
+def test_short_company_query_only_uses_settings_pairing(tmp_path):
+    put(tmp_path, 1, sender_addr="x@lab.example", sender_name="Lab")
+    put(tmp_path, 2, sender_addr="x@cable.co", sender_name="Cable")
+    assert find_in_store(tmp_path, Criteria(company=["AB"])) == ([], 0)
+    add_company(tmp_path, "AB", "lab.example")
+    ids, total = find_in_store(tmp_path, Criteria(company=["AB"]))
+    assert total == 1
+
+
+def test_company_domain_token_and_display_name(tmp_path):
+    a = put(tmp_path, 1, sender_addr="x@mail.acme.example", sender_name="홍")
+    b = put(tmp_path, 2, sender_addr="x@other.example", sender_name="ACME Purchasing")
+    put(tmp_path, 3, sender_addr="x@notacme.example", sender_name="Z")
+    ids, _ = find_in_store(tmp_path, Criteria(company=["acme"]))
+    assert set(ids) == {a, b}
+
+
+def test_body_is_read_only_after_cheap_filters(tmp_path):
+    from workroom.mail.find import match
+    from workroom.mail.store import load_meta
+    mid = put(tmp_path, 1, sender_addr="x@beta.example", sender_name="B")
+    called = []
+    c = Criteria(po=["1"], company=["acme"])
+    ok = match(load_meta(tmp_path, mid), lambda: called.append(1) or "1",
+               c, load_mail_settings(tmp_path), {})
+    assert ok is False and called == []
+
+
+def test_cli_mail_find_lists_guessed_ids(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    a = put(tmp_path, 1, sent_is_guess=True)
+    b = put(tmp_path, 2)
+    assert cli.main(["mail-find"]) == 0
+    data = json.loads(capsys.readouterr().out.strip().splitlines()[1])
+    assert data["추정"] == [a] and b in data["메일"]

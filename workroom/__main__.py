@@ -548,8 +548,10 @@ def _run(args) -> int:
         echo = {"po": crit.po, "word": crit.words, "from": crit.sender, "company": crit.company,
                 "since": since.isoformat() if since else None,
                 "until": until.isoformat() if until else None, "limit": crit.limit}
-        print(json.dumps({"조건": echo, "메일": ids, "관련": related(data, ids, crit.po) if ids else []},
-                         ensure_ascii=False))
+        from workroom.mail.store import load_meta
+        guessed = [i for i in ids if load_meta(data, i).get("보낸시각추정")]
+        print(json.dumps({"조건": echo, "메일": ids, "추정": guessed,
+                          "관련": related(data, ids, crit.po) if ids else []}, ensure_ascii=False))
         return 0
     if args.command in ("site-method", "site-method-record", "site-wait"):
         from workroom import site_method as sm
