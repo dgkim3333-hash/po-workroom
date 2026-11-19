@@ -132,7 +132,7 @@ def _mail_text(path: Path) -> tuple[str, str]:
     m = read_mail_file(path)
     head = (f"보낸 사람: {m.sender_name} <{m.sender_addr}>\n받는 사람: {', '.join(m.to)}\n"
             f"제목: {m.subject}\n날짜: {to_kst(m.sent):%Y-%m-%d %H:%M}\n")
-    return head + "\n" + m.body, "읽음"
+    return _cap(head + "\n" + m.body)
 
 
 def attachment_text(path: Path, max_cells: int = 2000) -> tuple[str, str]:
@@ -261,5 +261,10 @@ def waiting(metas: list[dict], settings: MailSettings, today: date) -> dict:
     elif not sent:
         res["우리차례"] = "회신 여부 모름(보낸 메일 없음)"
     else:
-        res["우리차례"] = not any(when(m) > when(last) for m in sent)
+        if any(when(m) != _LAST and when(m) > when(last) for m in sent):
+            res["우리차례"] = False
+        elif any(when(m) == _LAST for m in sent):
+            res["우리차례"] = "판단 불가: 보낸 시각 모름"  # 시각 모르는 내 메일이 답일 수 있다
+        else:
+            res["우리차례"] = True
     return res

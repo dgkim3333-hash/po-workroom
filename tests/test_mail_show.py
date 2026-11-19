@@ -206,3 +206,20 @@ def test_guessed_or_broken_time_is_flagged_not_fact():
 def test_no_outside_mail_is_a_string():
     metas = [meta("m1", "2026-11-20T09:00:00+09:00", "me@acme.example")]
     assert waiting(metas, settings(), date(2026, 11, 21))["우리차례"] == "바깥 메일 없음"
+
+
+def test_nested_mail_body_capped(tmp_path):
+    p = tmp_path / "n.eml"
+    p.write_bytes(b"From: a@acme.example\r\nTo: b@beta.example\r\nSubject: inner\r\n"
+                  b"Date: Mon, 10 Nov 2026 09:00:00 +0900\r\n\r\n" + b"x" * 25000 + b"\r\n")
+    text, status = attachment_text(p)
+    assert status == "잘림" and len(text) == 20000
+
+
+def test_my_mail_with_unknown_time_does_not_decide_turn():
+    a = meta("m1", "2026-11-20T09:00:00+09:00", "b@beta.example")
+    mine = meta("m2", "", "me@acme.example")
+    w = waiting([a, mine], settings(), date(2026, 11, 21))
+    assert w["우리차례"] == "판단 불가: 보낸 시각 모름" and w["기다린날"] == 1
+    mine2 = meta("m3", "2026-11-21T09:00:00+09:00", "me@acme.example")
+    assert waiting([a, mine, mine2], settings(), date(2026, 11, 22))["우리차례"] is False
