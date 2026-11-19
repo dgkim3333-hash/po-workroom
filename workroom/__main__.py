@@ -669,13 +669,13 @@ def _run(args) -> int:
         if similar is not None and not similar.line1:    # 주소 없는 「비슷한 이름」 줄도 그냥 「주소 없음」이라 하지 않는다(E3 남은 것)
             print(f"비슷한 이름: 약칭 {similar.short}" + (f" · 영문 상호 {similar.name}" if similar.name else "")
                   + f"(주소 없음) — 고객표의 글자 '{similar.keyword}'에 일부만 맞습니다(다른 회사일 수 있음). "
-                  f"같은 회사면 customer-link {similar.short} \"{args.customer}\", 아니면 새 고객(영어 이름을 정해 고객영문약칭 칸에)")
+                  f"같은 회사면 customer-link \"{similar.short}\" \"{args.customer}\", 아니면 새 고객(영어 이름을 정해 고객영문약칭 칸에)")
             return 0
         found = find_address(data / CUSTOMER_FILE, args.customer)
         if found is not None and found.similar:     # 짧은 글자에만 맞은 다른 회사일 수 있다 — 쓰기 전에 사용자에게 확인
             print("비슷한 이름: " + " / ".join(part for part in (found.name, found.line1, found.line2) if part)
                   + f" — 고객표의 글자 '{found.keyword}'(약칭 {found.short})에 일부만 맞습니다. 같은 회사인지 사용자에게 확인하세요. "
-                  f"같은 회사면 customer-link {found.short} \"{args.customer}\", 다른 회사면 새 고객(영어 이름을 정해 고객영문약칭 칸에)")
+                  f"같은 회사면 customer-link \"{found.short}\" \"{args.customer}\", 다른 회사면 새 고객(영어 이름을 정해 고객영문약칭 칸에)")
             return 0
         if found is not None:
             print("주소 있음: " + " / ".join(part for part in (found.name, found.line1, found.line2) if part))

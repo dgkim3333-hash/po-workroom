@@ -465,7 +465,7 @@ def round_stem(file_name: str, po_no: str, round_no: int) -> str:
 
 
 def _unfinished_plan(data: Path, ex: Extraction, shipped: dict[str, Decimal], last: int,
-                     quantities: "dict[str, Decimal] | None", vat: Decimal) -> "CidnPlan | None":
+                     quantities: "dict[str, Decimal] | None", vat: Decimal, now: datetime) -> "CidnPlan | None":
     """사용자가 같은 cidn 을 다시 말했을 때: 마지막 회차가 출하기록에는 있는데 PO누적에는 아직 안 들어갔고(앞 실행이 중간에 꺼짐)
     그 회차의 품목 · 수량이 이번에 만들려는 것과 같으면 그 회차의 계획. 아니면 None(새 회차를 만든다).
 
@@ -500,7 +500,7 @@ def _unfinished_plan(data: Path, ex: Extraction, shipped: dict[str, Decimal], la
         raise CidnError(unsure_round_text(ex.po_no, last))
     if state == SAME:
         try:
-            resync_po(data, datetime.now(), ex.po_no)    # 끝난 회차다. 낡은 PO누적만 출하기록대로 맞추고 이번 요청은 새 회차로
+            resync_po(data, now, ex.po_no)    # 끝난 회차다. 낡은 PO누적만 출하기록대로 맞추고 이번 요청은 새 회차로
         except Exception:
             pass                                         # 새 회차를 만든 뒤 다시 맞춘다(실패하면 그때 알린다)
     return None
@@ -525,7 +525,7 @@ def round_lines_in_file(xlsx: Path) -> "dict[str, Decimal] | None":
             part, qty = row[0], row[5]
             if part in (None, ""):
                 break
-            key = part_key(str(part))
+            key = part_key(part)
             found[key] = exact(lambda: found.get(key, Decimal(0)) + Decimal(str(qty)))
         return found
     except Exception:
@@ -558,6 +558,13 @@ def half_round_text(po_no: str, round_no: int, tail: str = _TAIL) -> str:
     """서류는 만들었는데 출하기록에는 그 회차의 일부 품목만 남은 회차(기록하다 꺼짐) 안내. 남은 품목만 다시 내면 서류와 이중이 된다."""
     return (f"PO {po_no} 의 {round_no}회차는 서류와 기록이 맞지 않습니다(CI · DN 을 만든 뒤 출하기록에 일부 품목만 남고 멈춤). "
             f"새로 만들지 않았습니다. 「PO {po_no} CI DN 취소해 줘」(cidn-cancel {po_no})로 이 회차를 지운 뒤, {tail}")
+
+
+def unreadable_round_text(po_no: str, round_no: int, xlsx: Path) -> str:
+    """factory-apply: 공장 서류로 만든 회차의 기록이 이번 계획의 일부뿐인데 그 회차 CI 파일을 읽지 못할 때(PO누적과는 상관없다)."""
+    return (f"PO {po_no} 의 {round_no}회차 CI 파일({xlsx})을 읽지 못해, 그 회차가 끝까지 만들어졌는지 알 수 없습니다. "
+            f"파일이 지워졌거나 열 수 없으면 「PO {po_no} CI DN 취소해 줘」(cidn-cancel {po_no})로 그 회차를 지운 뒤 "
+            "이 공장 서류를 다시 넣어 주세요")
 
 
 def unsure_round_text(po_no: str, round_no: int, tail: str = _TAIL) -> str:
@@ -625,7 +632,7 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
 
     shipped, rounds = shipped_so_far(data, po_no)
     if sync_ledger and rounds:                          # 같은 말을 다시 했는데 앞 실행이 중간에 꺼졌으면 새로 만들지 않고 마무리
-        again = _unfinished_plan(data, ex, shipped, rounds, quantities, settings.cidn.vat)
+        again = _unfinished_plan(data, ex, shipped, rounds, quantities, settings.cidn.vat, now)
         if again is not None:
             return _finish_round(data, now, ex, again, rounds, settings.cidn.file_name)
     plan = build_plan(ex, shipped, quantities, settings.cidn.vat)

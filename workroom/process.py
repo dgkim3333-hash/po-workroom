@@ -346,7 +346,7 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
         if planned_short(ex):
             known = None         # 사용자가 정한 영어 이름(고객영문약칭 · 고객영문명)으로 새 고객
         else:
-            reasons.append(similar_note(ex.customer, similar) + ". T&C · 키인 파일 · PO누적은 만들지 않았습니다")
+            reasons.append(similar_note(ex.customer, similar, stopped=True) + ". T&C · 키인 파일 · PO누적은 만들지 않았습니다")
     short = known or planned_short(ex) or (ex.customer.strip() if not has_hangul(ex.customer) else None)
     if short is None:     # 공장 · 회사 시스템은 영어만 쓰므로 한글 고객 이름으로 만들지 않는다(설계 24.14)
         reasons.append(f"T&C · 키인 파일 · {ACCUM_FILE} 에 넣을 고객 영어 이름이 없습니다('{ex.customer}'). 공장 · 회사 시스템은 영어만 "
@@ -359,7 +359,7 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
         owner = short_owner(data / CUSTOMER_FILE, short, " ".join(ex.extra.get("고객영문명", "").split()))
         if owner is not None:
             reasons.append(f"약칭 {short} 이 다른 회사({owner})에 이미 있습니다. 새 고객이면 고객영문약칭 으로 다른 약칭을 정해 다시 "
-                           "실행하세요. T&C · 키인 파일 · PO누적 · 고객표는 만들거나 고치지 않았습니다. " + link_hint(short, ex.customer, owner))
+                           "실행하세요. T&C · 키인 파일 · PO누적 · 고객표는 만들거나 고치지 않았습니다. " + link_hint(short, ex.customer, owner, stopped=True))
     if reasons:
         return _finish(data, now, Outcome(CHECK, ex.po_no, reasons, result.zero_parts), ex.source, ex.fingerprint, ex.customer)
 

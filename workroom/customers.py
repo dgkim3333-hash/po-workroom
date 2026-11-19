@@ -34,11 +34,15 @@ class CustomerError(Exception):
     """고객표를 쓸 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
 
 
-def link_hint(short: str, customer: str, other: str = "") -> str:
-    """다른 회사일 수 있다는 알림 끝에 붙이는 길 안내(검증2 E4). customer-link 의 인자는 <약칭> <고객명>."""
+def link_hint(short: str, customer: str, other: str = "", stopped: bool = False) -> str:
+    """다른 회사일 수 있다는 알림 끝에 붙이는 길 안내(검증2 E4). customer-link 의 인자는 <약칭> <고객명>(둘 다 따옴표로 감쌈).
+
+    stopped: PO 정리를 멈춘 경우(결과를 만들지 않음) — 「새 고객으로 둡니다」 대신 영어 약칭을 정해 다시 정리하라고 한다.
+    """
     who = customer or "<고객명>"
-    return (f"같은 회사면 「{who} 는 {other or short} 와 같은 회사야」(customer-link {short} \"{who}\"), "
-            "아니면 새 고객으로 둡니다")
+    other_way = ("아니면 이 회사의 영어 약칭을 새로 정해(추출 JSON 의 고객영문약칭) 다시 정리합니다" if stopped
+                 else "아니면 새 고객으로 둡니다")
+    return f"같은 회사면 「{who} 는 {other or short} 와 같은 회사야」(customer-link \"{short}\" \"{who}\"), {other_way}"
 
 
 class ShortTaken(CustomerError):
@@ -220,11 +224,11 @@ def similar_name(path: Path, customer: str, english: str = "") -> Address | None
                    _cell(with_line, at[NOTE_COLUMN]), True, keyword)
 
 
-def similar_note(customer: str, found: Address) -> str:
+def similar_note(customer: str, found: Address, stopped: bool = False) -> str:
     """「비슷한 이름」 알림. 같은 회사면 잇고, 다른 회사면 영어 약칭을 정하게 한다."""
     return (f"고객 이름 '{customer}' 이 고객표의 글자 '{found.keyword}'(약칭 {found.short} · 영문 상호 {found.name or '없음'})에 일부만 맞습니다. "
             f"다른 회사일 수 있어 그 약칭 · 주소를 쓰지 않았습니다(새 고객이면 추출 JSON 의 고객영문약칭 칸에 이 회사의 영어 이름을 "
-            f"적어 다시 실행). " + link_hint(found.short, customer, found.name))
+            f"적어 다시 실행). " + link_hint(found.short, customer, found.name, stopped))
 
 
 def short_owner(path: Path, short: str, name: str) -> str | None:

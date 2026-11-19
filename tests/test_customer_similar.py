@@ -214,7 +214,7 @@ def test_short_taken_and_similar_notes_end_with_the_link_hint(work):
     from workroom.customers import ShortTaken
     repo, data = work
     e = ShortTaken("ACME", "ACME COOLING CO., LTD", "ACME Labs Inc.")
-    assert "「ACME Labs Inc. 는 ACME COOLING CO., LTD 와 같은 회사야」(customer-link ACME \"ACME Labs Inc.\")" in str(e), str(e)
+    assert "「ACME Labs Inc. 는 ACME COOLING CO., LTD 와 같은 회사야」(customer-link \"ACME\" \"ACME Labs Inc.\")" in str(e), str(e)
     assert str(e).endswith("아니면 새 고객으로 둡니다")
     notes = remember_address(data, ex_good(customer="ACME Labs Inc.", extra={"고객영문약칭": "ACME"}))
     assert any(HINT in n and "아니면 새 고객으로 둡니다" in n for n in notes), notes

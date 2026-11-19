@@ -764,8 +764,12 @@ def test_factory_half_round_guidance_is_cancel(tmp_path, capsys, monkeypatch):
                         "수량": "5", "파일": "CIDN_PO-1001.xlsx", "공장서류": pdf_print}])
     for suffix in (".xlsx", ".pdf"):
         (data / "CIDN출력" / f"CIDN_PO-1001{suffix}").write_bytes(b"x")
-    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))      # 파일을 읽을 수 없으면 솔직하게 둘 다 안내
-    assert out.splitlines()[0] == "결과: 확인필요" and "ledger-sync" in out and "CI DN 취소해 줘" in out, out
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))      # 파일을 읽을 수 없으면 취소 뒤 다시 넣기(J-I1)
+    assert out.splitlines()[0] == "결과: 확인필요" and "CI 파일" in out and "읽지 못해" in out and "CI DN 취소해 줘" in out, out
+    assert "ledger-sync" not in out and "아직 들어가지 않았는데" not in out, out
+    code, sync = run(capsys, "--repo", str(repo), "ledger-sync", "PO-1001")        # ledger-sync 로는 풀리지 않는다 — 안내에서 뺐다
+    code, again = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    assert again.splitlines()[0] == "결과: 확인필요" and "CI DN 취소해 줘" in again and "ledger-sync" not in again, again
     _round_xlsx(data / "CIDN출력" / "CIDN_PO-1001.xlsx", [("VTS-CDU-300", 5), ("VTS-MFD-12", 2)])
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
     assert out.splitlines()[0] == "결과: 확인필요" and "서류와 기록이 맞지 않습니다" in out and "CI DN 취소해 줘" in out, out
@@ -854,3 +858,75 @@ def test_half_round_with_unreadable_file_gives_both_ways(tmp_path, capsys, monke
     code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1", "VTS-QD-DN25=2")
     assert code == 1 and "ledger-sync PO-1001" in out and "CI DN 취소해 줘" in out and "전체" in out, out
     assert rounds_of(data, "PO-1001") == ["1", "2"]
+
+
+# ==== 고침 J(최종 검토) ====
+from tests.test_customer_similar import work  # noqa: E402,F401  (비슷한 이름 고객표가 깔린 데이터 폴더)
+
+
+def _link_args(text):
+    """안내 글의 customer-link 명령 부분을 셸처럼 나눈 인자들(customer-link 뒤)."""
+    import re
+    import shlex
+    found = re.search(r"customer-link (.+?)(?:\)|,|$)", text)
+    assert found, text
+    return shlex.split(found.group(1))
+
+
+def test_link_hint_quotes_a_two_word_short():
+    from workroom.customers import link_hint
+    assert _link_args(link_hint("ACME COOLING", "ACME Labs Inc.")) == ["ACME COOLING", "ACME Labs Inc."]
+
+
+def test_cli_customer_address_two_word_short_command_has_two_args(tmp_path, capsys, monkeypatch):
+    import workroom.__main__ as cli
+    from tests.test_customer_similar import table
+    from workroom.customers import CUSTOMER_FILE
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    table(tmp_path / CUSTOMER_FILE, [["ACME COOLING", "ACME", "ACME COOLING CO., LTD", None, None, None]])
+    code, out = run(capsys, "--repo", str(tmp_path), "customer-address", "ACME Labs Inc.")
+    assert out.startswith("비슷한 이름") and _link_args(out) == ["ACME COOLING", "ACME Labs Inc."], out
+    table(tmp_path / CUSTOMER_FILE, [["ACME COOLING", "ACME", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", None]])
+    code, out = run(capsys, "--repo", str(tmp_path), "customer-address", "ACME Labs Inc.")
+    assert out.startswith("비슷한 이름") and _link_args(out) == ["ACME COOLING", "ACME Labs Inc."], out
+
+
+def test_process_stopped_on_similar_name_does_not_say_keep_as_new_customer(work):
+    repo, data = work
+    _, js = put_po(data, 고객명="ACME Labs Inc.")
+    outcome = process_one(repo, js, NOW)
+    text = " ".join(outcome.reasons)
+    assert outcome.status == "확인필요" and "새 고객으로 둡니다" not in text, text
+    assert "영어 약칭을 새로 정해" in text and "다시 정리합니다" in text, text
+
+
+def _waiting_setup(tmp_path, state, **over):
+    from workroom.tp import record
+    repo, data = _tp_base(tmp_path)
+    pdf, _ = put_tp(data, **over)
+    record(data, NOW, pdf.name, fingerprint(pdf), state, "", "시험")
+    rows = [r for r in read_ledger(data) if r.po_no == "PO-1001"]
+    return data, rows
+
+
+def test_expired_only_tp_does_not_say_tp_record_is_locked(tmp_path, monkeypatch):
+    from workroom.tp import EXPIRED, use_waiting_tp
+    data, rows = _waiting_setup(tmp_path, EXPIRED, 유효기간="2026-11-01")
+    monkeypatch.setattr("workroom.tp.is_locked", lambda p: Path(p).name == TP_RECORD)
+    use, notes = use_waiting_tp(data, rows, NOW.date())
+    assert use is None and not any("열려" in n for n in notes) and any("유효기간" in n for n in notes), notes
+
+
+def test_waiting_tp_lock_is_still_reported_when_a_tp_would_go_in(tmp_path, monkeypatch):
+    from workroom.tp import WAIT, use_waiting_tp
+    data, rows = _waiting_setup(tmp_path, WAIT)
+    monkeypatch.setattr("workroom.tp.is_locked", lambda p: Path(p).name == TP_RECORD)
+    use, notes = use_waiting_tp(data, rows, NOW.date())
+    assert use is None and any("열려" in n for n in notes), notes
+
+
+def test_check_state_tp_matching_this_po_is_reported(tmp_path):
+    from workroom.tp import CHECK, use_waiting_tp
+    data, rows = _waiting_setup(tmp_path, CHECK)
+    use, notes = use_waiting_tp(data, rows, NOW.date())
+    assert use is None and any("Q000001(확인필요)" in n and "새 TP 왔어" in n for n in notes), notes

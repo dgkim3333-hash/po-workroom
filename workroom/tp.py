@@ -320,11 +320,8 @@ def use_waiting_tp(data: Path, new_rows: list[LedgerRow], today: date) -> tuple[
     유효기간이 지난 TP 가 이 PO 에 맞으면(이미 tp-pending 에서 알렸어도) 한 줄 알린다.
     """
     latest = latest_tp(data)
-    if not any(row.get("상태") == WAIT for row in latest.values()) and \
-            not any(row.get("상태") == EXPIRED for row in latest.values()):
+    if not any(row.get("상태") in (WAIT, EXPIRED, CHECK) for row in latest.values()):
         return None, []
-    if is_locked(Path(data) / TP_RECORD):
-        return None, [f"{TP_RECORD} 가 엑셀에 열려 있어 TP 를 넣지 않았습니다. 닫고 「PO번호 다시 처리해 줘」라고 하세요"]
     po_no = new_rows[0].po_no if new_rows else ""
     busy = applying_pos(latest)
     try:
@@ -352,8 +349,12 @@ def use_waiting_tp(data: Path, new_rows: list[LedgerRow], today: date) -> tuple[
     if len(mine) > 1:
         return None, notes + [clash_text([doc.q_no for doc, _, _ in mine], po_no)]
     doc, _, state = mine[0]
+    if state == CHECK:                              # 확인필요 TP 가 이 PO 에 맞는다 — 말없이 넘기지 않는다(J-M5)
+        return None, notes + [f"TP {doc.q_no}(확인필요)가 이 PO 에 맞습니다 — 「새 TP 왔어」로 다시 확인해 주세요"]
     if state != WAIT:
-        return None, notes                          # 확인필요 · 유효기간 지남 TP 는 PO 정리 때 넣지 않는다(「새 TP 왔어」로)
+        return None, notes                          # 유효기간 지남 TP 는 PO 정리 때 넣지 않는다(위에서 알림)
+    if is_locked(Path(data) / TP_RECORD):           # 넣을 TP 가 있을 때만 잠김을 본다(J-M3)
+        return None, notes + [f"{TP_RECORD} 가 엑셀에 열려 있어 TP 를 넣지 않았습니다. 닫고 「PO번호 다시 처리해 줘」라고 하세요"]
     try:
         return TpUse(doc, tp_fill(doc, new_rows)), notes + subtotal_notes(doc)
     except TpError as e:
