@@ -9,7 +9,7 @@ from workroom.backup import backup_copy
 from workroom.cidn import english_short, has_shipments, planned_short, remember_address
 from workroom.compute import check, compute, digit_problems, settle_vat
 from workroom.config import KEYIN_OUT, PO_IN, TC_OUT, ConfigError, Settings, data_folder, load_settings, with_old_copy
-from workroom.customers import CUSTOMER_FILE, CustomerError, load_customers, short_name, short_owner
+from workroom.customers import CUSTOMER_FILE, CustomerError, load_customers, short_name, short_owner, similar_name, similar_note
 from workroom.factory_codes import FACTORY_FILE, FactoryError, load_factory
 from workroom.excel_out import (
     LedgerError, append_ledger, check_ledger, check_removable, file1_rows, file2_rows, headers, is_locked, ledger_markup_rows,
@@ -20,7 +20,7 @@ from workroom.juso import has_hangul
 from workroom.markup import MARKUP_FILE, MarkupError, load_categories, load_markup, part_key
 from workroom.numbers import show_money
 from workroom.records import (
-    CANCEL, CHECK, HOLD, RECORD_FILE, SUCCESS, append_record, context_prints, drop_reading, fingerprint, latest_by_fingerprint,
+    CANCEL, CHECK, HOLD, RECORD_FILE, SUCCESS, append_record, release_set_aside, context_prints, drop_reading, fingerprint, latest_by_fingerprint,
     safe_name, success_by_po, success_like_po,
 )
 from workroom.keyin import KEYIN_NAME, write_keyin
@@ -187,6 +187,13 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
                        "한 가지 율로 맞춘 뒤 다시 실행하세요")
     reasons += digit_problems(result)
     known = short_name(customers, ex.customer)
+    english_name = " ".join(ex.extra.get("고객영문명", "").split())
+    similar = similar_name(data / CUSTOMER_FILE, ex.customer, english_name) if known else None
+    if similar is not None:      # 짧은 글자에만 맞은 다른 회사일 수 있다(검증2 P10)
+        if planned_short(ex):
+            known = None         # 사용자가 정한 영어 이름(고객영문약칭 · 고객영문명)으로 새 고객
+        else:
+            reasons.append(similar_note(ex.customer, similar) + ". T&C · 키인 파일 · PO누적은 만들지 않았습니다")
     short = known or planned_short(ex) or (ex.customer.strip() if not has_hangul(ex.customer) else None)
     if short is None:     # 공장 · 회사 시스템은 영어만 쓰므로 한글 고객 이름으로 만들지 않는다(설계 24.14)
         reasons.append(f"T&C · 키인 파일 · {ACCUM_FILE} 에 넣을 고객 영어 이름이 없습니다('{ex.customer}'). 공장 · 회사 시스템은 영어만 "
@@ -263,7 +270,7 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
         written.append(keyin_file)
         if missing_codes:
             notes.append(f"공장코드 없음: {', '.join(missing_codes)} ({len(missing_codes)}개). 키인 파일의 그 칸에 「공장코드 없음」이라고 "
-                         f"적었습니다. 회사 시스템 화면을 캡처해 주세요(금액과는 상관없어 T&C 묶음 · 키인 파일은 그대로 만들었습니다)")
+                         f"적었습니다. 「공장코드 사이트에서 찾아 줘」로 찾거나 회사 시스템 화면을 캡처해 주세요(금액과는 상관없어 T&C 묶음 · 키인 파일은 그대로 만들었습니다)")
         if ex.extra.get(SITE_KEY):
             notes.append(f"T&C 묶음 PJT/USD 칸에 현장 '{ex.extra[SITE_KEY]}' 를 넣었습니다(PO 파일 이름에서). "
                          "틀렸으면 T&C 파일에서 그 칸만 고치세요")
@@ -275,6 +282,7 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
                           ledger_markup_rows(result, settings.ledger_markup, now), money_headers(settings.ledger_markup))
             appended.append((ledger_markup, settings.ledger_markup.sheet))
         update_ledger(data, now, lambda old: old + new_rows)   # PO누적은 맨 마지막 쓰기: 앞에서 실패하면 쓰지 않는다
+        notes.append(f"{ACCUM_FILE} 에 이 PO 의 품목 {len(new_rows)}줄을 더했습니다")
     except Exception as e:  # 어떤 실패든 반쯤 쓴 것을 되돌린다
         for path in written:
             path.unlink(missing_ok=True)
@@ -313,6 +321,11 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
     data = data_folder(repo)
     rows = success_by_po(data, po_no)
     if not rows:
+        if is_locked(data / RECORD_FILE):
+            return f"{RECORD_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 말해 주세요"
+        back = release_set_aside(data, po_no, now)   # 따로 둔(po-hold) PO 는 대기목록에 되돌린다
+        if back:
+            return (f"따로 둔 PO {po_no} 를 대기목록에 되돌렸습니다({', '.join(back)}). 이제 PO 정리를 하면 다시 읽습니다")
         return f"PO번호 {po_no} 로 처리된 기록이 없습니다"
     if has_shipments(data, po_no):   # 출하 서류가 있는 PO 는 막는다(설계 23.8). 고객에게 나간 서류를 몰래 지우지 않는다
         return SHIPPED_REFUSAL

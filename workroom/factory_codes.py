@@ -160,6 +160,8 @@ def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now:
               backup_dir: Path) -> AddReport:
     """공장코드표에 없는 품목만 새 줄로 넣는다. 이미 있는 값은 바꾸지 않는다(다르면 different 로 알림). 넣기 전에 백업한다.
 
+    공장 코드가 같고 표의 사양 코드 칸만 비어 있으면 그 빈 칸을 채운다(filled — 사양 코드가 비면 TP 를 맞춰 볼 수 없다).
+
     표가 엑셀에 열려 있거나 고쳐야 할 곳이 있으면 아무것도 쓰지 않고 FactoryError.
     """
     path = Path(path)
@@ -172,17 +174,20 @@ def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now:
     table = load_factory(path)                # 고쳐야 할 표에는 넣지 않는다
     report = AddReport()
     fresh: list[tuple[str, str, str]] = []
+    fills: dict[str, tuple[str, str]] = {}     # item_code → (고객 품목코드, 사양 코드): 공장 코드가 같고 표의 사양 칸만 빈 줄
     for customer, factory, spec in entries:
         old = table.get(item_code(customer))
         if old is None:
             fresh.append((customer, factory, spec))
         elif _squash(old.factory) == _squash(factory) and (not spec or spec_key(old.spec) == spec_key(spec)):
             report.same.append(customer)
+        elif _squash(old.factory) == _squash(factory) and not spec_key(old.spec):
+            fills[item_code(customer)] = (customer, spec)        # 빈 칸 채우기는 있는 값을 바꾸는 것이 아니다
         else:
             now_text = old.factory + (f" / {old.spec}" if old.spec else "")
             new_text = factory + (f" / {spec}" if spec else "")
             report.different.append(f"{customer} (표 {now_text}, 입력 {new_text})")
-    if not fresh:
+    if not fresh and not fills:
         return report
     if _locked(path):
         raise FactoryError(f"{FACTORY_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 하세요")
@@ -217,6 +222,14 @@ def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now:
                 if column in (CUSTOMER_COLUMN, FACTORY_COLUMN, SPEC_COLUMN):
                     cell.number_format = "@"          # 글자 칸: 앞자리 0 이 지켜진다
             report.added.append(customer)
+        for r in range(2, last + 1):
+            got = fills.get(item_code(_text(ws.cell(r, at[CUSTOMER_COLUMN]).value)))
+            if (got is not None and not spec_key(_text(ws.cell(r, at[SPEC_COLUMN]).value))
+                    and _text(ws.cell(r, at[FACTORY_COLUMN]).value)):
+                cell = ws.cell(r, at[SPEC_COLUMN], got[1])
+                cell.number_format = "@"
+                if got[0] not in report.filled:
+                    report.filled.append(got[0])
         if existed:
             report.backup = backup_copy(path, backup_dir, now)
         temp = path.with_name(path.name + ".tmp")

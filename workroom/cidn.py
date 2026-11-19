@@ -24,8 +24,8 @@ import openpyxl
 from workroom.backup import backup_copy
 from workroom.config import CIDN_OUT, OLD_OUT, data_folder, load_settings
 from workroom.customers import (
-    CUSTOMER_FILE, CustomerError, ShortTaken, find_address, load_customers, plain_name, save_address, short_from_english,
-    short_name,
+    CUSTOMER_FILE, CustomerError, NoEnglishShort, ShortTaken, find_address, load_customers, plain_name, save_address, short_from_english,
+    short_name, similar_name, similar_note,
 )
 from workroom.excel_out import is_locked
 from workroom.extraction import SHORT_KEY, Extraction, Unreadable, load_extraction
@@ -244,13 +244,16 @@ def remember_address(data: Path, ex: Extraction) -> list[str]:
     「확인필요:」 알림을 돌려준다(그 약칭으로 저장하면 다음부터 다른 회사 주소를 쓰게 된다).
     """
     table = Path(data) / CUSTOMER_FILE
-    if find_address(table, ex.customer) is not None:
-        return []
+    english_name = " ".join(ex.extra.get("고객영문명", "").split())
+    have = find_address(table, ex.customer, english_name)
+    if have is not None and (not have.similar or not planned_short(ex)):
+        return []          # 비슷한 이름인데 영어 이름을 정하지 않았으면 고객표를 고치지 않는다(알림은 부르는 쪽이 낸다)
     found = _english_address(ex)
     given = english_short(ex)
     if found is None or found[4]:
         short = given or planned_short(ex)       # 고른 영어 이름, 없으면 영문 상호로 만든 약칭(T&C 에 넣은 이름과 같게)
-        if not short or short_name(load_customers(table), ex.customer) is not None:
+        if not short or (short_name(load_customers(table), ex.customer) is not None
+                         and similar_name(table, ex.customer, english_name) is None):
             return found[4] if found else []
         try:     # 주소는 없지만 영어 이름은 기억해 다음 PO 부터 묻지 않게(24.14)
             saved = save_address(table, ex.customer, "", "", "", "영어 이름만 입력, 주소 확인 필요", short)
@@ -266,6 +269,8 @@ def remember_address(data: Path, ex: Extraction) -> list[str]:
         saved = save_address(table, ex.customer, name, line1, line2, f"자동 입력({source}), 확인 필요", given)
     except ShortTaken as e:
         return [short_taken_note(ex, e)]
+    except NoEnglishShort as e:
+        return [str(e)]
     except CustomerError as e:
         return [f"고객표에 주소를 저장하지 못했습니다: {e}. 고객표를 닫아 두면 다음에 저장합니다"]
     return [f"고객표에 '{saved}' 의 주소를 저장했습니다(출처: {source}). "
@@ -281,7 +286,10 @@ def resolve_address(data: Path, template: Path, ex: Extraction) -> tuple[str | N
     data = Path(data)
     table = data / CUSTOMER_FILE
     notes: list[str] = []
-    found = find_address(table, ex.customer)
+    found = find_address(table, ex.customer, " ".join(ex.extra.get("고객영문명", "").split()))
+    if found is not None and found.similar:      # 짧은 글자에만 맞은 다른 회사일 수 있어 그 주소를 쓰지 않는다(검증2 P10)
+        notes.append(similar_note(ex.customer, found))
+        found = None
     if found is not None:
         if found.note:
             notes.append(f"고객표의 '{found.short}' 줄 확인 칸에 「{found.note}」가 적혀 있습니다. "

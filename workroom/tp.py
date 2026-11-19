@@ -15,7 +15,7 @@ from pathlib import Path
 from workroom.config import KEYIN_OUT, TP_IN
 from workroom.excel_out import is_locked
 from workroom.extraction import STATE_READ, STATE_UNREADABLE, STYLES, ExtractionError, _check_ambiguous
-from workroom.factory_codes import spec_key
+from workroom.factory_codes import FACTORY_FILE, FactoryError, factory_for, load_factory, spec_key
 from workroom.keyin import KeyinError, TpFill, fill_tp
 from workroom.markup import item_code
 from workroom.numbers import AmountError, exact, parse_amount, show_money
@@ -452,3 +452,107 @@ def apply_tp(data: Path, extraction_path: Path, now: datetime, allow_expired: bo
     record(data, now, tp.source, tp.fingerprint, USED, result.po_no, result.reason)
     return TpOutcome(USED, result.po_no, keyin.name, result.reason, tp.q_no, _without_tp(read_ledger(data)), tp.fingerprint,
                      subtotal_notes(tp))
+
+
+# ---- 사양 코드가 생기면 기다리던 TP 를 다시 맞춘다(검증2 P4) ----
+def _squash(text: str) -> str:
+    return "".join(str(text or "").split()).upper()
+
+
+def fill_blank_specs(data: Path, now: datetime) -> tuple[list[str], list[str]]:
+    """PO누적 · 키인 파일에서 공장 품목코드는 공장코드표와 같은데 사양 코드 칸만 빈 줄을 표의 사양 코드로 채운다.
+
+    공장코드표를 사람이 엑셀에서 고쳤거나 factory-add 로 빈 사양 칸을 채운 뒤에 부른다. 있는 값은 바꾸지 않는다.
+    (채운 고객 품목코드, 알림). 엑셀에 열려 있는 파일은 건드리지 않고 알림만.
+    """
+    from workroom.keyin import fill_factory, read_keyin
+    data = Path(data)
+    notes: list[str] = []
+    try:
+        table = load_factory(data / FACTORY_FILE)
+    except FactoryError as e:
+        return [], [str(e)]
+    if not table:
+        return [], []
+
+    def wanted(part: str, factory: str, spec: str):
+        found = factory_for(table, part)
+        if found is not None and found.spec and factory and not spec_key(spec) and _squash(found.factory) == _squash(factory):
+            return found
+        return None
+    filled: list[str] = []
+    try:
+        rows = read_ledger(data)
+    except Exception as e:
+        return [], [f"{ACCUM_FILE} 를 읽지 못해 사양 코드를 채우지 못했습니다: {e}"]
+    if any(wanted(r.part, r.factory, r.spec) for r in rows):
+        if is_locked(ledger_path(data)):
+            notes.append(f"{ACCUM_FILE} 가 엑셀에 열려 있어 빈 사양 코드를 채우지 못했습니다. 닫고 다시 하세요")
+        else:
+            def change(all_rows: list[LedgerRow]) -> list[LedgerRow]:
+                for row in all_rows:
+                    found = wanted(row.part, row.factory, row.spec)
+                    if found is not None:
+                        row.spec = found.spec
+                        if row.part not in filled:
+                            filled.append(row.part)
+                return all_rows
+            update_ledger(data, now, change)
+    keyin_dir = data / KEYIN_OUT
+    for path in sorted(keyin_dir.glob("키인_*.xlsx")) if keyin_dir.is_dir() else []:
+        try:
+            if not any(wanted(r.part, r.factory, r.spec) for r in read_keyin(path).rows):
+                continue
+            for part in fill_factory(path, table, data / "백업", now):
+                if part not in filled:
+                    filled.append(part)
+        except FactoryError as e:
+            notes.append(str(e))
+        except Exception:
+            continue                                # 읽을 수 없는 키인 파일은 건드리지 않는다
+    return filled, notes
+
+
+def retry_waiting(data: Path, now: datetime, skip: str = "") -> list[str]:
+    """「아직 쓰지 않음」인 TP 가운데 지금 PO누적과 맞는 PO 가 딱 하나인 것을 넣는다(다시 처리 없이 · T&C 는 건드리지 않음).
+
+    맞는 PO 가 없으면 TP기록에 아무것도 더하지 않는다. 유효기간이 지난 TP 는 넣지 않는다(사용자 확인이 필요하다).
+    skip: 방금 tp-apply 로 따로 맞춰 본 TP 의 지문. 돌려주는 것은 사용자에게 보일 줄들.
+    """
+    data = Path(data)
+    waiting = [row for row in latest_tp(data).values() if row.get("상태") == WAIT and row.get("원본지문") != skip]
+    if not waiting:
+        return []
+    if is_locked(data / TP_RECORD):
+        return [f"{TP_RECORD} 가 엑셀에 열려 있어 기다리던 TP 를 다시 맞춰 보지 않았습니다. 닫고 다시 하세요"]
+    lines: list[str] = []
+    for rec in waiting:
+        print_ = rec.get("원본지문", "")
+        path = work_names(data, print_)[1]
+        try:
+            doc = load_tp(path)
+        except TpError:
+            continue                                # 추출 JSON 이 없거나 깨졌으면 건너뛴다(새 TP 로 다시 읽으면 된다)
+        if doc.fingerprint != print_:
+            continue
+        try:
+            if match_tp(doc, read_ledger(data), now.date()).po_no is None:
+                continue
+            outcome = apply_tp(data, path, now)
+        except Exception as e:
+            lines.append(f"기다리던 TP {doc.q_no} 를 다시 맞춰 보다 멈췄습니다: {e}")
+            continue
+        if outcome.state == USED:
+            lines.append(f"다시 맞춰 넣은 TP: {doc.q_no} → PO {outcome.po_no} (키인 파일 {outcome.keyin} · {ACCUM_FILE} TP 칸)")
+            lines.extend(f"알림: {note}" for note in outcome.notes or [])
+        elif outcome.reason:
+            lines.append(f"기다리던 TP {doc.q_no}: {outcome.state} — {outcome.reason}")
+    return lines
+
+
+def refresh_and_retry(data: Path, now: datetime, skip: str = "") -> list[str]:
+    """빈 사양 코드를 공장코드표로 채우고, 기다리던 TP 를 다시 맞춘다. 사용자에게 보일 줄들."""
+    filled, notes = fill_blank_specs(data, now)
+    lines = [f"사양 코드를 공장코드표에서 채웠습니다: {', '.join(filled)}"] if filled else []
+    lines += [f"알림: {note}" for note in notes]
+    return lines + retry_waiting(data, now, skip)

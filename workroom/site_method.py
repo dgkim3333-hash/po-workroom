@@ -2,7 +2,8 @@
 
 순서는 크롬 확장(Claude in Chrome) → playwright → 화면 캡처. 사용자가 「안 됨」이라고 이유와 함께 말한 방식은
 기록에 남기고 다시 권하지 않는다. 화면 캡처는 사용자가 캡처를 주는 방식이라 언제나 마지막 길로 남는다.
-기록은 줄을 덧붙이기만 하고, 같은 방식은 가장 나중 줄이 이긴다.
+기록은 줄을 덧붙이기만 하고, 같은 방식은 가장 나중 줄이 이긴다. 단 「안 됨」은 되살리지 않는다(설계 24.15):
+「안 됨」 뒤의 「됨」은 기록하지 않고, 파일에 「됨」 줄이 더 있어도 「안 됨」이 남는다. 되살리기는 대표가 csv 에서 그 줄을 지운다.
 """
 import csv
 import io
@@ -68,6 +69,8 @@ def states(data: Path) -> dict[str, MethodState]:
         for row in csv.DictReader(f):
             method = row.get("방식", "")
             if method in ORDER:
+                if found.get(method) and found[method].state == FAILED and row.get("상태", "") != FAILED:
+                    continue          # 「안 됨」은 뒤의 「됨」으로 되살아나지 않는다
                 found[method] = MethodState(row.get("상태", ""), row.get("기록일시", ""), row.get("이유", ""))
     return found
 
@@ -91,6 +94,9 @@ def record(data: Path, method: str, state: str, reason: str, now: datetime) -> N
         raise SiteMethodError("화면 캡처는 「안 됨」으로 기록하지 않습니다. 캡처를 주는 마지막 방법이기 때문입니다")
     if state == FAILED and not reason:
         raise SiteMethodError("「안 됨」은 이유와 함께 기록합니다(예: 회사가 확장 설치를 막음 · 사이트 글자를 읽을 수 없음)")
+    if state == WORKS and states(data).get(method, MethodState("", "", "")).state == FAILED:
+        raise SiteMethodError(f"{method} 는 이미 「안 됨」으로 기록되어 있어 「됨」으로 되살리지 않습니다. "
+                              f"다시 쓰려면 대표에게 알려 주세요(대표가 {RECORD_FILE} 에서 그 줄을 지웁니다)")
     path = Path(data) / RECORD_FILE
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")

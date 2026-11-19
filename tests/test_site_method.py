@@ -89,3 +89,26 @@ def test_cli_site_wait_prints_seconds(monkeypatch, capsys):
     assert cli.main(["site-wait"]) == 0
     out = capsys.readouterr().out
     assert "초 기다렸습니다" in out
+
+
+def test_works_after_failed_is_refused_and_failed_stays(tmp_path):
+    """설계 24.15: 「안 됨」은 되살리지 않는다 — 뒤의 「됨」은 거절하고, csv 에 손으로 「됨」을 더해도 「안 됨」이 이긴다."""
+    sm.record(tmp_path, sm.CHROME, sm.FAILED, "회사가 확장 설치를 막음", NOW)
+    with pytest.raises(sm.SiteMethodError) as e:
+        sm.record(tmp_path, sm.CHROME, sm.WORKS, "", datetime(2026, 11, 19, 9, 0))
+    assert "되살리" in str(e.value) and "대표" in str(e.value)
+    assert sm.current(tmp_path) == sm.PLAYWRIGHT
+    with open(tmp_path / sm.RECORD_FILE, "ab") as f:          # 거절을 거치지 않은 「됨」 줄(손으로 더함)
+        f.write("2026-11-19 10:00,크롬확장,됨,\r\n".encode("utf-8"))
+    assert sm.states(tmp_path)[sm.CHROME].state == sm.FAILED
+    assert sm.current(tmp_path) == sm.PLAYWRIGHT
+
+
+def test_cli_refuses_works_after_failed(tmp_path, monkeypatch, capsys):
+    from workroom import __main__ as cli
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    assert cli.main(["site-method-record", "크롬", "안 됨", "--reason", "회사가 확장 설치를 막음"]) == 0
+    capsys.readouterr()
+    assert cli.main(["site-method-record", "크롬", "됨"]) == 1
+    out = capsys.readouterr().out
+    assert "되살리" in out and "기록했습니다" not in out

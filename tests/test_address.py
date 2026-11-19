@@ -69,10 +69,17 @@ def test_save_address_adds_a_new_customer(tmp_path):
     assert find_address(path, "주식회사 에이씨엠이 냉각").line2 == "Seoul"
 
 
-def test_save_address_without_an_english_name_keeps_the_po_name(tmp_path):
+def test_save_address_without_an_english_name_never_makes_a_korean_short(tmp_path):
+    """설계 24.14: 영문 상호 · 영어 약칭이 없으면 한글 고객 이름을 약칭으로 만들지 않는다(고객표는 그대로)."""
     path = table(tmp_path / CUSTOMER_FILE, [])
-    short = save_address(path, "(주)에이씨엠이 냉각", "", "1, Test-ro,", "Seoul", "확인 필요")
-    assert short == "에이씨엠이 냉각" and rows_of(path)[-1][:3] == ["에이씨엠이 냉각", "에이씨엠이 냉각", "(주)에이씨엠이 냉각"]
+    before = rows_of(path)
+    with pytest.raises(customers.NoEnglishShort) as e:
+        save_address(path, "(주)에이씨엠이 냉각", "", "1, Test-ro,", "Seoul", "확인 필요")
+    assert "영어" in str(e.value) and isinstance(e.value, CustomerError)
+    with pytest.raises(customers.NoEnglishShort):
+        save_address(path, "(주)에이씨엠이 냉각", "", "1, Test-ro,", "Seoul", "확인 필요", "에이씨엠이")   # 준 약칭이 한글이어도
+    assert rows_of(path) == before
+    assert save_address(path, "(주)에이씨엠이 냉각", "", "1, Test-ro,", "Seoul", "확인 필요", "ACME KR") == "ACME KR"
 
 
 def test_save_address_fills_an_existing_customer_and_widens_an_old_table(tmp_path):
@@ -369,3 +376,15 @@ def test_process_reports_short_taken_and_does_not_borrow_the_address(work):
     outcome = process_one(repo, js, NOW)        # C3: 새 고객 약칭이 다른 회사 것이면 PO 를 만들지 않는다
     assert outcome.status == "확인필요" and any("다른 회사" in r for r in outcome.reasons), outcome.reasons
     assert find_address(data / CUSTOMER_FILE, "베타상사") is None
+
+
+# ---- 검증2 T3: 24.14 이전에 정리한 한글 고객 PO 의 CI · DN 이 고객표에 한글 약칭 줄을 만들지 않는다 ----
+def test_old_korean_po_ci_path_never_saves_a_korean_short(work):
+    _, data, template = work
+    before = rows_of(data / CUSTOMER_FILE)
+    ex = ex_good(customer="(주)베타 산업", extra=with_address(고객영문주소1="3, Test-ro,", 고객영문주소2="Busan", 주소출처="주소변환"))
+    block, notes = resolve_address(data, template, ex)
+    assert rows_of(data / CUSTOMER_FILE) == before                  # 한글 약칭 줄을 만들지 않았다
+    assert block is not None and "3, Test-ro," in block             # 이번 서류의 주소는 PO 에서 읽은 대로 쓴다
+    assert any("영어" in n and "고객표" in n for n in notes), notes
+    assert not any("닫아 두면" in n for n in notes), notes          # 「엑셀에 열려 있음」 안내로 잘못 말하지 않는다

@@ -4,6 +4,8 @@
   pending                 처리할 PDF 목록(JSON: 읽을파일 · 추출파일 경로 포함) + 「대기 n건」
   process <추출JSON>       PO 한 건 처리. 첫 줄 「결과: 성공|확인필요|보류|건너뜀」
   reprocess <PO번호>       그 PO 를 다시 처리하게 정리
+  po-copy <PO번호>        정리한 PO 의 읽기용 사본을 원본에서 복사해 다시 만들고 경로를 알려 줌(새 고객 PO 익히기용 · 원본은 그대로)
+  po-hold <원본파일|지문|PO번호> --note 이유 [--undo]   확인필요 PO 를 따로 둠(날마다 다시 읽지 않음) · --undo 면 되돌림
   tp-pending              읽을 Approved TP PDF 목록(JSON: 읽을파일 · 추출파일 경로 포함) + 「대기 n건」
   tp-apply <TP추출JSON> [--allow-expired]   TP 한 건을 키인 파일 · PO누적에 넣기(유효기간 지난 TP 는 사용자 확인 뒤 --allow-expired). 첫 줄 「결과: 넣음|아직 쓰지 않음|확인필요|건너뜀」
   factory-pending         읽을 공장 CI · DN · PL PDF 목록(JSON: 읽을파일 · 추출파일 경로 포함) + 「대기 n건」
@@ -24,7 +26,7 @@
   history-customers       T&C이력 파일의 고객 이름 목록(PO 수 · 마지막 날짜). 처음 보는 고객의 영어 이름을 고를 때
   freight-code <고객명> [코드]   그 고객이 고른 운임 코드와 마크업표의 운송 코드 목록 / 코드를 주면 고객메모에 기억
   customers-import <CIDN파일> [--short "영문 상호=약칭" ...] [--write]   CIDN 숨은 시트(Sheet1)로 고객표 만들기·더하기(--write 없으면 미리보기)
-  customer-address <고객명>  그 고객의 영문 주소가 이미 있는지(주소 있음 … / 주소 없음)
+  customer-address <고객명>  그 고객의 영문 주소가 이미 있는지(주소 있음 … / 비슷한 이름 …(일부만 맞음 · 확인) / 주소 없음)
   keyin-customer [--write]   이미 만든 키인 파일의 「고객」 칸을 같은 PO 의 T&C 묶음 고객 이름과 견줌(--write 면 다른 것만 백업 후 고침)
   customers-list          고객표의 약칭 · 영문 상호 · 주소 1 목록(처음 보는 고객이 이미 있는 회사인지 볼 때)
   customer-link <약칭> <고객명>   그 고객명을 고객표의 그 약칭 줄에 잇기(백업 후)
@@ -85,6 +87,12 @@ def _parser() -> argparse.ArgumentParser:
     process.add_argument("extraction")
     reprocess = sub.add_parser("reprocess")
     reprocess.add_argument("po_no")
+    pcopy = sub.add_parser("po-copy")
+    pcopy.add_argument("po_no")
+    phold = sub.add_parser("po-hold")
+    phold.add_argument("key")
+    phold.add_argument("--note", default="")
+    phold.add_argument("--undo", action="store_true")
     sub.add_parser("tp-pending")
     tpa = sub.add_parser("tp-apply")
     tpa.add_argument("extraction")
@@ -264,6 +272,8 @@ def _factory_add(repo: Path, args, now: datetime) -> int:
         print("넣은 줄의 확인 칸에 표시를 남겼습니다. 값이 맞으면 공장코드표에서 그 칸을 지우세요")
     else:
         print("새로 넣은 품목이 없습니다")
+    if report.filled:
+        print("공장코드표의 빈 사양 코드를 채움: " + ", ".join(f"{c} ({shown[c]})" for c in report.filled))
     if report.same:
         print("이미 있어 그대로 둠: " + ", ".join(report.same))
     if report.different:
@@ -293,6 +303,10 @@ def _factory_add(repo: Path, args, now: datetime) -> int:
 
         update_ledger(data, now, fill)
         print(f"{ACCUM_FILE}: {count}줄의 공장 품목코드 · 사양 코드를 채웠습니다")
+    # ⑤ 사양 칸만 빈 줄을 채우고, 그래서 이제 맞는 기다리던 TP 를 넣는다(검증2 P4 — 다시 처리 없이, T&C 는 그대로)
+    from workroom.tp import refresh_and_retry
+    for line in refresh_and_retry(data, now):
+        print(line)
     return 0
 
 
@@ -306,8 +320,9 @@ def _run(args) -> int:
     if args.command == "pending":
         from workroom.config import PO_IN
         from workroom.locks import open_files_line
-        from workroom.records import old_inbox_pdfs, pending, prepare_reading
+        from workroom.records import clean_reading, old_inbox_pdfs, pending, prepare_reading
         data = data_folder(repo)
+        clean_reading(data)                  # po-copy 로 다시 만든 사본 등, 정리된 PO 의 읽기용 사본은 지운다
         if (line := open_files_line(data, "po")):
             print(line)
         rows = []
@@ -337,6 +352,29 @@ def _run(args) -> int:
             print(f"알림: {note}")
         if outcome.files:
             print("만든 파일: " + ", ".join(p.name for p in outcome.files))
+        if outcome.status == "확인필요":
+            print("알림: 고칠 수 없는 PO(고객에게 수정본을 받기로 함 · 손으로 처리함)는 "
+                  "po-hold <원본파일|PO번호> --note 이유 로 따로 두면 날마다 다시 읽지 않습니다")
+        return 0
+    if args.command in ("po-copy", "po-hold"):
+        from workroom.records import RecordError, read_copy, set_aside
+        data = data_folder(repo)
+        try:
+            if args.command == "po-copy":
+                copy, target, row = read_copy(data, args.po_no)
+                print(f"읽을파일: {copy}")
+                if target.exists():
+                    print(f"추출파일: {target}")
+                print(f"원본파일: {row.get('원본파일', '')} (PO번호 {row.get('PO번호', '')} · {row.get('상태', '')}). "
+                      "원본은 그대로이고 이 사본은 다음 PO 정리 때 지웁니다")
+            else:
+                print(set_aside(data, args.key, args.note, now, args.undo))
+        except RecordError as e:
+            print(str(e))
+            return 1
+        except PermissionError:
+            print("처리기록.csv 가 엑셀에 열려 있어 기록하지 못했습니다. 닫고 다시 하세요")
+            return 1
         return 0
     if args.command == "tp-pending":
         from workroom.config import TP_IN
@@ -345,6 +383,9 @@ def _run(args) -> int:
         from workroom.tp import pending_tps
         data = data_folder(repo)
         if (line := open_files_line(data, "tp")):
+            print(line)
+        from workroom.tp import refresh_and_retry
+        for line in refresh_and_retry(data, now):    # 사양 코드가 생겨 이제 맞는 기다리던 TP 는 여기서 넣는다(검증2 P4)
             print(line)
         rows = []
         for p in pending_tps(data):
@@ -358,8 +399,9 @@ def _run(args) -> int:
         return 0
     if args.command == "tp-apply":
         from workroom.records import drop_reading
-        from workroom.tp import USED, apply_tp
+        from workroom.tp import USED, apply_tp, fill_blank_specs, retry_waiting
         data = data_folder(repo)
+        filled, spec_notes = fill_blank_specs(data, now)       # 공장코드표에 생긴 사양 코드를 먼저 PO누적에(검증2 P4)
         outcome = apply_tp(data, Path(args.extraction), now, args.allow_expired)
         print(f"결과: {outcome.state}")
         if outcome.q_no:
@@ -373,6 +415,12 @@ def _run(args) -> int:
             print(f"사유: {outcome.reason}")
         for note in outcome.notes or []:
             print(f"알림: {note}")
+        if filled:
+            print(f"알림: 사양 코드를 공장코드표에서 채웠습니다: {', '.join(filled)}")
+        for note in spec_notes:
+            print(f"알림: {note}")
+        for line in retry_waiting(data, now, skip=outcome.fingerprint):
+            print(line)
         if outcome.waiting is not None:
             print("TP 가 아직 없는 PO: " + (", ".join(outcome.waiting) if outcome.waiting else "없음"))
         if outcome.fingerprint:
@@ -531,6 +579,11 @@ def _run(args) -> int:
         from workroom.customers import CUSTOMER_FILE, find_address
         data = data_folder(repo)
         found = find_address(data / CUSTOMER_FILE, args.customer)
+        if found is not None and found.similar:     # 짧은 글자에만 맞은 다른 회사일 수 있다 — 쓰기 전에 사용자에게 확인
+            print("비슷한 이름: " + " / ".join(part for part in (found.name, found.line1, found.line2) if part)
+                  + f" — 고객표의 글자 '{found.keyword}'(약칭 {found.short})에 일부만 맞습니다. 같은 회사인지 사용자에게 확인하세요. "
+                  f"같은 회사면 customer-link {found.short} \"{args.customer}\", 다른 회사면 새 고객(영어 이름을 정해 고객영문약칭 칸에)")
+            return 0
         if found is not None:
             print("주소 있음: " + " / ".join(part for part in (found.name, found.line1, found.line2) if part))
             return 0

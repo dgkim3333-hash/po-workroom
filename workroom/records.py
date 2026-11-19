@@ -1,15 +1,17 @@
 """처리기록.csv 와 대기목록.
 
-같은 PDF(파일 내용 sha256 지문이 같음)는 이름이 달라도 한 번만 처리한다. 상태는 성공 · 확인필요 · 보류 · 취소.
+같은 PDF(파일 내용 sha256 지문이 같음)는 이름이 달라도 한 번만 처리한다. 상태는 성공 · 확인필요 · 보류 · 취소 · 따로 둠.
 확인필요는 다음 날, 또는 마크업표 · 작업실설정 · 그 고객의 고객메모가 바뀐 뒤 다시 시도한다.
+따로 둠은 사용자가 「이 PO 는 다시 읽지 말라」고 한 것(po-hold)이라 되돌리기(po-hold --undo · 다시 처리) 전에는 다시 나오지 않는다.
 """
 import csv
 import hashlib
 import io
 import re
 import shutil
+import unicodedata
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from workroom.config import OLD_IN, PO_IN, SETTINGS_FILE
@@ -18,6 +20,7 @@ from workroom.markup import MARKUP_FILE
 RECORD_FILE = "처리기록.csv"
 RECORD_COLUMNS = ["처리일시", "원본파일", "원본지문", "상태", "PO번호", "고객명", "마크업지문", "설정지문", "고객메모지문", "사유"]
 SUCCESS, CHECK, HOLD, CANCEL = "성공", "확인필요", "보류", "취소"
+SET_ASIDE = "따로 둠"      # 사용자가 따로 둔 PO(손으로 처리 · 수정본 기다림). 대기목록에 다시 나오지 않는다
 MEMO_FOLDER = "고객메모"
 EXTRACT_FOLDER = "추출"
 READ_FOLDER = "읽기용"     # 추출 폴더 안. Claude 가 읽을 PDF 사본을 잠깐 두는 곳
@@ -170,9 +173,150 @@ def pending(data: Path, today: date) -> list[Pending]:
         seen.add(print_)
         row = latest.get(print_)
         status = row.get("상태", "") if row else ""
-        if status == SUCCESS:
+        if status in (SUCCESS, SET_ASIDE):
             continue
         if status == CHECK and not _should_retry(data, row, today):
             continue
         found.append(Pending(path, print_, status))
     return found
+
+
+# ---- 정리한 PO 의 읽기용 사본 다시 만들기 · 확인필요 PO 따로 두기(검증2 P3 · P5 · P6) ----
+class RecordError(Exception):
+    """po-copy · po-hold 를 할 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
+
+
+def _stamp(now: datetime) -> str:
+    return now.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _inbox_file(data: Path, name: str, print_: str) -> Path | None:
+    """PO입력 폴더(하위 폴더 제외)에서 이름(NFC) 또는 지문이 같은 PDF."""
+    inbox = Path(data) / PO_IN
+    if not inbox.is_dir():
+        return None
+    files = [p for p in inbox.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"]
+    want = unicodedata.normalize("NFC", name or "")
+    for path in files:
+        if want and unicodedata.normalize("NFC", path.name) == want:
+            return path
+    for path in files:
+        if print_ and fingerprint(path) == print_:
+            return path
+    return None
+
+
+def read_copy(data: Path, po_no: str) -> tuple[Path, Path, dict]:
+    """정리한(또는 기록이 있는) PO 의 읽기용 사본을 원본에서 복사해 만든다. (사본, 추출 JSON 자리, 기록 줄).
+
+    원본은 열거나 옮기지 않고 복사만 한다. 다음 대기목록(pending) 때 성공한 PO 의 사본은 지운다(clean_reading).
+    """
+    data = Path(data)
+    key = po_key(po_no)
+    rows = [row for row in latest_by_fingerprint(data).values() if key and po_key(row.get("PO번호", "")) == key]
+    if not rows:
+        raise RecordError(f"PO번호 {po_no} 로 정리한 기록이 없습니다({RECORD_FILE})")
+    done = [row for row in rows if row.get("상태") == SUCCESS]
+    row = (done or rows)[-1]
+    source = _inbox_file(data, row.get("원본파일", ""), row.get("원본지문", ""))
+    if source is None:
+        raise RecordError(f"{PO_IN} 폴더에 PO {row.get('PO번호')} 의 원본 '{row.get('원본파일')}' 가 없습니다(옮겼거나 지웠으면 "
+                          "그 PDF 를 대화창에 끌어다 붙여 주세요)")
+    copy, target = prepare_reading(data, source, row.get("원본지문", ""))
+    return copy, target, row
+
+
+def clean_reading(data: Path) -> int:
+    """읽기용 폴더에서 이미 정리됐거나(성공) 따로 둔 PDF 의 사본을 지운다. 지운 개수."""
+    folder = Path(data) / EXTRACT_FOLDER / READ_FOLDER
+    if not folder.is_dir():
+        return 0
+    done = {fp[:SHORT_PRINT] for fp, row in latest_by_fingerprint(data).items() if fp and row.get("상태") in (SUCCESS, SET_ASIDE)}
+    count = 0
+    for path in folder.glob("*.pdf"):
+        if path.stem in done:
+            try:
+                path.unlink()
+                count += 1
+            except OSError:
+                pass                                   # 열려 있으면 다음에
+    return count
+
+
+def _find_for_hold(data: Path, key: str) -> tuple[str, str, dict | None]:
+    """원본파일 이름 · 지문(앞 16자 이상) · PO번호로 (원본파일, 지문, 마지막 기록 줄)을 찾는다."""
+    data = Path(data)
+    latest = latest_by_fingerprint(data)
+    text = key.strip()
+    if len(text) >= SHORT_PRINT and all(c in "0123456789abcdef" for c in text.lower()):
+        hits = [fp for fp in latest if fp.startswith(text.lower())]
+        if len(hits) == 1:
+            return latest[hits[0]].get("원본파일", ""), hits[0], latest[hits[0]]
+        inbox = Path(data) / PO_IN
+        files = [p for p in inbox.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"] if inbox.is_dir() else []
+        found = [(p, fingerprint(p)) for p in files]
+        found = [(p, fp) for p, fp in found if fp.startswith(text.lower())]
+        if len(found) == 1:
+            return found[0][0].name, found[0][1], latest.get(found[0][1])
+    path = _inbox_file(data, text, "")
+    if path is not None:
+        fp = fingerprint(path)
+        return path.name, fp, latest.get(fp)
+    pk = po_key(text)
+    rows = [row for row in latest.values() if pk and po_key(row.get("PO번호", "")) == pk and row.get("상태") != SUCCESS]
+    if len(rows) > 1:
+        raise RecordError(f"PO번호 {text} 의 기록이 둘 이상입니다({', '.join(r.get('원본파일', '') for r in rows)}). 원본파일 이름으로 정해 주세요")
+    if rows:
+        return rows[0].get("원본파일", ""), rows[0].get("원본지문", ""), rows[0]
+    raise RecordError(f"'{text}' 에 맞는 PO PDF 를 찾지 못했습니다. 대기목록(pending)의 원본파일 이름이나 지문, 또는 PO번호를 적어 주세요")
+
+
+def set_aside(data: Path, key: str, note: str, now: datetime, undo: bool = False) -> str:
+    """확인필요 등으로 매번 다시 나오는 PO 를 따로 둔다(다시 읽지 않음). undo 면 대기목록에 되돌린다. 사용자에게 보일 한 줄."""
+    data = Path(data)
+    note = " ".join(str(note or "").split())
+    name, print_, row = _find_for_hold(data, key)
+    status = (row or {}).get("상태", "")
+    po_no = (row or {}).get("PO번호", "")
+    shown = f"{name}" + (f" (PO번호 {po_no})" if po_no else "")
+    if undo:
+        if status != SET_ASIDE:
+            raise RecordError(f"{shown} 는 따로 둔 PO 가 아닙니다")
+        new = {"처리일시": _stamp(now), "원본파일": name, "원본지문": print_, "상태": CANCEL, "PO번호": po_no,
+               "고객명": (row or {}).get("고객명", ""), "사유": "따로 둔 것을 되돌림"}
+        new.update(context_prints(data, new["고객명"]))
+        append_record(data, new)
+        return f"되돌림: {shown} — 다음 「PO 정리해 줘」 때 다시 읽습니다"
+    if status == SUCCESS:
+        raise RecordError(f"{shown} 는 이미 정리된 PO 입니다. 따로 둘 필요가 없습니다(다시 만들려면 「PO번호 {po_no} 다시 처리해 줘」)")
+    if status == SET_ASIDE:
+        return f"따로 둠: {shown} — 이미 따로 둔 PO 입니다({(row or {}).get('사유', '')})"
+    if not note:
+        raise RecordError("따로 두는 이유를 --note 로 적어 주세요(예: 고객에게 수정본 요청 · 손으로 처리함)")
+    new = {"처리일시": _stamp(now), "원본파일": name, "원본지문": print_, "상태": SET_ASIDE, "PO번호": po_no,
+           "고객명": (row or {}).get("고객명", ""), "사유": note}
+    new.update(context_prints(data, new["고객명"]))
+    append_record(data, new)
+    memo = data / "확인필요" / f"{safe_name(name or 'unknown')}.txt"     # 확인필요 메모에도 따로 뒀다고 남긴다
+    if memo.exists():
+        try:
+            with open(memo, "ab") as f:
+                f.write(f"따로 둠({_stamp(now)}): {note}\r\n".encode("utf-8"))
+        except OSError:
+            pass
+    return (f"따로 둠: {shown} — 다음 「PO 정리해 줘」부터 대기목록에 나오지 않습니다(원본은 {PO_IN} 에 그대로). "
+            f"되돌리려면 po-hold \"{name}\" --undo. 고객이 보낸 수정본은 새 파일이라 그대로 대기목록에 나옵니다")
+
+
+def release_set_aside(data: Path, po_no: str, now: datetime) -> list[str]:
+    """다시 처리(reprocess) 때: 그 PO번호로 따로 둔 PDF 를 대기목록에 되돌린다. 되돌린 원본파일 이름들."""
+    key = po_key(po_no)
+    back = []
+    for fp, row in latest_by_fingerprint(data).items():
+        if row.get("상태") == SET_ASIDE and key and po_key(row.get("PO번호", "")) == key:
+            new = {"처리일시": _stamp(now), "원본파일": row.get("원본파일", ""), "원본지문": fp, "상태": CANCEL,
+                   "PO번호": row.get("PO번호", ""), "고객명": row.get("고객명", ""), "사유": "다시 처리 요청(따로 둔 것을 되돌림)"}
+            new.update(context_prints(data, new["고객명"]))
+            append_record(data, new)
+            back.append(row.get("원본파일", ""))
+    return back

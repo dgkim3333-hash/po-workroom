@@ -185,6 +185,7 @@ def read_keyin(path: Path) -> KeyinFile:
 
 def fill_factory(path: Path, table: dict[str, FactoryCode], backup_dir: Path, now: datetime) -> list[str]:
     """키인 파일에서 공장 칸이 「공장코드 없음」인 줄 가운데 표에 이제 생긴 품목의 공장 품목코드 · 사양 코드 칸을 채운다.
+    공장 코드가 표와 같은데 사양 칸만 빈 줄도 표의 사양 코드로 채운다.
 
     고친 고객 품목코드(PO 에 적힌 대로, 중복 없이)를 돌려준다. 고칠 것이 없으면 파일을 건드리지 않는다.
     고치기 전에 백업하고, 엑셀에 열려 있으면 아무것도 쓰지 않고 FactoryError.
@@ -198,9 +199,16 @@ def fill_factory(path: Path, table: dict[str, FactoryCode], backup_dir: Path, no
         filled: list[str] = []
         r = FIRST_ROW
         while ws.cell(r, 1).value not in (FEE_DESC, TOTAL_LABEL, None):
-            if ws.cell(r, at[FACTORY]).value == MISSING:
-                part = str(ws.cell(r, at[PART]).value or "")
-                found = factory_for(table, part)
+            part = str(ws.cell(r, at[PART]).value or "")
+            found = factory_for(table, part)
+            have = str(ws.cell(r, at[FACTORY]).value or "")
+            same_factory = "".join(have.split()).upper() == "".join(found.factory.split()).upper() if found else False
+            if found is not None and found.spec and have != MISSING and same_factory and not str(ws.cell(r, at[SPEC]).value or "").strip():
+                ws.cell(r, at[SPEC]).value = found.spec           # 공장 코드는 있고 사양 칸만 빈 줄
+                ws.cell(r, at[SPEC]).number_format = "@"
+                if part not in filled:
+                    filled.append(part)
+            elif ws.cell(r, at[FACTORY]).value == MISSING:
                 if found is not None:
                     ws.cell(r, at[FACTORY]).value = found.factory
                     ws.cell(r, at[FACTORY]).number_format = "@"

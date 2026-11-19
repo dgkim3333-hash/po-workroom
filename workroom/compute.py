@@ -80,7 +80,10 @@ def check(ex: Extraction) -> list[str]:
         reasons.append("품목 금액 합과 PO 합계가 다릅니다. 빠진 품목이 있거나 PO 에 다른 금액이 있을 수 있습니다")
     if ex.others:
         names = ", ".join(name for name, _ in ex.others)
-        reasons.append(f"PO 에 품목이 아닌 금액({names})이 있어 만들지 않습니다. 원본을 확인하고 손으로 처리하세요")
+        reasons.append(f"PO 에 품목이 아닌 금액({names})이 있어 만들지 않습니다. 운임이면: 마크업표.xlsx 에 운송 코드(코드에 TRN 이 든 "
+                       "품목)가 있어야 운임을 그 코드의 품목 한 줄로 넣을 수 있습니다. 운송 코드를 넣은 뒤 「PO 정리해 줘」로 다시 하세요"
+                       "(어느 코드인지 모르면 대표에게 물어 주세요). 그 밖의 금액이거나 이 PO 를 손으로 처리하기로 했으면 "
+                       "po-hold 로 따로 두면 다시 읽지 않습니다")
     return reasons
 
 

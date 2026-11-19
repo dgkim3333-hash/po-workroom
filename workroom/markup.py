@@ -263,6 +263,7 @@ class AddReport:
     backup: Path | None = None
     no_category: list[str] = field(default_factory=list)    # 새로 넣었는데 분류가 없는 품목
     new_category: list[str] = field(default_factory=list)   # 새로 넣은 분류가 넣기 전 표에 없던 것. 「품목 (분류)」
+    filled: list[str] = field(default_factory=list)         # 이미 있던 줄의 빈 칸만 채운 것(공장코드표의 빈 사양 코드)
 
 
 def _locked(path: Path) -> bool:

@@ -16,6 +16,7 @@ import openpyxl
 from openpyxl.styles import Font
 
 from workroom.backup import backup_copy
+from workroom.juso import has_hangul
 
 CUSTOMER_FILE = "고객표.xlsx"
 SHORT_COLUMN = "약칭"
@@ -46,6 +47,15 @@ class ShortTaken(CustomerError):
                          "잇고, 다른 회사면 고객표에 다른 약칭으로 직접 넣어 주세요")
 
 
+class NoEnglishShort(CustomerError):
+    """새 줄의 약칭이 한글뿐일 때(영문 상호 · 영어 약칭이 없음). 공장 · 회사 시스템은 영어만 쓰므로 만들지 않는다(설계 24.14)."""
+
+    def __init__(self, customer: str):
+        self.customer = customer
+        super().__init__(f"'{customer}' 의 영어 이름(영문 상호)이 없어 고객표에 새 줄을 만들지 않았습니다. 공장 · 회사 시스템은 영어만 "
+                         "쓰므로 한글 이름을 약칭으로 쓰지 않습니다. 고객표에 이 고객의 영어 약칭 · 영문 상호 · 주소를 직접 넣어 주세요")
+
+
 def _same_company(a: str, b: str) -> bool:
     """영문 상호 둘이 같은 회사인가(대소문자 · Co., Ltd 꼬리 차이는 무시)."""
     return bool(a and b) and (_norm(a) == _norm(b) or _norm(short_from_english(a)) == _norm(short_from_english(b)))
@@ -58,6 +68,8 @@ class Address:
     line1: str
     line2: str
     note: str    # 확인 칸(프로그램이 넣은 주소라 사람이 한 번 봐야 할 때 글자가 있다)
+    similar: bool = False   # 고객 이름이 고객표 글자(keyword)에 일부만 맞고 영문 상호가 다른 회사로 보임 — 쓰기 전에 확인
+    keyword: str = ""       # 맞은 「고객명에 들어가는 글자」
 
 
 def _norm(text) -> str:
@@ -116,11 +128,80 @@ def _contains(name: str, key: str) -> bool:
     return re.search(before + re.escape(key) + after, name) is not None
 
 
+def _best(table: list[tuple[str, str]], customer: str) -> tuple[str, str] | None:
+    """고객명에 맞는 (글자, 약칭). 여러 줄이 맞으면 글자가 긴 쪽."""
+    name = _norm(customer)
+    hits = [(len(key), short, key) for key, short in table if _contains(name, key)]
+    if not hits:
+        return None
+    _, short, key = max(hits)
+    return key, short
+
+
 def short_name(table: list[tuple[str, str]], customer: str) -> str | None:
     """고객명에 맞는 약칭. 없으면 None. 여러 줄이 맞으면 글자가 긴 쪽."""
-    name = _norm(customer)
-    hits = [(len(key), short) for key, short in table if _contains(name, key)]
-    return max(hits)[1] if hits else None
+    best = _best(table, customer)
+    return best[1] if best else None
+
+
+def _core(text: str) -> str:
+    """견주기용 회사 이름: (주) · Co., Ltd 꼬리를 떼고, 영문자 · 숫자 · 한글만 남겨 낱말 사이를 빈칸 하나로."""
+    return " ".join(re.sub(r"[^0-9a-z가-힣]+", " ", _norm(short_from_english(plain_name(text)))).split())
+
+
+def _word_in(part: str, whole: str) -> bool:
+    return bool(part) and re.search(r"(?<![0-9a-z])" + re.escape(part) + r"(?![0-9a-z])", whole) is not None
+
+
+def is_similar(customer: str, keyword: str, names: list[str], english: str = "") -> bool:
+    """고객 이름이 고객표의 짧은 영문 글자에만 맞고, 그 약칭의 영문 상호와는 다른 회사로 보이나(검증2 P10).
+
+    예: 글자 ACME · 영문 상호 ACME COOLING CO., LTD 인데 PO 고객이 ACME Labs Inc. 이면 참. 고객 이름이 글자 그대로이거나
+    (ACME), 영문 상호와 같거나 서로 낱말째 들어 있으면(ACME Cooling Co., Ltd. Korea) 거짓. 한글 고객 이름 · 한글 글자 ·
+    영문 상호가 없는 줄은 견줄 수 없어 거짓(사람이 이은 줄로 본다). PO 의 영문 상호(english)가 그 약칭의 영문 상호와 같은
+    회사여도 거짓.
+    """
+    if has_hangul(customer) or not keyword.isascii():
+        return False
+    if english and any(_same_company(english, n) for n in names):
+        return False
+    cores = [_core(n) for n in names if n and not has_hangul(n)]
+    cores = [c for c in cores if c]
+    if not cores:
+        return False
+    mine = _core(customer)
+    if mine == _core(keyword):
+        return False
+    return not any(mine == c or _word_in(c, mine) or _word_in(mine, c) for c in cores)
+
+
+def similar_name(path: Path, customer: str, english: str = "") -> Address | None:
+    """고객표에서 이 고객에 맞은 줄이 「비슷한 이름」(is_similar)이면 그 약칭의 영문 상호 · 주소(주소가 없으면 빈 칸), 아니면 None."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    header, rows = _read(path)
+    best = _best(_table(header, rows), customer)
+    if best is None:
+        return None
+    keyword, short = best
+    at = {column: header.index(column) if column in header else None for column in ALL_COLUMNS}
+    mine = [row for row in rows if _cell(row, at[SHORT_COLUMN]) == short]
+    names = [_cell(row, at[NAME_COLUMN]) for row in mine if _cell(row, at[NAME_COLUMN])]
+    if not is_similar(customer, keyword, names, english):
+        return None
+    with_line = next((row for row in mine if _cell(row, at[NAME_COLUMN]) and _cell(row, at[LINE1_COLUMN])), None)
+    if with_line is None:
+        return Address(short, names[0], "", "", "", True, keyword)
+    return Address(short, _cell(with_line, at[NAME_COLUMN]), _cell(with_line, at[LINE1_COLUMN]), _cell(with_line, at[LINE2_COLUMN]),
+                   _cell(with_line, at[NOTE_COLUMN]), True, keyword)
+
+
+def similar_note(customer: str, found: Address) -> str:
+    """「비슷한 이름」 알림. 같은 회사면 잇고, 다른 회사면 영어 약칭을 정하게 한다."""
+    return (f"고객 이름 '{customer}' 이 고객표의 글자 '{found.keyword}'(약칭 {found.short} · 영문 상호 {found.name})에 일부만 맞습니다. "
+            f"다른 회사일 수 있어 그 약칭 · 주소를 쓰지 않았습니다. 같은 회사면 「customer-link {found.short} \"{customer}\"」로 잇고, "
+            f"다른 회사면 추출 JSON 의 고객영문약칭 칸에 이 회사의 영어 이름을 적어 다시 실행하세요")
 
 
 def short_owner(path: Path, short: str, name: str) -> str | None:
@@ -147,20 +228,26 @@ def _owner(rows: list[tuple[str, str, str]], short: str, name: str) -> str | Non
     return None
 
 
-def find_address(path: Path, customer: str) -> Address | None:
-    """그 고객의 영문 상호 · 주소. 같은 약칭의 줄 가운데 주소가 적힌 줄을 쓴다. 없으면 None."""
+def find_address(path: Path, customer: str, english: str = "") -> Address | None:
+    """그 고객의 영문 상호 · 주소. 같은 약칭의 줄 가운데 주소가 적힌 줄을 쓴다. 없으면 None.
+
+    고객 이름이 짧은 글자에만 맞고 영문 상호가 다른 회사로 보이면 similar 가 참이다(부르는 쪽이 그대로 쓰지 않는다).
+    """
     path = Path(path)
     if not path.exists():
         return None
     header, rows = _read(path)
-    short = short_name(_table(header, rows), customer)
-    if short is None:
+    best = _best(_table(header, rows), customer)
+    if best is None:
         return None
+    keyword, short = best
     at = {column: header.index(column) if column in header else None for column in ALL_COLUMNS}
+    names = [_cell(row, at[NAME_COLUMN]) for row in rows if _cell(row, at[SHORT_COLUMN]) == short and _cell(row, at[NAME_COLUMN])]
+    similar = is_similar(customer, keyword, names, english)
     for row in rows:
         if _cell(row, at[SHORT_COLUMN]) == short and _cell(row, at[NAME_COLUMN]) and _cell(row, at[LINE1_COLUMN]):
             return Address(short, _cell(row, at[NAME_COLUMN]), _cell(row, at[LINE1_COLUMN]), _cell(row, at[LINE2_COLUMN]),
-                           _cell(row, at[NOTE_COLUMN]))
+                           _cell(row, at[NOTE_COLUMN]), similar, keyword)
     return None
 
 
@@ -184,7 +271,7 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
                  now: datetime | None = None) -> str:
     """고객표에 주소를 적는다. 그 고객의 줄이 있으면 그 줄에, 없으면 새 줄에. 이미 주소가 있으면 건드리지 않는다. 약칭을 돌려준다.
 
-    새 줄의 약칭은 new_short(주면), 아니면 영문 상호에서 만든다. line1 이 비면 약칭 · 고객명만 적는다(영문 상호 · 주소는 비움).
+    새 줄의 약칭은 new_short(주면), 아니면 영문 상호에서 만든다. 그 약칭에 한글이 있으면 쓰지 않고 NoEnglishShort(24.14). line1 이 비면 약칭 · 고객명만 적는다(영문 상호 · 주소는 비움).
     그 약칭이 고객표에 이미 다른 회사(영문 상호가 다르거나, 영문 상호를 몰라 같은 회사인지 알 수 없음)의 것이면 쓰지 않고 ShortTaken.
     고치기 전에 고객표를 같은 폴더의 백업 폴더에 복사해 둔다.
     """
@@ -219,7 +306,12 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
     used = [r for r in range(2, ws.max_row + 1) if any(ws.cell(r, c).value not in (None, "") for c in range(1, len(header) + 1))]
     table = [(_norm(text(r, KEYWORD_COLUMN)), text(r, SHORT_COLUMN)) for r in used
              if text(r, SHORT_COLUMN) and _norm(text(r, KEYWORD_COLUMN))]
-    short = short_name(table, customer)
+    best = _best(table, customer)
+    short = best[1] if best else None
+    if short is not None and (new_short or short_from_english(name)):
+        names = [text(r, NAME_COLUMN) for r in used if text(r, SHORT_COLUMN) == short and text(r, NAME_COLUMN)]
+        if is_similar(customer, best[0], names, name):
+            short = None          # 다른 회사로 보이는 짧은 글자 줄은 쓰지 않고, 정해 준 영어 이름으로 새 줄(P10)
     if short is not None:
         same = [r for r in used if text(r, SHORT_COLUMN) == short]
         if any(text(r, LINE1_COLUMN) for r in same):
@@ -228,6 +320,9 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
         row_no = same[0]
     else:
         short = new_short or short_from_english(name) or plain_name(customer)
+        if has_hangul(short):      # 한글 약칭 줄은 만들지 않는다(24.14) — 다음 PO 가 「약칭에 한글」로 멈추게 된다
+            wb.close()
+            raise NoEnglishShort(customer)
         owner = _owner([(text(r, SHORT_COLUMN), text(r, KEYWORD_COLUMN), text(r, NAME_COLUMN)) for r in used], short, name)
         if owner is not None:
             wb.close()
