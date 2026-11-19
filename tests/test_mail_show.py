@@ -221,5 +221,13 @@ def test_my_mail_with_unknown_time_does_not_decide_turn():
     mine = meta("m2", "", "me@acme.example")
     w = waiting([a, mine], settings(), date(2026, 11, 21))
     assert w["우리차례"] == "판단 불가: 보낸 시각 모름" and w["기다린날"] == 1
+    assert w["기다린날추정"] is True
+    # 마지막 바깥 메일의 시각을 모르고 내 메일이 있으면 역시 판단 불가
+    a2 = meta("m4", "2026-11-20T09:00:00+09:00", "b@beta.example")
+    b2 = meta("m5", "", "b@beta.example")
+    mine3 = meta("m6", "2026-11-19T09:00:00+09:00", "me@acme.example")
+    w2 = waiting([a2, b2, mine3], settings(), date(2026, 11, 21))
+    assert w2["우리차례"] == "판단 불가: 보낸 시각 모름" and w2["기다린날추정"] is True
+    assert w2["기다린날"] is None
     mine2 = meta("m3", "2026-11-21T09:00:00+09:00", "me@acme.example")
     assert waiting([a, mine, mine2], settings(), date(2026, 11, 22))["우리차례"] is False

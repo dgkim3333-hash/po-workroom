@@ -251,7 +251,7 @@ def waiting(metas: list[dict], settings: MailSettings, today: date) -> dict:
         return res
     last = outside[-1]
     res["마지막바깥메일"] = last["메일ID"]
-    broken = when(last) is _LAST or when(last) == _LAST
+    broken = when(last) == _LAST
     res["기다린날추정"] = bool(last.get("보낸시각추정")) or broken
     res["기다린날"] = None if broken else (today - when(last).date()).days
     days = settings.factory_days if _is_factory(_domain(_addr(last)), settings) else settings.customer_days
@@ -261,10 +261,14 @@ def waiting(metas: list[dict], settings: MailSettings, today: date) -> dict:
     elif not sent:
         res["우리차례"] = "회신 여부 모름(보낸 메일 없음)"
     else:
-        if any(when(m) != _LAST and when(m) > when(last) for m in sent):
+        if broken:
+            res["우리차례"] = "판단 불가: 보낸 시각 모름"  # 마지막 바깥 메일의 시각을 모른다
+            res["기다린날추정"] = True
+        elif any(when(m) != _LAST and when(m) > when(last) for m in sent):
             res["우리차례"] = False
         elif any(when(m) == _LAST for m in sent):
             res["우리차례"] = "판단 불가: 보낸 시각 모름"  # 시각 모르는 내 메일이 답일 수 있다
+            res["기다린날추정"] = True
         else:
             res["우리차례"] = True
     return res
