@@ -110,14 +110,20 @@ class _KoreanParser(argparse.ArgumentParser):
 
 
 def _broken_excel_name(error: BaseException) -> str:
-    """잘리거나 망가진 엑셀을 열다 난 오류에서 그 파일 이름을 찾는다(가장 안쪽에서 연 .xlsx)."""
+    """잘리거나 망가진 엑셀을 열다 난 오류에서 그 파일 이름을 찾는다. 모르면 빈 글자.
+
+    파일을 실제로 연 곳(zipfile.ZipFile 의 file · openpyxl load_workbook 의 filename)에 적힌 경로만 믿는다.
+    """
     name = ""
     tb = error.__traceback__
     while tb is not None:
-        for key in ("filename", "file", "path", "xlsx"):
-            value = tb.tb_frame.f_locals.get(key)
-            if isinstance(value, (str, Path)) and str(value).lower().endswith((".xlsx", ".xlsm")):
-                name = Path(value).name
+        frame = tb.tb_frame
+        module = Path(frame.f_code.co_filename)
+        if module.name == "zipfile.py" or "zipfile" in module.parts or "openpyxl" in module.parts:
+            for key in ("file", "filename"):
+                value = frame.f_locals.get(key)
+                if isinstance(value, (str, Path)) and str(value).lower().endswith((".xlsx", ".xlsm")):
+                    name = Path(value).name
         tb = tb.tb_next
     return name
 
@@ -1123,8 +1129,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except (zipfile.BadZipFile, InvalidFileException) as e:   # 잘리거나 망가진 엑셀(키인 · T&C 등, 검증2 M13)
         name = _broken_excel_name(e)
-        print(f"{'엑셀 파일 ' + name + ' 를' if name else '엑셀 파일을'} 열지 못했습니다(파일이 잘렸거나 망가졌습니다). 백업 폴더의 사본으로 "
-              "바꾸거나 대표에게 알려 주세요. 이 명령은 아무것도 바꾸지 않고 멈췄습니다")
+        print(f"{'엑셀 파일 ' + name + ' 이' if name else '엑셀 파일 하나가'} 망가져(잘렸거나 엑셀 파일이 아님) 이 명령을 멈췄습니다. "
+              "백업 폴더의 사본으로 바꾸거나 대표에게 알려 주세요")
         return 1
 
 

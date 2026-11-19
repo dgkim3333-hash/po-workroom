@@ -122,7 +122,10 @@ def _clean_po_leftovers(data: Path, settings: Settings, po_no: str, print_: str,
         return [], SHIPPED_REFUSAL
     file1, file2, ledger_po, ledger_markup, tc_file = output_paths(data, settings, po_no)
     files = [data / n for n in names] + [tc_file, keyin_path(data, po_no)] + ([file1, file2] if settings.extras else [])
-    files = list(dict.fromkeys(f for f in files if f.is_file()))
+    kept_pos, kept_files = _success_outputs(data, settings)   # 성공한 PO 의 결과 · 줄은 어떤 경우에도 건드리지 않는다
+    files = list(dict.fromkeys(f for f in files if f.is_file() and _path_key(f) not in kept_files))
+    if po_no in kept_pos:
+        return [], f"PO번호 {po_no} 는 처리가 끝난(성공) PO 입니다. 다시 만들려면 「PO번호 {po_no} 다시 처리해 줘」라고 하세요"
     accum = ledger_path(data)
     locked = [p.name for p in files + [accum, ledger_po, ledger_markup, data / TP_RECORD] if is_locked(p)]
     if locked:
@@ -162,6 +165,24 @@ def _clean_po_leftovers(data: Path, settings: Settings, po_no: str, print_: str,
     if tp_back:
         done.append(f"TP {tp_back}건(「아직 쓰지 않음」으로)")
     return done, None
+
+
+def _path_key(path: Path) -> str:
+    """같은 파일인지 볼 때 쓰는 열쇠. Windows 는 파일 이름의 대소문자를 가리지 않는다."""
+    return str(Path(path)).casefold()
+
+
+def _success_outputs(data: Path, settings: Settings) -> tuple[set[str], set[str]]:
+    """지금 성공 상태인 PO번호들(적힌 그대로)과 그 결과 파일 자리들(_path_key)."""
+    pos = {row.get("PO번호", "") for row in latest_by_fingerprint(data).values() if row.get("상태") == SUCCESS}
+    pos.discard("")
+    files = set()
+    for po in pos:
+        file1, file2, _, _, tc_file = output_paths(data, settings, po)
+        for path in (file1, file2, tc_file):
+            files.update(_path_key(q) for q in with_old_copy(path, data))
+        files.add(_path_key(keyin_path(data, po)))
+    return pos, files
 
 
 def _resume_unfinished(data: Path, settings: Settings, print_: str, po_no: str, now: datetime) -> tuple[list[str], str | None]:
@@ -467,37 +488,56 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
 
 
 def _clean_unfinished_po(data: Path, po_no: str, now: datetime) -> str | None:
-    """성공 기록이 없는데 결과 파일 · PO누적 줄이 남은 PO(정리가 중간에 멈춤)를 치운다. 치울 것이 없으면 None."""
+    """성공 기록이 없는데 결과 파일 · PO누적 줄이 남은 PO(정리가 중간에 멈춤)를 치운다. 치울 것이 없으면 None.
+
+    사용자가 적은 표기(po-1001 · PO1001 …)가 성공한 PO 와 같은 PO 면 아무것도 치우지 않고 기록된 표기를 알려 준다.
+    치울 때는 표시 · 처리기록 · PO누적에 적힌 PO번호 그대로 치운다.
+    """
+    done_pos = sorted({row.get("PO번호", "") for row in success_like_po(data, po_no)})
+    if done_pos:
+        shown = " · ".join(f"「PO번호 {p} 다시 처리해 줘」" for p in done_pos)
+        return (f"PO번호 {po_no} 는 처리 기록에 {', '.join(done_pos)} 로 적혀 있습니다. 다시 만들려면 {shown}라고 하세요. "
+                "아무것도 바꾸지 않았습니다")
     try:
         settings = load_settings(data)
     except ConfigError as e:
         return f"{e}. 아무것도 바꾸지 않았습니다"
-    file1, file2, _, _, tc_file = output_paths(data, settings, po_no)
-    files = [q for p in ((file1, file2, tc_file) if settings.extras else (tc_file,)) for q in with_old_copy(p, data)]
-    files = [p for p in files + [keyin_path(data, po_no)] if p.is_file()]
-    marks = [body for _, body in _working_marks(data) if po_key(body["PO번호"]) == po_key(po_no)]
+    key = po_key(po_no)
+    marks = [body for _, body in _working_marks(data) if po_key(body["PO번호"]) == key]
     try:
-        rows = [r for r in read_ledger(data) if r.po_no == po_no]
+        rows = [r for r in read_ledger(data) if po_key(r.po_no) == key]
     except AccumError as e:
         return f"{e}. 아무것도 바꾸지 않았습니다"
-    if not files and not rows and not marks:
+    checks = [r for r in latest_by_fingerprint(data).values() if r.get("상태") == CHECK and po_key(r.get("PO번호", "")) == key]
+    spellings = list(dict.fromkeys([b["PO번호"] for b in marks] + [r.get("PO번호", "") for r in checks]
+                                   + [r.po_no for r in rows] + [po_no]))
+    spellings = [s for s in spellings if s]
+    _, kept_files = _success_outputs(data, settings)
+    files: dict[str, list[Path]] = {}
+    for spelling in spellings:
+        file1, file2, _, _, tc_file = output_paths(data, settings, spelling)
+        found = [q for p in ((file1, file2, tc_file) if settings.extras else (tc_file,)) for q in with_old_copy(p, data)]
+        files[spelling] = [p for p in found + [keyin_path(data, spelling)] if p.is_file() and _path_key(p) not in kept_files]
+    if not any(files.values()) and not rows and not marks:
         return None
     if is_locked(data / RECORD_FILE):
         return f"{RECORD_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 말해 주세요"
     done: list[str] = []
-    for body in marks or [{"원본지문": "", "파일": []}]:
-        part, problem = _clean_po_leftovers(data, settings, po_no, body["원본지문"],
-                                            list(body.get("파일") or []) + [str(p.relative_to(data)) for p in files], now)
+    jobs = [(b["PO번호"], b["원본지문"], list(b.get("파일") or [])) for b in marks]
+    jobs += [(s, "", []) for s in spellings if s not in {b["PO번호"] for b in marks}]
+    for spelling, print_, names in jobs:
+        names = names + [str(p.relative_to(data)) for p in files.get(spelling, [])]
+        part, problem = _clean_po_leftovers(data, settings, spelling, print_, names, now)
         if problem:
             return f"{problem}. 다 치우지 못했습니다" if done else f"{problem}. 아무것도 바꾸지 않았습니다"
         done += [d for d in part if d not in done]
     _drop_marks(data, po_no=po_no)
-    for other in latest_by_fingerprint(data).values():   # 「같은 이름의 결과 파일」 확인필요는 바로 다시 읽히게 취소로
-        if other.get("상태") == CHECK and other.get("PO번호") == po_no:
-            new = {"처리일시": _stamp(now), "원본파일": other.get("원본파일", ""), "원본지문": other.get("원본지문", ""),
-                   "상태": CANCEL, "PO번호": po_no, "고객명": other.get("고객명", ""), "사유": "다시 처리 요청(멈춘 정리 치움)"}
-            new.update(context_prints(data, other.get("고객명", "")))
-            append_record(data, new)
+    for other in checks:   # 「같은 이름의 결과 파일」 확인필요는 바로 다시 읽히게 취소로
+        new = {"처리일시": _stamp(now), "원본파일": other.get("원본파일", ""), "원본지문": other.get("원본지문", ""),
+               "상태": CANCEL, "PO번호": other.get("PO번호", ""), "고객명": other.get("고객명", ""),
+               "사유": "다시 처리 요청(멈춘 정리 치움)"}
+        new.update(context_prints(data, other.get("고객명", "")))
+        append_record(data, new)
     _append_text(data / RUN_LOG, f"{_stamp(now)} 다시처리 {po_no} 멈춘 정리 치움 {', '.join(done)}")
     return (f"PO번호 {po_no} 는 처리된 기록이 없지만 중간에 멈춘 정리가 남긴 것이 있어 치웠습니다({', '.join(done) or '없음'} — "
             "파일은 백업 폴더에 사본). 이제 PO 정리를 하면 다시 만듭니다")

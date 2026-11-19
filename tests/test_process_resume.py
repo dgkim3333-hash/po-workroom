@@ -170,3 +170,50 @@ def test_ledger_rows_of_po_without_success_are_replaced_not_doubled(work):
 def test_reprocess_without_anything_left_still_says_no_record(work):
     repo, data = work
     assert reprocess(repo, "PO-9999", NOW) == "PO번호 PO-9999 로 처리된 기록이 없습니다"
+
+
+# ---- 표기가 다른 PO번호로 다시 처리(검증2 H2 검토): 성공한 결과를 치우지 않는다 ----
+@pytest.mark.parametrize("spelling", ["po-1001", "PO1001", "po 1001"])
+def test_reprocess_other_spelling_of_successful_po_changes_nothing(work, spelling):
+    repo, data = work
+    pdf, js = put_po(data)
+    assert process_one(repo, js, NOW).status == "성공"
+    tc, ki = data / "T&C출력" / "T&C_PO-1001.xlsx", data / "키인파일출력" / "키인_PO-1001.xlsx"
+    before = {p: p.read_bytes() for p in (tc, ki, data / "T&C출력" / "누적장부_PO값.xlsx", data / "PO누적" / "PO누적.xlsx")}
+    message = reprocess(repo, spelling, LATER)
+    assert "PO번호 PO-1001 다시 처리해 줘" in message, message
+    assert {p: p.read_bytes() for p in before} == before
+    assert latest_by_fingerprint(data)[fingerprint(pdf)]["상태"] == "성공"
+    assert pending(data, LATER.date()) == [] and not list((data / "백업").glob("T&C_*"))
+
+
+def test_reprocess_other_spelling_with_stale_mark_keeps_success(work, monkeypatch):
+    repo, data = work
+    pdf, js = put_po(data)
+    with monkeypatch.context() as m:
+        crash_before(m, "_drop_marks")
+        with pytest.raises(Crash):
+            process_one(repo, js, NOW)
+    assert latest_by_fingerprint(data)[fingerprint(pdf)]["상태"] == "성공" and marks(data)
+    message = reprocess(repo, "PO1001", LATER)
+    assert "PO번호 PO-1001 다시 처리해 줘" in message, message
+    assert (data / "T&C출력" / "T&C_PO-1001.xlsx").exists() and (data / "키인파일출력" / "키인_PO-1001.xlsx").exists()
+    assert len(ledger_rows(data, "누적장부_PO값.xlsx")) == 4 and len(po_rows(data)) == 4
+    assert latest_by_fingerprint(data)[fingerprint(pdf)]["상태"] == "성공"
+
+
+def test_unfinished_leftover_under_other_spelling_is_cleaned_with_recorded_number(work, monkeypatch):
+    """성공 기록이 없을 때는 사용자가 다르게 적어도(po1001) 표시 · 기록에 적힌 PO번호로 치운다."""
+    repo, data = work
+    _, js = put_po(data)
+    with monkeypatch.context() as m:
+        crash_after(m, "update_ledger")
+        with pytest.raises(Crash):
+            process_one(repo, js, NOW)
+    message = reprocess(repo, "po1001", LATER)
+    assert "치웠습니다" in message, message
+    assert po_rows(data) == [] and marks(data) == []
+    assert not (data / "T&C출력" / "T&C_PO-1001.xlsx").exists()
+    outcome = process_one(repo, js, datetime(2026, 11, 9, 16, 10, 0))
+    assert outcome.status == "성공", outcome.reasons
+    assert len(po_rows(data)) == 4

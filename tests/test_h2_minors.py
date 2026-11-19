@@ -59,7 +59,8 @@ def test_truncated_keyin_file_gives_plain_message_with_name(work, capsys, size):
     code = main(["--repo", str(repo), "keyin-customer"])
     out = capsys.readouterr().out
     assert code == 1, out
-    assert "키인_PO-1001.xlsx" in out and "열지 못했습니다" in out
+    assert "엑셀 파일 키인_PO-1001.xlsx 이 망가져" in out and "Traceback" not in out
+    assert "아무것도 바꾸지 않고" not in out
 
 
 # ---- 명령 줄 오류는 쉬운 한국어 + 그 명령의 사용법(M7) ----
@@ -123,3 +124,17 @@ def test_zero_comma_amount_stops_po_with_reason(work):
     assert outcome.status == "확인필요"
     assert "천 단위 표시인지 소수점인지" in outcome.reasons[0], outcome.reasons
     assert not (data / "T&C출력" / "T&C_PO-1001.xlsx").exists()
+
+
+def test_broken_excel_name_only_from_the_place_that_opened_it():
+    """메모리 사본(BytesIO)으로 열었거나 이름을 확실히 모르면 이름을 짐작하지 않는다."""
+    import io
+    import zipfile
+    from workroom.__main__ import _broken_excel_name
+
+    def opener():
+        path = "엉뚱한_이름.xlsx"   # noqa: F841  (연 곳이 아닌 변수 이름은 믿지 않는다)
+        zipfile.ZipFile(io.BytesIO(b"not a zip"))
+    with pytest.raises(zipfile.BadZipFile) as caught:
+        opener()
+    assert _broken_excel_name(caught.value) == ""
