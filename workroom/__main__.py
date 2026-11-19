@@ -32,6 +32,7 @@
   site-method             회사 사이트를 볼 방식(크롬확장 → playwright → 화면캡처 중 「안 됨」이 아닌 첫 방식)과 기록
   site-method-record <방식> <됨|안 됨> [--reason 이유]   사용자가 말한 대로 방식의 결과를 기록(「안 됨」은 이유 필수 · 다시 권하지 않음)
   site-wait               회사 사이트에서 품목 하나를 조회한 뒤 10~15초 무작위로 쉬기
+  mail-take               메일입력 폴더의 .eml · .msg 를 보관함에 가져오고 원본은 가져온메일 폴더로 옮김. 첫 줄 「결과: 가져옴 n통(새 a · 이미 있던 b)」 + JSON 한 줄
   pc-setup                PC 준비(기본 MCP 서버 · 전역 지침 · 붙여 넣을 Claude 지침)
   samples --out <폴더>     가짜 ACME PO PDF 만들기(개발용)
 """
@@ -84,6 +85,7 @@ def _parser() -> argparse.ArgumentParser:
     add.add_argument("entries", nargs="+", metavar="코드=율[:분류]")
     add.add_argument("--source", default="직접 입력")
     sub.add_parser("factory-missing")
+    sub.add_parser("mail-take")
     sub.add_parser("site-method")
     smr = sub.add_parser("site-method-record")
     smr.add_argument("method")
@@ -488,6 +490,20 @@ def _run(args) -> int:
         return 0
     if args.command == "factory-missing":
         return _factory_missing(repo)
+    if args.command == "mail-take":
+        from workroom.mail.parse import KST
+        from workroom.mail.settings import ensure_mail_folders
+        from workroom.mail.take import take_inbox
+        data = data_folder(repo)
+        ensure_mail_folders(data)
+        r = take_inbox(data, datetime.now(KST))
+        if r.mail_ids:
+            print(f"결과: 가져옴 {len(r.mail_ids)}통(새 {r.new} · 이미 있던 {r.already})")
+        else:
+            print("결과: 메일입력에 메일이 없습니다")
+        print(json.dumps({"메일": r.mail_ids, "읽지못함": [f"{n}: {why}" for n, why in r.unreadable],
+                          "못옮김": r.unmovable}, ensure_ascii=False))
+        return 0
     if args.command in ("site-method", "site-method-record", "site-wait"):
         from workroom import site_method as sm
         if args.command == "site-wait":
