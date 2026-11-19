@@ -131,3 +131,26 @@ def test_process_output_says_how_many_ledger_rows_and_how_to_find_factory_codes(
     assert out.splitlines()[0] == "결과: 성공", out
     assert "PO누적.xlsx 에 이 PO 의 품목 4줄을 더했습니다" in out
     assert "공장코드 사이트에서 찾아 줘" in out and "캡처" in out
+
+
+def test_po_hold_by_po_number_of_a_done_po_says_already_done(work, capsys):
+    """검증2 E2 M-2."""
+    repo, data = work
+    _, js = put_po(data)
+    process_one(repo, js, NOW)
+    code, out = run(capsys, "--repo", str(repo), "po-hold", "PO-1001", "--note", "x")
+    assert code == 1 and "이미 정리" in out and "찾지 못했습니다" not in out, out
+
+
+def test_po_copy_matches_by_fingerprint_not_name(work, capsys):
+    """검증2 E2 M-3: 같은 이름의 다른 파일이 PO입력 에 있어도 기록된 지문의 원본을 복사한다."""
+    repo, data = work
+    pdf, js = put_po(data)
+    process_one(repo, js, NOW)
+    original = pdf.read_bytes()
+    pdf.rename(data / "PO입력" / "renamed.pdf")
+    (data / "PO입력" / "ACME_PO_1001.pdf").write_bytes(b"%PDF a different file")
+    code, out = run(capsys, "--repo", str(repo), "po-copy", "PO-1001")
+    assert code == 0, out
+    copy = work_names(data, fingerprint(data / "PO입력" / "renamed.pdf"))[0]
+    assert copy.read_bytes() == original

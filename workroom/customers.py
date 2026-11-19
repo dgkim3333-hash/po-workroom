@@ -56,6 +56,10 @@ class NoEnglishShort(CustomerError):
                          "쓰므로 한글 이름을 약칭으로 쓰지 않습니다. 고객표에 이 고객의 영어 약칭 · 영문 상호 · 주소를 직접 넣어 주세요")
 
 
+class SimilarName(CustomerError):
+    """고객 이름이 고객표의 짧은 글자에만 맞고 그 줄은 다른 회사(영문 상호가 다름)로 보일 때. 고객표는 그대로다(검증2 P10 · E2)."""
+
+
 def _same_company(a: str, b: str) -> bool:
     """영문 상호 둘이 같은 회사인가(대소문자 · Co., Ltd 꼬리 차이는 무시)."""
     return bool(a and b) and (_norm(a) == _norm(b) or _norm(short_from_english(a)) == _norm(short_from_english(b)))
@@ -308,9 +312,14 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
              if text(r, SHORT_COLUMN) and _norm(text(r, KEYWORD_COLUMN))]
     best = _best(table, customer)
     short = best[1] if best else None
-    if short is not None and (new_short or short_from_english(name)):
+    if short is not None:
         names = [text(r, NAME_COLUMN) for r in used if text(r, SHORT_COLUMN) == short and text(r, NAME_COLUMN)]
         if is_similar(customer, best[0], names, name):
+            if not (new_short or short_from_english(name)):    # 새 줄을 만들 영어 이름이 없으면 그 줄에도 쓰지 않는다(E2)
+                wb.close()
+                raise SimilarName(f"고객 이름 '{customer}' 이 고객표의 글자 '{best[0]}'(약칭 {short} · 영문 상호 {names[0]})에 일부만 "
+                                  "맞습니다(비슷한 이름). 다른 회사일 수 있어 고객표에 쓰지 않았습니다. 같은 회사면 "
+                                  f"「customer-link {short} \"{customer}\"」로 잇고, 다른 회사면 새 고객으로 영어 이름(고객영문약칭)을 정해 주세요")
             short = None          # 다른 회사로 보이는 짧은 글자 줄은 쓰지 않고, 정해 준 영어 이름으로 새 줄(P10)
     if short is not None:
         same = [r for r in used if text(r, SHORT_COLUMN) == short]
@@ -318,6 +327,13 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
             wb.close()
             return short
         row_no = same[0]
+        have = next((text(r, NAME_COLUMN) for r in same if text(r, NAME_COLUMN)), "")
+        if have and name and not _same_company(have, name):     # 다른 회사의 영문 상호를 그 줄에 쓰지 않는다
+            wb.close()
+            raise SimilarName(f"고객표의 약칭 {short} 줄은 영문 상호가 '{have}' 인데 이 PO 는 '{name}' 입니다. 다른 회사일 수 있어 "
+                              f"고객표에 쓰지 않았습니다. 같은 회사면 「customer-link {short} \"{customer}\"」, 다른 회사면 새 고객으로 "
+                              "영어 이름(고객영문약칭)을 정해 주세요")
+        row_no = next((r for r in same if text(r, NAME_COLUMN)), row_no)   # 영문 상호가 적힌 줄에 주소를 채운다
     else:
         short = new_short or short_from_english(name) or plain_name(customer)
         if has_hangul(short):      # 한글 약칭 줄은 만들지 않는다(24.14) — 다음 PO 가 「약칭에 한글」로 멈추게 된다
@@ -331,7 +347,8 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
         ws.cell(row_no, at[SHORT_COLUMN], short)
         ws.cell(row_no, at[KEYWORD_COLUMN], plain_name(customer))
     if line1:
-        ws.cell(row_no, at[NAME_COLUMN], name or customer)
+        if not text(row_no, NAME_COLUMN):           # 이미 적힌 영문 상호는 바꾸지 않는다
+            ws.cell(row_no, at[NAME_COLUMN], name or customer)
         ws.cell(row_no, at[LINE1_COLUMN], line1)
         ws.cell(row_no, at[LINE2_COLUMN], line2 or None)
     ws.cell(row_no, at[NOTE_COLUMN], note or None)

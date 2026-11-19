@@ -497,24 +497,31 @@ def fill_blank_specs(data: Path, now: datetime) -> tuple[list[str], list[str]]:
         rows = read_ledger(data)
     except Exception as e:
         return [], [f"{ACCUM_FILE} 를 읽지 못해 사양 코드를 채우지 못했습니다: {e}"]
-    if any(wanted(r.part, r.factory, r.spec) for r in rows):
-        if is_locked(ledger_path(data)):
-            notes.append(f"{ACCUM_FILE} 가 엑셀에 열려 있어 빈 사양 코드를 채우지 못했습니다. 닫고 다시 하세요")
-        else:
-            def change(all_rows: list[LedgerRow]) -> list[LedgerRow]:
-                for row in all_rows:
-                    found = wanted(row.part, row.factory, row.spec)
-                    if found is not None:
-                        row.spec = found.spec
-                        if row.part not in filled:
-                            filled.append(row.part)
-                return all_rows
-            update_ledger(data, now, change)
+    ledger_needs = any(wanted(r.part, r.factory, r.spec) for r in rows)
+    keyins: list[Path] = []
     keyin_dir = data / KEYIN_OUT
     for path in sorted(keyin_dir.glob("키인_*.xlsx")) if keyin_dir.is_dir() else []:
         try:
-            if not any(wanted(r.part, r.factory, r.spec) for r in read_keyin(path).rows):
-                continue
+            if any(wanted(r.part, r.factory, r.spec) for r in read_keyin(path).rows):
+                keyins.append(path)
+        except Exception:
+            continue                                # 읽을 수 없는 키인 파일은 건드리지 않는다
+    targets = ([ledger_path(data)] if ledger_needs else []) + keyins
+    locked = [path.name for path in targets if is_locked(path)]
+    if locked:      # 하나라도 열려 있으면 아무것도 고치지 않는다(PO누적과 키인 파일이 어긋나지 않게)
+        return [], [f"엑셀에 열려 있어 빈 사양 코드를 채우지 못했습니다: {', '.join(locked)}. 닫고 다시 하세요"]
+    if ledger_needs:
+        def change(all_rows: list[LedgerRow]) -> list[LedgerRow]:
+            for row in all_rows:
+                found = wanted(row.part, row.factory, row.spec)
+                if found is not None:
+                    row.spec = found.spec
+                    if row.part not in filled:
+                        filled.append(row.part)
+            return all_rows
+        update_ledger(data, now, change)
+    for path in keyins:
+        try:
             for part in fill_factory(path, table, data / "백업", now):
                 if part not in filled:
                     filled.append(part)
@@ -528,16 +535,27 @@ def fill_blank_specs(data: Path, now: datetime) -> tuple[list[str], list[str]]:
 def retry_waiting(data: Path, now: datetime, skip: str = "") -> list[str]:
     """「아직 쓰지 않음」인 TP 가운데 지금 PO누적과 맞는 PO 가 딱 하나인 것을 넣는다(다시 처리 없이 · T&C 는 건드리지 않음).
 
-    맞는 PO 가 없으면 TP기록에 아무것도 더하지 않는다. 유효기간이 지난 TP 는 넣지 않는다(사용자 확인이 필요하다).
+    먼저 기다리던 TP 를 모두 맞춰 보고, 같은 PO 에 둘 이상 맞으면 그 PO 에는 아무것도 넣지 않고 알린다(use_waiting_tp 와 같음).
+    「넣는 중」(앞 실행이 넣다 꺼짐) TP 의 PO 는 다른 TP 에 주지 않는다(그 TP 는 「새 TP 왔어」로 마저 넣는다).
+    유효기간이 지난 TP 는 넣지 않고, 맞는 PO 가 있으면 알린다. 맞는 PO 가 없으면 TP기록에 아무것도 더하지 않는다.
     skip: 방금 tp-apply 로 따로 맞춰 본 TP 의 지문. 돌려주는 것은 사용자에게 보일 줄들.
     """
     data = Path(data)
-    waiting = [row for row in latest_tp(data).values() if row.get("상태") == WAIT and row.get("원본지문") != skip]
+    latest = latest_tp(data)
+    waiting = [row for row in latest.values() if row.get("상태") == WAIT and row.get("원본지문") != skip]
     if not waiting:
         return []
     if is_locked(data / TP_RECORD):
         return [f"{TP_RECORD} 가 엑셀에 열려 있어 기다리던 TP 를 다시 맞춰 보지 않았습니다. 닫고 다시 하세요"]
+    reserved = {row.get("PO번호", "") for row in latest.values() if row.get("상태") == APPLYING and row.get("PO번호")}
+    try:
+        ledger = read_ledger(data)
+    except Exception as e:
+        return [f"{ACCUM_FILE} 를 읽지 못해 기다리던 TP 를 다시 맞춰 보지 않았습니다: {e}"]
+    if reserved:       # 넣는 중인 PO 는 이미 TP 가 정해진 것으로 보고 후보에서 뺀다
+        ledger = [row for row in ledger if row.po_no not in reserved]
     lines: list[str] = []
+    by_po: dict[str, list[tuple[TpDoc, Path]]] = {}
     for rec in waiting:
         print_ = rec.get("원본지문", "")
         path = work_names(data, print_)[1]
@@ -547,12 +565,23 @@ def retry_waiting(data: Path, now: datetime, skip: str = "") -> list[str]:
             continue                                # 추출 JSON 이 없거나 깨졌으면 건너뛴다(새 TP 로 다시 읽으면 된다)
         if doc.fingerprint != print_:
             continue
+        if any(row.tp.strip() == doc.q_no for row in ledger):
+            continue                                # 이미 PO누적에 들어간 TP 는 다른 PO 에 맞추지 않는다(tp-apply 가 마무리)
+        if doc.valid_until < now.date():
+            late = match_tp(doc, ledger, now.date(), allow_expired=True)
+            if late.po_no is not None:
+                lines.append(f"기다리던 TP {doc.q_no} 가 PO {late.po_no} 에 맞지만 유효기간({doc.valid_until})이 지나 넣지 않았습니다. "
+                             "넣으려면 「새 TP 왔어」라고 한 뒤 확인하세요")
+            continue
+        found = match_tp(doc, ledger, now.date()).po_no
+        if found is not None:
+            by_po.setdefault(found, []).append((doc, path))
+    for po_no, docs in by_po.items():
+        if len(docs) > 1:
+            lines.append(f"TP 둘 이상({', '.join(d.q_no for d, _ in docs)})이 PO {po_no} 에 맞아 넣지 않았습니다 — 맞는 TP 하나만 남기세요")
+            continue
+        doc, path = docs[0]
         try:
-            ledger = read_ledger(data)
-            if any(row.tp.strip() == doc.q_no for row in ledger):
-                continue                            # 이미 PO누적에 들어간 TP 는 다른 PO 에 맞추지 않는다(tp-apply 가 마무리)
-            if match_tp(doc, ledger, now.date()).po_no is None:
-                continue
             outcome = apply_tp(data, path, now)
         except Exception as e:
             lines.append(f"기다리던 TP {doc.q_no} 를 다시 맞춰 보다 멈췄습니다: {e}")

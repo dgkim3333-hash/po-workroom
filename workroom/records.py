@@ -274,17 +274,20 @@ def _stamp(now: datetime) -> str:
 
 
 def _inbox_file(data: Path, name: str, print_: str) -> Path | None:
-    """PO입력 폴더(하위 폴더 제외)에서 이름(NFC) 또는 지문이 같은 PDF."""
+    """PO입력 폴더(하위 폴더 제외)에서 지문이 같은 PDF. 지문을 모를 때만 이름(NFC)으로 찾는다(같은 이름의 다른 파일을 집지 않게)."""
     inbox = Path(data) / PO_IN
     if not inbox.is_dir():
         return None
     files = [p for p in inbox.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"]
+    if print_:
+        named = [p for p in files if unicodedata.normalize("NFC", p.name) == unicodedata.normalize("NFC", name or "")]
+        for path in named + [p for p in files if p not in named]:     # 이름이 같은 것부터 지문을 본다(빠르게)
+            if fingerprint(path) == print_:
+                return path
+        return None
     want = unicodedata.normalize("NFC", name or "")
     for path in files:
         if want and unicodedata.normalize("NFC", path.name) == want:
-            return path
-    for path in files:
-        if print_ and fingerprint(path) == print_:
             return path
     return None
 
@@ -347,6 +350,8 @@ def _find_for_hold(data: Path, key: str) -> tuple[str, str, dict | None]:
         return path.name, fp, latest.get(fp)
     pk = po_key(text)
     rows = [row for row in latest.values() if pk and po_key(row.get("PO번호", "")) == pk and row.get("상태") != SUCCESS]
+    if not rows:     # 그 PO번호가 이미 정리됐으면 「이미 정리된 PO」로 알린다(set_aside)
+        rows = [row for row in latest.values() if pk and po_key(row.get("PO번호", "")) == pk][-1:]
     if len(rows) > 1:
         raise RecordError(f"PO번호 {text} 의 기록이 둘 이상입니다({', '.join(r.get('원본파일', '') for r in rows)}). 원본파일 이름으로 정해 주세요")
     if rows:

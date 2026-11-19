@@ -295,8 +295,13 @@ def _factory_add(repo: Path, args, now: datetime) -> int:
     before = load_factory(factory_path)       # 고쳐야 할 표면 여기서 멈춘다
     # ① 고칠 파일이 하나라도 엑셀에 열려 있으면 아무것도 바꾸지 않는다
     will_change: list[Path] = []
-    if any(key not in before for key in keys):
+    spec_keys = {item_code(customer) for customer, _, spec in entries if spec}   # 사양 칸만 빈 줄도 채운다(검증2 P4 · E2)
+    if any(key not in before or (key in spec_keys and not before[key].spec) for key in keys):
         will_change.append(factory_path)
+
+    def touched(row) -> bool:
+        key = item_code(row.part)
+        return key in keys and (not row.factory or (key in spec_keys and not str(row.spec or "").strip()))
     keyin_files = []
     keyin_dir = data / KEYIN_OUT
     for path in sorted(keyin_dir.glob("키인_*.xlsx")) if keyin_dir.is_dir() else []:
@@ -304,11 +309,11 @@ def _factory_add(repo: Path, args, now: datetime) -> int:
             rows = read_keyin(path).rows
         except Exception:
             continue                           # 읽을 수 없는 키인 파일은 건드리지 않는다
-        if any(not row.factory and item_code(row.part) in keys for row in rows):
+        if any(touched(row) for row in rows):
             keyin_files.append(path)
     will_change += keyin_files
     ledger_file = ledger_path(data)
-    if ledger_file.exists() and any(not row.factory and item_code(row.part) in keys for row in read_ledger(data)):
+    if ledger_file.exists() and any(touched(row) for row in read_ledger(data)):
         will_change.append(ledger_file)
     locked = [path.name for path in will_change if excel_out.is_locked(path)]
     if locked:

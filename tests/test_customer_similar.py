@@ -126,3 +126,32 @@ def test_po_english_name_of_the_same_company_is_not_similar(work):
     assert found.similar is False and found.short == "ACME"
     shorts = [r[0] for r in openpyxl.load_workbook(data / CUSTOMER_FILE).active.iter_rows(min_row=2, values_only=True)]
     assert "ACME COOLING" not in shorts
+
+
+# ---- 검증2 E2 I-2: 주소가 아직 없는 다른 회사 줄을 CI 경로가 덮어쓰지 않는다 ----
+def test_ci_never_overwrites_another_companys_row_without_address(work):
+    repo, data = work
+    path = table(data / CUSTOMER_FILE, [["ACME", "ACME", "ACME COOLING CO., LTD", None, None, None]])
+    before = [list(r) for r in openpyxl.load_workbook(path).active.iter_rows(values_only=True)]
+    template = data / "CIDN양식.xlsx"
+    make_template(template, partner_rows=())
+    ex = ex_good(customer="ACME Labs Inc.", extra={"고객영문주소1": "5, Lab-ro,", "고객영문주소2": "Daejeon", "주소출처": "PO 영문"})
+    block, notes = resolve_address(data, template, ex)
+    after = [list(r) for r in openpyxl.load_workbook(path).active.iter_rows(values_only=True)]
+    assert after == before, after                               # ACME (COOLING) 줄의 영문 상호 · 주소 칸은 그대로
+    assert block is not None and "5, Lab-ro," in block and "ACME COOLING" not in block
+    assert any("일부만" in n and "customer-link" in n for n in notes), notes
+    assert not any("저장했습니다" in n for n in notes), notes
+
+
+def test_save_address_refuses_a_similar_row_even_without_names(tmp_path):
+    from workroom.customers import CustomerError, save_address
+    path = table(tmp_path / CUSTOMER_FILE, [["ACME", "ACME", "ACME COOLING CO., LTD", None, None, None]])
+    before = [list(r) for r in openpyxl.load_workbook(path).active.iter_rows(values_only=True)]
+    import pytest as _pytest
+    with _pytest.raises(CustomerError) as e:
+        save_address(path, "ACME Labs Inc.", "", "5, Lab-ro,", "Daejeon", "확인 필요")
+    assert "비슷한 이름" in str(e.value) and "customer-link" in str(e.value)
+    with _pytest.raises(CustomerError):            # 다른 회사 영문 상호를 그 줄에 쓰지 않는다(약칭도 같게 주어도)
+        save_address(path, "ACME Labs Inc.", "ACME LABS INC.", "5, Lab-ro,", "Daejeon", "확인 필요", "ACME")
+    assert [list(r) for r in openpyxl.load_workbook(path).active.iter_rows(values_only=True)] == before
