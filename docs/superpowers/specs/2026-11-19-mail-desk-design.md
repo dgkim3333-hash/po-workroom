@@ -155,6 +155,7 @@ C:\PO작업실\메일\
 - `mail-find [--po …] [--word …] [--from …] [--company …] [--since 날짜] [--until 날짜] [--outlook] [--limit 30]`: 조건으로 찾기. `--outlook` 이면 클래식 Outlook 에서, 아니면 보관함에서. 찾은 메일을 보관함에 넣고 목록(JSON) 출력
 - `mail-show <메일ID…>`: Claude 가 읽을 본문 글 · 첨부 경로(엑셀은 글로 바꾼 것)
 - `mail-note <이슈JSON>`: 이슈 메모 모양 검사 후 저장
+- `mail-issue-of <메일ID…> [--po PO번호…]`: 같은 메일 · 같은 PO 를 가진 가장 최근 이슈 메모 경로(없으면 「없음」). 다시 정리할 때 이전 메모를 읽으려고
 - `mail-company <회사 이름> <도메인>`: 회사 ↔ 도메인 짝을 설정에 기억
 - `mail-today`: 모아 보기 엑셀 만들기
 

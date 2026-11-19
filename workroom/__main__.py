@@ -36,6 +36,8 @@
   mail-find [--po 번호 ...] [--word 낱말 ...] [--from 이름·주소 ...] [--company 회사 ...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 30] [--outlook]
                           보관함(--outlook 이면 클래식 Outlook 읽기만)에서 조건으로 메일 찾기(항목끼리 AND · 한 항목 안 여러 값 OR). 첫 줄 「결과: 찾음 n통(맞은 것 m통 중 최근 n통)」 + JSON 한 줄
   mail-show <메일ID ...>  보관함 메일의 머리 · 본문 · 첨부 글을 Claude 가 읽을 글로 보여 주고 맨 끝에 「## 프로그램이 센 것」 JSON 한 줄(기다림 · follow-up · PO번호 · 빠진 첨부 후보)
+  mail-note <이슈JSON파일>  Claude 가 쓴 이슈 메모의 모양을 검사해 이슈 폴더에 저장(이전 판은 지난판으로). 첫 줄 「결과: 저장함 이슈\\<ID>.json」 또는 「결과: 저장하지 않음」 + 문제 줄들
+  mail-issue-of <메일ID ...> [--po PO번호 ...]   같은 메일 · 같은 PO 를 가진 가장 최근 이슈 메모 경로(없으면 「없음」). 다시 정리할 때 이전 메모를 읽으려고
   mail-check              클래식 Outlook 에 읽기만 연결해 계정 수 · 받은편지함 · 보낸편지함 개수와 가장 최근 시각을 보여 줌
   mail-company <회사 이름> <도메인>   그 회사의 메일 도메인을 메일설정.yaml 에 기억(기억했습니다 / 이미 있습니다)
   pc-setup                PC 준비(기본 MCP 서버 · 전역 지침 · 붙여 넣을 Claude 지침)
@@ -103,6 +105,11 @@ def _parser() -> argparse.ArgumentParser:
     mf.add_argument("--outlook", action="store_true")
     ms = sub.add_parser("mail-show")
     ms.add_argument("ids", nargs="+")
+    mn = sub.add_parser("mail-note")
+    mn.add_argument("file")
+    mi = sub.add_parser("mail-issue-of")
+    mi.add_argument("ids", nargs="*")
+    mi.add_argument("--po", nargs="*", default=[])
     sub.add_parser("mail-check")
     mc = sub.add_parser("mail-company")
     mc.add_argument("name")
@@ -532,6 +539,37 @@ def _run(args) -> int:
         data = data_folder(repo)
         ensure_mail_folders(data)
         print("기억했습니다" if add_company(data, args.name, args.domain) else "이미 있습니다")
+        return 0
+    if args.command == "mail-note":
+        from workroom.mail.issue import check_issue, save_issue
+        from workroom.mail.parse import KST
+        from workroom.mail.settings import ensure_mail_folders
+        data = data_folder(repo)
+        ensure_mail_folders(data)
+        try:
+            note = json.loads(Path(args.file).read_text(encoding="utf-8-sig"))
+        except OSError as e:
+            print(f"결과: 저장하지 않음\n파일을 읽지 못했습니다: {e}")
+            return 1
+        except ValueError as e:
+            print(f"결과: 저장하지 않음\nJSON 모양이 아닙니다: {e}")
+            return 1
+        problems = check_issue(data, note)
+        if problems:
+            print("결과: 저장하지 않음")
+            for line in problems:
+                print(line)
+            return 1
+        saved = save_issue(data, note, datetime.now(KST))
+        print(f"결과: 저장함 이슈\\{saved.name}")
+        return 0
+    if args.command == "mail-issue-of":
+        from workroom.mail.issue import find_issue
+        from workroom.mail.settings import ensure_mail_folders
+        data = data_folder(repo)
+        ensure_mail_folders(data)
+        found = find_issue(data, args.ids, args.po)
+        print(found["_경로"] if found else "없음")
         return 0
     if args.command == "mail-check":
         from workroom.mail import outlook

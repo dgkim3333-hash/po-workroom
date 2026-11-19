@@ -1,0 +1,180 @@
+"""mail-note · mail-issue-of: 이슈 메모 검사 · 저장 시험. 가짜 ACME 자료만 쓴다."""
+import copy
+import json
+from datetime import datetime
+from pathlib import Path
+
+from workroom import __main__ as cli
+from workroom.mail import ISSUES, STORE, mail_root
+from workroom.mail.issue import check_issue, find_issue, save_issue
+from workroom.mail.parse import KST
+from workroom.mail.settings import ensure_mail_folders
+
+NOW = datetime(2026, 11, 19, 10, 0, tzinfo=KST)
+
+
+def put_mail(data, mid):
+    d = mail_root(data) / STORE / mid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "meta.json").write_text(json.dumps({"메일ID": mid}, ensure_ascii=False), encoding="utf-8")
+
+
+def good(**over):
+    note = {
+        "이슈ID": "PO4500001234-ACME", "제목": "납기 문의", "PO번호들": ["4500001234"],
+        "고객": "ACME", "상대": "고객", "찾은 조건": "보낸 회사 ACME · 12통",
+        "읽은 메일": ["m1", "m2"],
+        "지금 상황": ["고객이 PO 를 보냄", "시스템 입력 메일 있음", "공장 승인 없음"],
+        "핵심": "공장 승인이 안 보임",
+        "상태": {"4500001234": {"시스템 입력": {"값": "✔", "근거메일": ["m1"], "메모": "입력함"},
+                               "공장 승인": {"값": "?", "근거메일": [], "메모": ""}}},
+        "다음 할 일": [{"순서": 1, "언제": "2026-11-19", "누구에게": "공장", "무엇을": "승인 여부 묻기",
+                       "초안 번호": "A", "추정": False}],
+        "follow-up": [{"날짜": "2026-11-21", "무엇을": "재촉", "대상": "공장"}],
+        "초안": [{"번호": "A", "받는 사람": "f@factory.example", "제목": "Status", "본문": "Hello"}],
+        "빠진 첨부": [],
+    }
+    note.update(over)
+    return note
+
+
+def setup(tmp_path):
+    ensure_mail_folders(tmp_path)
+    for m in ("m1", "m2"):
+        put_mail(tmp_path, m)
+
+
+def test_good_note_saves(tmp_path):
+    setup(tmp_path)
+    assert check_issue(tmp_path, good()) == []
+    p = save_issue(tmp_path, good(), NOW)
+    assert p == mail_root(tmp_path) / ISSUES / "PO4500001234-ACME.json"
+    saved = json.loads(p.read_text(encoding="utf-8"))
+    assert saved["정리일시"] == "2026-11-19T10:00:00+09:00" and saved["제목"] == "납기 문의"
+
+
+def test_situation_accepts_one_string_with_newlines(tmp_path):
+    setup(tmp_path)
+    assert check_issue(tmp_path, good(**{"지금 상황": "a\nb\n\nc"})) == []
+
+
+def test_check_mark_without_evidence_rejected(tmp_path):
+    setup(tmp_path)
+    note = good()
+    note["상태"]["4500001234"]["시스템 입력"]["근거메일"] = []
+    problems = check_issue(tmp_path, note)
+    assert any("시스템 입력" in p and "근거메일" in p for p in problems)
+
+
+def test_unknown_evidence_mail_id_rejected(tmp_path):
+    setup(tmp_path)
+    note = good()
+    note["상태"]["4500001234"]["시스템 입력"]["근거메일"] = ["nope"]
+    assert any("nope" in p for p in check_issue(tmp_path, note))
+    assert any("zzz" in p for p in check_issue(tmp_path, good(**{"읽은 메일": ["m1", "zzz"]})))
+
+
+def test_bad_status_value_and_stage_rejected(tmp_path):
+    setup(tmp_path)
+    note = good()
+    note["상태"]["4500001234"]["공장 승인"]["값"] = "OK"
+    note["상태"]["4500001234"]["없는단계"] = {"값": "-", "근거메일": [], "메모": ""}
+    problems = check_issue(tmp_path, note)
+    assert any("공장 승인" in p and "✔ ? -" in p for p in problems)
+    assert any("없는단계" in p for p in problems)
+
+
+def test_situation_must_be_3_to_5_lines(tmp_path):
+    setup(tmp_path)
+    assert any("지금 상황" in p for p in check_issue(tmp_path, good(**{"지금 상황": ["a", "b"]})))
+    assert any("지금 상황" in p for p in check_issue(tmp_path, good(**{"지금 상황": list("abcdef")})))
+    assert check_issue(tmp_path, good(**{"지금 상황": list("abcde")})) == []
+
+
+def test_next_action_needs_when_who_what(tmp_path):
+    setup(tmp_path)
+    bad = good(**{"다음 할 일": [{"순서": 1, "언제": "11/19", "누구에게": "", "무엇을": " "}]})
+    problems = check_issue(tmp_path, bad)
+    assert any("언제" in p for p in problems) and any("누구에게" in p for p in problems)
+    assert any("무엇을" in p for p in problems)
+    assert any("다음 할 일" in p for p in check_issue(tmp_path, good(**{"다음 할 일": []})))
+    six = [good()["다음 할 일"][0]] * 6
+    assert any("1~5" in p for p in check_issue(tmp_path, good(**{"다음 할 일": six})))
+
+
+def test_draft_number_must_exist(tmp_path):
+    setup(tmp_path)
+    note = good()
+    note["다음 할 일"][0]["초안 번호"] = "Z"
+    assert any("초안 번호 Z" in p for p in check_issue(tmp_path, note))
+
+
+def test_issue_id_must_be_safe_file_name(tmp_path):
+    setup(tmp_path)
+    for bad in ("..\\x", "a/b", "", "a b", "a.json"):
+        assert any("이슈ID" in p for p in check_issue(tmp_path, good(이슈ID=bad))), bad
+    assert check_issue(tmp_path, good(이슈ID="PO-1_가")) == []
+
+
+def test_partner_must_be_known(tmp_path):
+    setup(tmp_path)
+    assert any("상대" in p for p in check_issue(tmp_path, good(상대="외계")))
+
+
+def test_resave_keeps_old_version(tmp_path):
+    setup(tmp_path)
+    save_issue(tmp_path, good(핵심="처음"), NOW)
+    save_issue(tmp_path, good(핵심="두번째"), NOW)
+    folder = mail_root(tmp_path) / ISSUES
+    now = json.loads((folder / "PO4500001234-ACME.json").read_text(encoding="utf-8"))
+    assert now["핵심"] == "두번째"
+    old = list((folder / "지난판").glob("PO4500001234-ACME_20261119-1000*.json"))
+    assert len(old) == 1 and json.loads(old[0].read_text(encoding="utf-8"))["핵심"] == "처음"
+    save_issue(tmp_path, good(핵심="세번째"), NOW)  # 같은 분이라도 앞 판을 덮지 않는다
+    assert len(list((folder / "지난판").glob("*.json"))) == 2
+
+
+def test_find_issue_by_po_and_mail_most_recent(tmp_path):
+    setup(tmp_path)
+    assert find_issue(tmp_path, ["m1"], ["4500001234"]) is None
+    save_issue(tmp_path, good(이슈ID="A1", **{"PO번호들": ["111"], "읽은 메일": ["m1"]}), NOW)
+    save_issue(tmp_path, good(이슈ID="B1", **{"PO번호들": ["222"], "읽은 메일": ["m2"]}),
+               datetime(2026, 11, 20, 9, 0, tzinfo=KST))
+    found = find_issue(tmp_path, [], ["111"])
+    assert found["이슈ID"] == "A1" and found["_경로"].endswith("A1.json")
+    assert find_issue(tmp_path, ["m2"], [])["이슈ID"] == "B1"
+    assert find_issue(tmp_path, ["m1", "m2"], ["999"])["이슈ID"] == "B1"  # 가장 최근
+    assert find_issue(tmp_path, ["x"], ["999"]) is None
+
+
+def run(monkeypatch, capsys, tmp_path, *args):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    code = cli.main(list(args))
+    return code, capsys.readouterr().out
+
+
+def test_cli_note_saves_and_rejects(tmp_path, monkeypatch, capsys):
+    setup(tmp_path)
+    f = tmp_path / "note.json"
+    f.write_text(json.dumps(good(), ensure_ascii=False), encoding="utf-8-sig")  # BOM 허용
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-note", str(f))
+    assert code == 0 and out.startswith("결과: 저장함 이슈\\PO4500001234-ACME.json")
+    bad = copy.deepcopy(good())
+    bad["지금 상황"] = ["a"]
+    f.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-note", str(f))
+    assert code == 1 and out.splitlines()[0] == "결과: 저장하지 않음" and "지금 상황" in out
+    f.write_text("{not json", encoding="utf-8")
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-note", str(f))
+    assert code == 1 and "저장하지 않음" in out
+
+
+def test_cli_issue_of(tmp_path, monkeypatch, capsys):
+    setup(tmp_path)
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-issue-of", "m1")
+    assert code == 0 and out.strip() == "없음"
+    save_issue(tmp_path, good(), NOW)
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-issue-of", "m1")
+    assert out.strip().endswith("PO4500001234-ACME.json")
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-issue-of", "--po", "4500001234")
+    assert out.strip().endswith("PO4500001234-ACME.json")
