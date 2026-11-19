@@ -267,3 +267,68 @@ def test_find_issue_ignores_stray_files(tmp_path):
     (folder / "deep.json").write_text("[" * 100000, encoding="utf-8")
     found = find_issue(tmp_path, ["m1"], [])
     assert found["_경로"].endswith("PO4500001234-ACME.json")
+
+
+# ---- 최종 고침 B: mail-done(I-9) · mail-note 저장 실패(M-4) ----
+import pytest
+
+from workroom.mail.issue import IssueError, item_numbers, mark_done
+
+
+def test_mark_done_by_number_keeps_old_version_and_stamp(tmp_path):
+    setup(tmp_path)
+    save_issue(tmp_path, good(), NOW)
+    later = datetime(2026, 11, 20, 9, 0, tzinfo=KST)
+    path, done, already = mark_done(tmp_path, "PO4500001234-ACME", ["1번"], later)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert done == ["1"] and already == []
+    assert saved["다음 할 일"][0]["끝남"] is True and "끝남" not in saved["follow-up"][0]
+    assert saved["정리일시"] == "2026-11-19T10:00:00+09:00"          # 정리한 때는 그대로
+    assert len(list((mail_root(tmp_path) / ISSUES / "지난판").glob("*.json"))) == 1
+    assert check_issue(tmp_path, saved) == []
+    _, done, already = mark_done(tmp_path, "PO4500001234-ACME", [], later)   # 번호 없으면 전부
+    assert done == ["F1"] and already == ["1"]
+    assert [n for n, _ in item_numbers(saved)] == ["1", "F1"]
+
+
+def test_mark_done_unknown_issue_or_number(tmp_path):
+    setup(tmp_path)
+    save_issue(tmp_path, good(), NOW)
+    with pytest.raises(IssueError) as e:
+        mark_done(tmp_path, "NOPE", ["1"], NOW)
+    assert "NOPE" in str(e.value)
+    with pytest.raises(IssueError) as e:
+        mark_done(tmp_path, "PO4500001234-ACME", ["7"], NOW)
+    assert "7" in str(e.value) and "1 · F1" in str(e.value)
+    with pytest.raises(IssueError):
+        mark_done(tmp_path, "../x", ["1"], NOW)
+
+
+def test_done_flag_must_be_bool(tmp_path):
+    setup(tmp_path)
+    bad = good()
+    bad["다음 할 일"][0]["끝남"] = "yes"
+    assert any("끝남" in p for p in check_issue(tmp_path, bad))
+
+
+def test_cli_mail_done(tmp_path, monkeypatch, capsys):
+    setup(tmp_path)
+    save_issue(tmp_path, good(), NOW)
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-done", "PO4500001234-ACME", "F1")
+    assert code == 0 and out.splitlines()[0] == "결과: 끝남으로 표시함 PO4500001234-ACME F1"
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-done", "PO4500001234-ACME", "F1")
+    assert code == 0 and "이미 끝남" in out
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-done", "PO4500001234-ACME", "9")
+    assert code == 1 and "9" in out
+
+
+def test_cli_note_save_failure_is_reported(tmp_path, monkeypatch, capsys):
+    setup(tmp_path)
+    src = tmp_path / "note.json"
+    src.write_text(json.dumps(good(), ensure_ascii=False), encoding="utf-8")
+
+    def blocked(*a, **k):
+        raise PermissionError("다른 프로그램이 파일을 잡고 있음")
+    monkeypatch.setattr("workroom.mail.issue.os.replace", blocked)
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-note", str(src))
+    assert code == 1 and out.splitlines()[0] == "결과: 저장하지 않음" and "잡고 있음" in out

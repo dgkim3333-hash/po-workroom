@@ -123,3 +123,27 @@ def test_cli_mail_take_only_unreadable_first_line(tmp_path, capsys, monkeypatch)
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "결과: 가져온 메일 없음 · 읽지 못한 파일 1개"
     assert len(json.loads(lines[1])["읽지못함"]) == 1
+
+
+# ---- 최종 고침 B: mail-take 도 「관련」 을 낸다(I-5) ----
+def test_cli_mail_take_lists_related_by_ledger_po(tmp_path, capsys, monkeypatch):
+    from datetime import date
+    from decimal import Decimal
+
+    from workroom.mail.parse import Mail
+    from workroom.mail.store import store_mail
+    from workroom.po_ledger import LedgerRow, update_ledger
+
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    old = Mail(message_id="<old@acme.example>", sent=datetime(2026, 11, 2, 9, 0, tzinfo=KST), sender_name="Buyer",
+               sender_addr="buyer@acme.example", to=["me@beta.example"], cc=[], subject="order",
+               body="Please see PO ACME-1001 attached", attachments=[], conversation="other", source="o.eml")
+    old_id, _ = store_mail(tmp_path, old, NOW)
+    update_ledger(tmp_path, NOW, lambda rows: rows + [LedgerRow(
+        "ACME-1001", "ACME", date(2026, 11, 1), 1, "VTS-1", "", "", Decimal(1), Decimal(0), Decimal(1),
+        "", "", "키인_x.xlsx", "", "진행 중")])
+    (mail_root(tmp_path) / INBOX).mkdir(parents=True, exist_ok=True)
+    (mail_root(tmp_path) / INBOX / "a.eml").write_bytes(eml_bytes(1))     # 제목 「PO ACME-1001」
+    assert cli.main(["mail-take"]) == 0
+    data = json.loads(capsys.readouterr().out.splitlines()[1])
+    assert data["관련"] == [old_id] and old_id not in data["메일"]

@@ -21,6 +21,10 @@ ID_RE = re.compile(r"^[0-9A-Za-z가-힣_-]+$")
 DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
+class IssueError(Exception):
+    """이슈 메모를 찾거나 고칠 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
+
+
 def _blank(v) -> bool:
     return v is None or (isinstance(v, str) and not v.strip())
 
@@ -117,6 +121,8 @@ def _check_actions(note: dict, draft_nos: set, out: list[str]) -> None:
             out.append(f"{where}: 초안 번호 {no} 이(가) 초안 목록에 없습니다")
         if "추정" in a and not isinstance(a["추정"], bool):
             out.append(f"{where}: 추정은 true/false 여야 합니다")
+        if "끝남" in a and not isinstance(a["끝남"], bool):
+            out.append(f"{where}: 끝남은 true/false 여야 합니다")
 
 
 def check_issue(data: Path, note: dict) -> list[str]:
@@ -181,13 +187,16 @@ def check_issue(data: Path, note: dict) -> list[str]:
             for key in ("무엇을", "대상"):
                 if _blank(f.get(key)):
                     out.append(f"follow-up {i}번째: {key}이(가) 비어 있습니다")
+            if "끝남" in f and not isinstance(f["끝남"], bool):
+                out.append(f"follow-up {i}번째: 끝남은 true/false 여야 합니다")
     if not isinstance(note.get("빠진 첨부", []), list):
         out.append("빠진 첨부: 목록이어야 합니다")
     return out
 
 
-def save_issue(data: Path, note: dict, now: datetime) -> Path:
-    """이슈\\<이슈ID>.json 으로 저장. 이미 있으면 이슈\\지난판\\ 으로 옮긴 뒤 쓴다."""
+def save_issue(data: Path, note: dict, now: datetime, keep_stamp: bool = False) -> Path:
+    """이슈\\<이슈ID>.json 으로 저장. 이미 있으면 이슈\\지난판\\ 으로 옮긴 뒤 쓴다.
+    keep_stamp 면 메모의 정리일시를 그대로 둔다(끝남 표시처럼 다시 정리한 것이 아닐 때)."""
     folder = mail_root(Path(data)) / ISSUES
     folder.mkdir(parents=True, exist_ok=True)
     iid = note["이슈ID"]
@@ -195,7 +204,8 @@ def save_issue(data: Path, note: dict, now: datetime) -> Path:
     stamp = to_kst(now)
     saved = dict(note)
     saved["이슈ID"] = iid
-    saved["정리일시"] = stamp.isoformat()
+    if not (keep_stamp and note.get("정리일시")):
+        saved["정리일시"] = stamp.isoformat()
     for key in ("follow-up", "초안", "빠진 첨부"):
         saved.setdefault(key, [])
     # 먼저 임시 파일에 다 쓴다. 쓰다 실패해도 지금 판은 그대로 남는다.
@@ -246,3 +256,61 @@ def find_issue(data: Path, mail_ids: list[str], po_numbers: list[str]) -> dict |
             best = dict(note)
             best["_경로"] = str(p)
     return best
+
+
+def item_numbers(note: dict) -> list[tuple[str, dict]]:
+    """다음 할 일 · follow-up 의 번호(다음 할 일은 순서, 없으면 몇 번째 / follow-up 은 F1 · F2 …)와 그 항목."""
+    out: list[tuple[str, dict]] = []
+    seen: set[str] = set()
+    acts = note.get("다음 할 일")
+    for i, a in enumerate(acts if isinstance(acts, list) else [], 1):
+        if not isinstance(a, dict):
+            continue
+        order = a.get("순서")
+        no = str(order) if isinstance(order, int) and not isinstance(order, bool) else str(i)
+        if no in seen:
+            no = str(i)
+        seen.add(no)
+        out.append((no, a))
+    fus = note.get("follow-up")
+    for i, f in enumerate(fus if isinstance(fus, list) else [], 1):
+        if isinstance(f, dict):
+            out.append((f"F{i}", f))
+    return out
+
+
+def _norm_no(text: str) -> str:
+    return str(text).strip().lstrip("#").removesuffix("번").strip().upper()
+
+
+def mark_done(data: Path, iid: str, numbers: list[str], now: datetime) -> tuple[Path, list[str], list[str]]:
+    """이슈 메모의 다음 할 일 · follow-up 을 끝남으로 표시한다(번호가 없으면 전부).
+    (경로, 이번에 끝남으로 한 번호, 이미 끝난 번호). 앞 판은 지난판에 남기고 정리일시는 그대로 둔다."""
+    if not isinstance(iid, str) or not ID_RE.fullmatch(iid):
+        raise IssueError(f"이슈ID 모양이 아닙니다: {iid}")
+    path = mail_root(Path(data)) / ISSUES / f"{iid}.json"
+    try:
+        note = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        note = None
+    if not isinstance(note, dict) or note.get("이슈ID") != iid:
+        raise IssueError(f"이슈 메모를 찾지 못했습니다: {iid}")
+    items = item_numbers(note)
+    known = [no for no, _ in items]
+    wanted = list(dict.fromkeys(_norm_no(n) for n in numbers if _norm_no(n))) or known
+    unknown = [n for n in wanted if n not in known]
+    if unknown:
+        raise IssueError(f"없는 번호: {', '.join(unknown)} (이 이슈의 번호: {' · '.join(known) or '없음'})")
+    done, already = [], []
+    for no, item in items:
+        if no not in wanted:
+            continue
+        if item.get("끝남") is True:
+            already.append(no)
+            continue
+        item["끝남"] = True
+        item["끝낸시각"] = to_kst(now).isoformat()
+        done.append(no)
+    if done:
+        save_issue(data, note, now, keep_stamp=True)
+    return path, done, already

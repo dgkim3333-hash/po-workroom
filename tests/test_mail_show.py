@@ -136,7 +136,7 @@ def test_cli_mail_show_has_counted_block(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert code == 0
     assert "PO 문의" in out and "b@beta.example" in out and "Items.csv" in out and "Spec.pdf" in out
-    head, block = out.split("## 프로그램이 센 것\n")
+    head, block = out.rsplit("## 프로그램이 센 것\n", 1)    # 맨 끝 블록(맨 앞에도 같은 블록이 있음)
     data = json.loads(block.strip().splitlines()[0])
     assert data["기다린날추정"] is False
     assert set(data) == {"오늘", "우리차례", "기다린날", "기다린날추정", "기본followup", "마지막바깥메일",
@@ -231,3 +231,119 @@ def test_my_mail_with_unknown_time_does_not_decide_turn():
     assert w2["기다린날"] is None
     mine2 = meta("m3", "2026-11-21T09:00:00+09:00", "me@acme.example")
     assert waiting([a, mine, mine2], settings(), date(2026, 11, 22))["우리차례"] is False
+
+
+# ---- 최종 고침 B: 센 것 먼저 · 인용 접기 · 본문 울타리(I-8 · M-10) · PO누적 실패(M-11) · 확장자(E3) · 공장(M-5) ----
+from workroom.mail.show import fold_quoted
+
+
+def _store_one(tmp_path, body, subject="PO 문의"):
+    from workroom.mail.settings import ensure_mail_folders
+    ensure_mail_folders(tmp_path)
+    m = Mail(message_id="<q@x>", sent=datetime(2026, 11, 18, 9, 0, tzinfo=KST), sender_name="Buyer",
+             sender_addr="b@beta.example", to=["me@acme.example"], cc=[], subject=subject, body=body,
+             attachments=[], conversation="c", source="a.eml")
+    mid, _ = store_mail(tmp_path, m, NOW)
+    return mid
+
+
+def test_fold_quoted_after_original_message_and_reply_headers():
+    body = "Please confirm.\n\n-----Original Message-----\nFrom: x\nold 1\nold 2\n"
+    text, n = fold_quoted(body, "MID1")
+    assert text.splitlines()[0] == "Please confirm." and "old 1" not in text
+    assert n == 4 and "(이전 인용 4줄 접음 — 전체는 메일함\\MID1\\body.txt)" in text
+    for marker in ("From: Kim\nSent: Monday\nTo: me\nSubject: x\nold", "보낸 사람: 김\n보낸 날짜: 월\nold",
+                   "2026년 11월 18일 (수) 오전 9:00, Kim 님이 작성:\n> old"):
+        text, n = fold_quoted("새 글\n" + marker, "M")
+        assert text.startswith("새 글\n") and "old" not in text and n > 0, marker
+
+
+def test_fold_keeps_first_20_quote_lines_and_plain_from_line():
+    body = "hi\n" + "\n".join(f"> q{i}" for i in range(1, 31)) + "\nbye"
+    text, n = fold_quoted(body, "M")
+    assert "> q20" in text and "> q21" not in text and n == 10 and "bye" in text
+    plain = "From: our team\nThe price is fixed."     # From: 뒤에 Sent: 가 없으면 머리글이 아님
+    assert fold_quoted(plain, "M") == (plain, 0)
+
+
+def test_fold_does_not_hide_forward_only_body():
+    body = "-----Original Message-----\nFrom: f\nSent: x\n\nShip date is 11/30.\n"
+    text, n = fold_quoted(body, "M")
+    assert "Ship date is 11/30." in text and n == 0
+
+
+def test_cli_show_block_first_folded_and_fenced(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    mid = _store_one(tmp_path, "New question\n-----Original Message-----\nold secret line\n")
+    assert cli.main(["mail-show", mid]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert lines[0] == "## 프로그램이 센 것"
+    first = json.loads(lines[1])
+    assert out.count("## 프로그램이 센 것") == 2
+    last = json.loads(out.rsplit("## 프로그램이 센 것\n", 1)[1].strip().splitlines()[0])
+    assert first == last
+    assert "----- 본문 시작 -----\nNew question\n" in out and "----- 본문 끝 -----" in out
+    assert out.index("----- 본문 시작 -----") < out.index("New question") < out.index("----- 본문 끝 -----")
+    assert "old secret line" not in out and "이전 인용 2줄 접음" in out
+    assert cli.main(["mail-show", mid, "--full"]) == 0
+    assert "old secret line" in capsys.readouterr().out
+
+
+def test_cli_show_survives_ledger_failure(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    mid = _store_one(tmp_path, "PO 4500001234")
+    from workroom.po_ledger import LedgerError
+
+    def boom(data):
+        raise LedgerError("PO누적.xlsx 가 엑셀에 열려 있습니다")
+    monkeypatch.setattr("workroom.po_ledger.read_ledger", boom)
+    assert cli.main(["mail-show", mid]) == 0
+    out = capsys.readouterr().out
+    block = json.loads(out.splitlines()[1])
+    assert block["PO누적번호"] == [] and "열려 있습니다" in block["PO누적읽기"]
+
+
+def test_cli_show_reports_settings_warning(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    mid = _store_one(tmp_path, "x")
+    (tmp_path / "메일" / "메일설정.yaml").write_text("내 주소: 홍길동\n", encoding="utf-8")
+    assert cli.main(["mail-show", mid]) == 0
+    block = json.loads(capsys.readouterr().out.splitlines()[1])
+    assert block["내주소설정"] is False and "홍길동" in block["설정경고"][0]
+
+
+def test_missing_attachment_wider_extensions():
+    metas = [meta("m1", "2026-11-10T09:00:00+09:00", "f@factory.example")]
+    bodies = {"m1": "see Drawing_A.dwg, part.STEP, model.stp, Price.xlsm, scan.TIFF, photo.jpeg, deck.pptx "
+                    "and notes.txt, old.msg, a.7z"}
+    names = {f["파일"] for f in missing_attachments(metas, bodies)}
+    assert names == {"Drawing_A.dwg", "part.STEP", "model.stp", "Price.xlsm", "scan.TIFF", "photo.jpeg",
+                     "deck.pptx", "notes.txt", "old.msg", "a.7z"}
+
+
+def test_factory_list_in_settings_sets_factory_days():
+    s = MailSettings(my_addresses=["me@acme.example"], companies={"Alpha": ["alpha.example"]}, factories=["Alpha"])
+    metas = [meta("m1", "2026-11-20T09:00:00+09:00", "x@alpha.example")]
+    assert waiting(metas, s, date(2026, 11, 20))["기본followup"] == "2026-11-24"    # 공장 2영업일
+    s.factories = []
+    assert waiting(metas, s, date(2026, 11, 20))["기본followup"] == "2026-11-25"    # 고객 3영업일
+
+
+def test_fold_forwarded_mail_keeps_forward_but_folds_older_quote():
+    body = ("-----Original Message-----\nFrom: f\nSent: x\n\nShip date is 11/30.\n\n"
+            "-----Original Message-----\nFrom: g\nSent: y\n\nolder text\n")
+    text, n = fold_quoted(body, "M")
+    assert "Ship date is 11/30." in text and "older text" not in text and n == 5
+
+
+def test_cli_show_attachment_not_saved_is_unreadable_not_crash(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    mid = _store_one(tmp_path, "x")
+    meta_path = tmp_path / "메일" / "메일함" / mid / "meta.json"
+    m = json.loads(meta_path.read_text(encoding="utf-8"))
+    m["첨부"] = [{"이름": "TP.pdf", "저장이름": "TP.pdf", "inline": False, "크기": 0, "저장못함": "PermissionError 잠김"}]
+    meta_path.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    assert cli.main(["mail-show", mid]) == 0
+    out = capsys.readouterr().out
+    assert "- TP.pdf · 읽지 못함: PermissionError 잠김" in out and "FileNotFoundError" not in out

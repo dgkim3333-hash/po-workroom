@@ -217,3 +217,32 @@ def test_same_subject_from_different_customers_not_related(tmp_path):
     d = put(tmp_path, 4, subject="Quotation", sender_addr="me@beta.example",
             to=["a@acme.example"], source="Outlook 보낸편지함", sent=datetime(2026, 11, 4, tzinfo=KST))
     assert related(tmp_path, [a], []) == [d]  # 내가 a 에게 보낸 같은 제목 메일
+
+
+# ---- 최종 고침 B: 모르는 회사(E5) · Outlook 폴더 경고(I-7) ----
+def test_cli_find_unknown_company_without_hits(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    put(tmp_path, 1)
+    add_company(tmp_path, "BETA", "beta.example")
+    assert cli.main(["mail-find", "--company", "Zeta", "--company", "BETA"]) == 0
+    data = json.loads(capsys.readouterr().out.splitlines()[1])
+    assert data["메일"] == [] and data["모르는 회사"] == ["Zeta"]
+    assert cli.main(["mail-find", "--company", "ACME"]) == 0     # 찾았으면 묻지 않는다
+    assert "모르는 회사" not in json.loads(capsys.readouterr().out.splitlines()[1])
+
+
+def test_cli_outlook_folder_warnings_are_listed(tmp_path, capsys, monkeypatch):
+    from workroom.mail import outlook
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    monkeypatch.setattr(outlook, "connect", lambda: object())
+
+    def fake(data, ns, crit, now, errors, skipped):
+        skipped += ["TypeError: 메일 아님", "Outlook 받은편지함/보관: 폴더를 읽지 못함 (OSError: x)",
+                    "Outlook 받은편지함: 하위 폴더가 많아 60개까지만 봤습니다"]
+        return [], 0
+    monkeypatch.setattr(outlook, "find_in_outlook", fake)
+    assert cli.main(["mail-find", "--po", "X", "--outlook"]) == 0
+    data = json.loads(capsys.readouterr().out.splitlines()[1])
+    assert data["건너뜀"] == 1
+    assert data["폴더경고"] == ["Outlook 받은편지함/보관: 폴더를 읽지 못함 (OSError: x)",
+                             "Outlook 받은편지함: 하위 폴더가 많아 60개까지만 봤습니다"]

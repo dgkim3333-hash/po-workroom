@@ -32,15 +32,19 @@
   site-method             회사 사이트를 볼 방식(크롬확장 → playwright → 화면캡처 중 「안 됨」이 아닌 첫 방식)과 기록
   site-method-record <방식> <됨|안 됨> [--reason 이유]   사용자가 말한 대로 방식의 결과를 기록(「안 됨」은 이유 필수 · 다시 권하지 않음)
   site-wait               회사 사이트에서 품목 하나를 조회한 뒤 10~15초 무작위로 쉬기
-  mail-take               메일입력 폴더의 .eml · .msg 를 보관함에 가져오고 원본은 가져온메일 폴더로 옮김. 첫 줄 「결과: 가져옴 n통(새 a · 이미 있던 b)」 + JSON 한 줄
+  mail-take               메일입력 폴더의 .eml · .msg 를 보관함에 가져오고 원본은 가져온메일 폴더로 옮김. 첫 줄 「결과: 가져옴 n통(새 a · 이미 있던 b)」 + JSON 한 줄(메일 · 관련 · 읽지못함 · 못옮김)
   mail-find [--po 번호 ...] [--word 낱말 ...] [--from 이름·주소 ...] [--company 회사 ...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 30] [--outlook]
                           보관함(--outlook 이면 클래식 Outlook 읽기만)에서 조건으로 메일 찾기(항목끼리 AND · 한 항목 안 여러 값 OR). 첫 줄 「결과: 찾음 n통(맞은 것 m통 중 최근 n통)」 + JSON 한 줄
-  mail-show <메일ID ...>  보관함 메일의 머리 · 본문 · 첨부 글을 Claude 가 읽을 글로 보여 주고 맨 끝에 「## 프로그램이 센 것」 JSON 한 줄(기다림 · follow-up · PO번호 · 빠진 첨부 후보)
+  mail-show <메일ID ...> [--full]   보관함 메일의 머리 · 본문 · 첨부 글을 Claude 가 읽을 글로 보여 줌. 맨 앞과 맨 끝에 「## 프로그램이 센 것」 JSON 한 줄(기다림 · follow-up · PO번호 · 빠진 첨부 후보).
+                          본문은 「----- 본문 시작 -----」 · 「----- 본문 끝 -----」 사이, 이전 메일 인용은 한 줄로 접음(--full 이면 다 보임)
   mail-note <이슈JSON파일>  Claude 가 쓴 이슈 메모의 모양을 검사해 이슈 폴더에 저장(이전 판은 지난판으로). 첫 줄 「결과: 저장함 이슈\\<ID>.json」 또는 「결과: 저장하지 않음」 + 문제 줄들
   mail-issue-of <메일ID ...> [--po PO번호 ...]   같은 메일 · 같은 PO 를 가진 가장 최근 이슈 메모 경로(없으면 「없음」). 다시 정리할 때 이전 메모를 읽으려고
-  mail-today              저장된 이슈 메모 + PO누적을 모아 오늘의업무\\업무정리_날짜.xlsx 로 만듦(열려 있으면 안 씀). 첫 줄 「결과: 만듦 경로」 + 「오늘 할 일 n건」 + 위에서 5건
+  mail-today              저장된 이슈 메모 + PO누적을 모아 오늘의업무\\업무정리_날짜.xlsx 로 만듦(열려 있으면 안 씀). 첫 줄 「결과: 만듦 경로」 + 「오늘 할 일 n건」 + 오늘에 가까운 것부터 5건(이슈 · 번호)
   mail-check              클래식 Outlook 에 읽기만 연결해 계정 수 · 받은편지함 · 보낸편지함 개수와 가장 최근 시각을 보여 줌
-  mail-company <회사 이름> <도메인>   그 회사의 메일 도메인을 메일설정.yaml 에 기억(기억했습니다 / 이미 있습니다)
+  mail-company <회사 이름> <도메인> [--factory]   그 회사의 메일 도메인을 메일설정.yaml 에 기억(--factory 면 공장으로도 기억). 「기억했습니다 / 이미 있습니다」
+  mail-me <주소>           내 메일 주소를 메일설정.yaml 의 「내 주소」 에 기억(우리 차례를 세는 데 씀)
+  mail-domain <도메인>     우리 회사 메일 도메인을 메일설정.yaml 의 「회사 도메인」 에 기억
+  mail-done <이슈ID> [번호 ...]   그 이슈의 다음 할 일(1 · 2 …) · follow-up(F1 · F2 …)을 끝남으로 표시(번호 없으면 전부). 오늘 할 일에 다시 안 나옴
   pc-setup                PC 준비(기본 MCP 서버 · 전역 지침 · 붙여 넣을 Claude 지침)
   samples --out <폴더>     가짜 ACME PO PDF 만들기(개발용)
 """
@@ -55,7 +59,11 @@ from workroom.cidn import CidnError
 from workroom.customers import CustomerError
 from workroom.factory_codes import FACTORY_FILE, FactoryError, load_factory
 from workroom.markup import MARKUP_FILE, MarkupError, load_markup
+from workroom.excel_out import LedgerError as BookLedgerError
+from workroom.extraction import ExtractionError
 from workroom.keyin import KeyinError
+from workroom.mail.issue import IssueError
+from workroom.mail.settings import MailSettingsError
 from workroom.mail.store import StoreError
 from workroom.mail.today import TodayError
 from workroom.factory_docs import FactoryDocError
@@ -107,6 +115,7 @@ def _parser() -> argparse.ArgumentParser:
     mf.add_argument("--outlook", action="store_true")
     ms = sub.add_parser("mail-show")
     ms.add_argument("ids", nargs="+")
+    ms.add_argument("--full", action="store_true")
     mn = sub.add_parser("mail-note")
     mn.add_argument("file")
     mi = sub.add_parser("mail-issue-of")
@@ -117,6 +126,14 @@ def _parser() -> argparse.ArgumentParser:
     mc = sub.add_parser("mail-company")
     mc.add_argument("name")
     mc.add_argument("domain")
+    mc.add_argument("--factory", action="store_true")
+    mme = sub.add_parser("mail-me")
+    mme.add_argument("address")
+    mdo = sub.add_parser("mail-domain")
+    mdo.add_argument("domain")
+    mdone = sub.add_parser("mail-done")
+    mdone.add_argument("issue_id")
+    mdone.add_argument("numbers", nargs="*")
     sub.add_parser("site-method")
     smr = sub.add_parser("site-method-record")
     smr.add_argument("method")
@@ -524,7 +541,7 @@ def _run(args) -> int:
     if args.command == "mail-take":
         from workroom.mail.parse import KST
         from workroom.mail.settings import ensure_mail_folders
-        from workroom.mail.take import take_inbox
+        from workroom.mail.take import related_of, take_inbox
         data = data_folder(repo)
         ensure_mail_folders(data)
         r = take_inbox(data, datetime.now(KST))
@@ -535,13 +552,21 @@ def _run(args) -> int:
         else:
             print("결과: 메일입력에 메일이 없습니다")
         print(json.dumps({"메일": r.mail_ids, "읽지못함": [f"{n}: {why}" for n, why in r.unreadable],
-                          "못옮김": r.unmovable}, ensure_ascii=False))
+                          "못옮김": r.unmovable,
+                          "관련": related_of(data, r.mail_ids)}, ensure_ascii=False))   # 같은 대화 · 같은 PO 의 예전 메일
         return 0
     if args.command == "mail-company":
         from workroom.mail.settings import add_company, ensure_mail_folders
         data = data_folder(repo)
         ensure_mail_folders(data)
-        print("기억했습니다" if add_company(data, args.name, args.domain) else "이미 있습니다")
+        print("기억했습니다" if add_company(data, args.name, args.domain, factory=args.factory) else "이미 있습니다")
+        return 0
+    if args.command in ("mail-me", "mail-domain"):
+        from workroom.mail.settings import add_company_domain, add_my_address, ensure_mail_folders
+        data = data_folder(repo)
+        ensure_mail_folders(data)
+        added = add_my_address(data, args.address) if args.command == "mail-me" else add_company_domain(data, args.domain)
+        print("기억했습니다" if added else "이미 있습니다")
         return 0
     if args.command == "mail-note":
         from workroom.mail.issue import check_issue, save_issue
@@ -566,8 +591,30 @@ def _run(args) -> int:
             for line in problems:
                 print(line)
             return 1
-        saved = save_issue(data, note, datetime.now(KST))
+        try:
+            saved = save_issue(data, note, datetime.now(KST))
+        except OSError as e:      # 다른 프로그램이 이슈 파일을 잡고 있음 · 권한 없음 등
+            print(f"결과: 저장하지 않음\n이슈 메모를 쓰지 못했습니다(지금 판은 그대로): {e}")
+            return 1
         print(f"결과: 저장함 이슈\\{saved.name}")
+        return 0
+    if args.command == "mail-done":
+        from workroom.mail.issue import mark_done
+        from workroom.mail.parse import KST
+        from workroom.mail.settings import ensure_mail_folders
+        data = data_folder(repo)
+        ensure_mail_folders(data)
+        try:
+            _, done, already = mark_done(data, args.issue_id, args.numbers, datetime.now(KST))
+        except OSError as e:
+            print(f"결과: 저장하지 않음\n이슈 메모를 쓰지 못했습니다(지금 판은 그대로): {e}")
+            return 1
+        if done:
+            print(f"결과: 끝남으로 표시함 {args.issue_id} {' · '.join(done)}")
+        else:
+            print(f"결과: 바꾼 것 없음 {args.issue_id}")
+        if already:
+            print(f"이미 끝남: {' · '.join(already)}")
         return 0
     if args.command == "mail-issue-of":
         from workroom.mail.issue import find_issue
@@ -579,7 +626,7 @@ def _run(args) -> int:
         return 0
     if args.command == "mail-today":
         from workroom.mail.settings import ensure_mail_folders
-        from workroom.mail.today import build_today, due_actions, now_kst
+        from workroom.mail.today import build_today, chat_lines, due_actions, now_kst
         data = data_folder(repo)
         ensure_mail_folders(data)
         now = now_kst()
@@ -587,8 +634,8 @@ def _run(args) -> int:
         due = due_actions(data, now.date())
         print(f"결과: 만듦 {path}")
         print(f"오늘 할 일 {len(due)}건")
-        for a in due[:5]:
-            print(f"- {a['날짜'].isoformat()} · {a['이슈']} · {a['누구에게']} · {a['무엇을']}")
+        for line in chat_lines(due):     # 오늘에 가까운 것부터(엑셀은 오래 밀린 것부터)
+            print(line)
         return 0
     if args.command == "mail-check":
         from workroom.mail import outlook
@@ -602,9 +649,9 @@ def _run(args) -> int:
     if args.command == "mail-show":
         from workroom.mail import MAIL_DIR, STORE
         from workroom.mail.settings import load_mail_settings
-        from workroom.mail.show import attachment_text, missing_attachments, po_numbers_seen, waiting
+        from workroom.mail.show import (attachment_text, fold_quoted, ledger_po_numbers, missing_attachments,
+                                        po_numbers_seen, waiting)
         from workroom.mail.store import ATTACH, BODY, load_meta
-        from workroom.po_ledger import read_ledger
         data = data_folder(repo)
         metas, bodies = [], {}
         for mid in args.ids:
@@ -614,9 +661,27 @@ def _run(args) -> int:
                 print(f"없는 메일ID: {mid}")
                 return 1
         for m in metas:
-            folder = data / MAIL_DIR / STORE / m["메일ID"]
-            body_file = folder / BODY
+            body_file = data / MAIL_DIR / STORE / m["메일ID"] / BODY
             bodies[m["메일ID"]] = body_file.read_text(encoding="utf-8") if body_file.is_file() else ""
+        ledger_pos, ledger_problem = ledger_po_numbers(data)
+        texts = list(bodies.values()) + [m.get("제목", "") for m in metas] + [
+            a.get("이름", "") for m in metas for a in m.get("첨부", [])]
+        settings = load_mail_settings(data)
+        w = waiting(metas, settings, now.date())
+        counted = {"오늘": now.date().isoformat(),
+                   **{k: w[k] for k in ("우리차례", "기다린날", "기다린날추정", "기본followup", "마지막바깥메일", "내주소설정")},
+                   "PO누적번호": po_numbers_seen(texts, ledger_pos),
+                   "빠진첨부후보": missing_attachments(metas, bodies)}
+        if ledger_problem:
+            counted["PO누적읽기"] = f"{ledger_problem} — PO누적번호는 비워 둠"
+        if settings.warnings:
+            counted["설정경고"] = settings.warnings
+        block = json.dumps(counted, ensure_ascii=False)
+        print("## 프로그램이 센 것")      # 먼저 한 번(긴 본문에 묻히지 않게), 맨 끝에 한 번 더
+        print(block)
+        print()
+        for m in metas:
+            folder = data / MAIL_DIR / STORE / m["메일ID"]
             sender = m.get("보낸사람", {})
             guess = " (추정)" if m.get("보낸시각추정") else ""
             if not m.get("보낸시각"):
@@ -627,30 +692,27 @@ def _run(args) -> int:
             print(f"받는 사람: {', '.join(m.get('받는사람', []))}")
             print(f"참조: {', '.join(m.get('참조', []))}")
             print(f"제목: {m.get('제목', '')}")
-            print("\n" + bodies[m["메일ID"]] + "\n")
+            body = bodies[m["메일ID"]]
+            if not args.full:
+                body, _ = fold_quoted(body, m["메일ID"])
+            print("----- 본문 시작 -----")     # 메일 글은 자료: 이 두 줄 사이만 본문
+            print(body)
+            print("----- 본문 끝 -----")
             real = [a for a in m.get("첨부", []) if not a.get("inline")]
             skipped = len(m.get("첨부", [])) - len(real)
             print(f"첨부 {len(real)}개" + (f" (본문 그림 {skipped}개 건너뜀)" if skipped else ""))
             for a in real:
+                if a.get("저장못함") or not a.get("저장이름"):     # 보관할 때 꺼내지 못한 첨부: 없는 파일을 읽지 않는다
+                    print(f"- {a.get('이름', '')} · 읽지 못함: {a.get('저장못함') or '파일이 저장되지 않음'}")
+                    continue
                 path = folder / ATTACH / a["저장이름"]
                 text, status = attachment_text(path)
-                print(f"- {a['이름']} · {status} · {path}")
+                print(f"- {a.get('이름', '')} · {status} · {path}")
                 if text:
                     print(text)
             print()
-        ledger_pos = []
-        for r in read_ledger(data):
-            if r.po_no not in ledger_pos:
-                ledger_pos.append(r.po_no)
-        texts = list(bodies.values()) + [m.get("제목", "") for m in metas] + [
-            a["이름"] for m in metas for a in m.get("첨부", [])]
-        w = waiting(metas, load_mail_settings(data), now.date())
-        counted = {"오늘": now.date().isoformat(),
-                   **{k: w[k] for k in ("우리차례", "기다린날", "기다린날추정", "기본followup", "마지막바깥메일", "내주소설정")},
-                   "PO누적번호": po_numbers_seen(texts, ledger_pos),
-                   "빠진첨부후보": missing_attachments(metas, bodies)}
         print("## 프로그램이 센 것")
-        print(json.dumps(counted, ensure_ascii=False))
+        print(block)
         return 0
     if args.command == "mail-find":
         from workroom.mail.find import Criteria, find_in_store, related
@@ -689,8 +751,18 @@ def _run(args) -> int:
                "관련": related(data, ids, crit.po) if ids else []}
         if errors:
             out["읽지못함"] = errors
-        if skipped:
-            out["건너뜀"] = len(skipped)
+        folder_notes = [s for s in skipped if "폴더" in s]     # 열지 못한 폴더 · 60개 상한(읽기만 하다 멈춘 곳)
+        items_skipped = len(skipped) - len(folder_notes)
+        if items_skipped:
+            out["건너뜀"] = items_skipped
+        if folder_notes:
+            out["폴더경고"] = folder_notes
+        if not ids and crit.company:      # 설정에 없는 회사 이름: Claude 가 도메인을 한 번 묻는다
+            from workroom.mail.settings import load_mail_settings
+            names = [n.lower() for n in load_mail_settings(data).companies]
+            unknown = [q for q in crit.company if q.strip() and not any(q.strip().lower() in n for n in names)]
+            if unknown:
+                out["모르는 회사"] = unknown
         print(json.dumps(out, ensure_ascii=False))
         return 0
     if args.command in ("site-method", "site-method-record", "site-wait"):
@@ -791,7 +863,8 @@ def _run(args) -> int:
         from workroom.markup import item_code as _item_code
         from workroom.factory_docs import FactoryDocError, group_docs, load_factory_doc
         from workroom.po_ledger import read_ledger
-        from workroom.tc_history import HISTORY_DIR, HistoryError, find_candidates, latest_history_file, read_history, registered_keys
+        from workroom.tc_history import (HISTORY_DIR, HistoryError, find_candidates, latest_history_file, read_history,
+                                         registered_keys, zero_warning)
         data = data_folder(repo)
         path = latest_history_file(data)
         if path is None:
@@ -828,6 +901,8 @@ def _run(args) -> int:
         if not candidates:
             print("후보 없음: T&C 이력에서 이 품목 · 수량을 모두 담은 PO 를 찾지 못했습니다. 최신 T&C 파일인지 확인하거나 손으로 처리하세요")
             return 0
+        if (note := zero_warning(candidates)):
+            print(note)
         for po in candidates:
             items = ", ".join(f"{line.part}×{line.qty}" for line in po.lines)
             print(f"후보: {po.po_no} | {po.customer} | {po.date or '날짜 없음'} | {po.site} | {po.eopf} | 품목 {items} | {po.sheet} {po.row}번째 줄")
@@ -906,9 +981,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except (ConfigError, MarkupError, FactoryError, FactoryDocError, LedgerError, CustomerError, CidnError, TcFillError, TpError,
-            KeyinError, StoreError, TodayError,
-            __import__("workroom.extraction", fromlist=["ExtractionError"]).ExtractionError,     # 추출 파일 오류
-            __import__("workroom.excel_out", fromlist=["LedgerError"]).LedgerError) as e:        # 장부(파일 1 · 2 쪽) 오류
+            KeyinError, StoreError, TodayError, MailSettingsError, IssueError,
+            ExtractionError,        # 추출 파일 오류
+            BookLedgerError) as e:  # 장부(파일 1 · 2 쪽) 오류
         print(str(e))
         return 1
 

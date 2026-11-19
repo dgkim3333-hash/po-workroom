@@ -259,3 +259,12 @@ def test_history_starting_with_usd_bundle_is_found(work):  # noqa: F811
     usd_head = [h.replace("(KRW)", "(USD)") if isinstance(h, str) else h for h in HEAD]
     put_history(data, _one_po(1005, 8, po="ACME-PO-USD", head=usd_head))
     assert [(p.po_no, p.currency) for p in read_history(latest_history_file(data))] == [("ACME-PO-USD", "USD")]
+
+
+def test_find_candidates_does_not_print_warning_itself(work, capsys):  # noqa: F811
+    _, data = work
+    put_history(data, _one_po(30000, 3, code=7654321))
+    pos = read_history(latest_history_file(data))
+    capsys.readouterr()
+    assert [p.po_no for p in find_candidates(pos, {("07654321",): Decimal(3)}, set())] == ["ACME-PO-66"]
+    assert capsys.readouterr().out == ""        # 알림은 history-find 명령이 찍는다

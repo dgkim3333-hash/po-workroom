@@ -19,15 +19,21 @@ DEFAULT_FACTORY_DAYS = 2
 DEFAULT_CUSTOMER_DAYS = 3
 
 
+class MailSettingsError(Exception):
+    """메일설정.yaml 을 읽거나 고칠 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
+
+
 @dataclass
 class MailSettings:
     my_addresses: list[str] = field(default_factory=list)
     company_domains: list[str] = field(default_factory=list)
     companies: dict[str, list[str]] = field(default_factory=dict)
+    factories: list[str] = field(default_factory=list)   # 공장인 회사 이름(회사 칸의 이름과 같게)
     stages: list[str] = field(default_factory=lambda: list(DEFAULT_STAGES))
     evidence: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_EVIDENCE))
     factory_days: int = DEFAULT_FACTORY_DAYS
     customer_days: int = DEFAULT_CUSTOMER_DAYS
+    warnings: list[str] = field(default_factory=list)    # 읽으며 쓰지 않은 값(파일에는 다시 쓰지 않음)
 
 
 def _dump(value) -> str:
@@ -44,6 +50,8 @@ def render_settings(s: MailSettings) -> str:
         _dump({"회사 도메인": s.company_domains}),
         "# 회사: 거래처 이름과 그 메일 도메인 (공장 · 고객 구분 없이)",
         _dump({"회사": s.companies}) if s.companies else "회사: {}",
+        "# 공장: 위 「회사」 중 공장인 회사 이름 (이름에 「공장」 · factory 가 있으면 적지 않아도 공장으로 봄)",
+        _dump({"공장": s.factories}),
         "# 단계: 이슈가 거치는 단계 이름(순서대로)",
         _dump({"단계": s.stages}),
         "# 증거: 각 단계가 끝났다고 볼 메일의 모양",
@@ -60,44 +68,139 @@ def _settings_path(data: Path) -> Path:
     return mail_root(data) / SETTINGS
 
 
+def _as_list(value) -> list:
+    """목록 자리에 값 하나만 적었으면 [그 값]."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [v for v in value if v is not None]
+    return [value]
+
+
+def _texts(value) -> list[str]:
+    return [t for t in (str(v).strip() for v in _as_list(value)) if t]
+
+
+def _days(raw: dict, key: str, default: int) -> int:
+    value = raw.get(key)
+    if value is None or value == "":
+        return default
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        days = int(str(value).strip())
+        if days < 0:
+            raise ValueError
+    except ValueError:
+        raise MailSettingsError(f"메일설정.yaml 의 「{key}」 는 0 이상의 숫자여야 합니다(지금 값: {value}). "
+                                "메모장에서 고친 뒤 다시 하세요") from None
+    return days
+
+
 def load_mail_settings(data: Path) -> MailSettings:
-    """메일설정.yaml 을 읽는다. 파일이 없거나 비어 있으면 기본값."""
+    """메일설정.yaml 을 읽는다. 파일이 없거나 비어 있으면 기본값. 고칠 수 없는 모양이면 MailSettingsError."""
     path = _settings_path(data)
     raw = {}
     if path.exists():
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
-        raw = loaded if isinstance(loaded, dict) else {}
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        except yaml.YAMLError as e:
+            mark = getattr(e, "problem_mark", None)
+            where = f" {mark.line + 1}번째 줄 근처" if mark is not None else ""
+            raise MailSettingsError(f"메일설정.yaml 의 모양이 잘못되었습니다{where}. 메모장에서 고친 뒤 다시 하세요"
+                                    f"(괄호 · 콜론 · 들여쓰기를 확인, 파일: {path})") from None
+        except (OSError, UnicodeDecodeError) as e:
+            raise MailSettingsError(f"메일설정.yaml 을 읽지 못했습니다: {e}") from None
+        if loaded is not None and not isinstance(loaded, dict):
+            raise MailSettingsError("메일설정.yaml 은 「이름: 값」 줄로 되어 있어야 합니다. 메모장에서 고친 뒤 다시 하세요")
+        raw = loaded or {}
     s = MailSettings()
-    s.my_addresses = [str(a) for a in raw.get("내 주소") or []]
-    s.company_domains = [str(d) for d in raw.get("회사 도메인") or []]
-    s.companies = {str(k): [str(d) for d in (v or [])] for k, v in (raw.get("회사") or {}).items()}
-    if raw.get("단계"):
-        s.stages = [str(x) for x in raw["단계"]]
-    if raw.get("증거"):
-        s.evidence = {str(k): str(v) for k, v in raw["증거"].items()}
-    s.factory_days = int(raw.get("공장 follow-up 영업일", DEFAULT_FACTORY_DAYS))
-    s.customer_days = int(raw.get("고객 follow-up 영업일", DEFAULT_CUSTOMER_DAYS))
+    addrs = _texts(raw.get("내 주소"))
+    s.my_addresses = [a for a in addrs if "@" in a]
+    bad = [a for a in addrs if "@" not in a]
+    if bad:
+        s.warnings.append(f"메일설정.yaml 「내 주소」 에 @ 가 없는 값은 쓰지 않았습니다: {', '.join(bad)}")
+    s.company_domains = _texts(raw.get("회사 도메인"))
+    companies = raw.get("회사")
+    if companies not in (None, "") and not isinstance(companies, dict):
+        raise MailSettingsError("메일설정.yaml 의 「회사」 는 「회사 이름: [도메인, …]」 모양이어야 합니다. "
+                                "메모장에서 고친 뒤 다시 하세요")
+    s.companies = {str(k).strip(): _texts(v) for k, v in (companies or {}).items()}
+    s.factories = _texts(raw.get("공장"))
+    stages = _texts(raw.get("단계"))
+    if stages:
+        s.stages = stages
+    evidence = raw.get("증거")
+    if isinstance(evidence, dict) and evidence:
+        s.evidence = {str(k): str(v) for k, v in evidence.items()}
+    elif evidence:
+        s.warnings.append("메일설정.yaml 「증거」 모양이 달라 기본값을 썼습니다")
+    s.factory_days = _days(raw, "공장 follow-up 영업일", DEFAULT_FACTORY_DAYS)
+    s.customer_days = _days(raw, "고객 follow-up 영업일", DEFAULT_CUSTOMER_DAYS)
     return s
 
 
 def _clean_domain(domain: str) -> str:
-    return domain.strip().lstrip("@").strip().lower()
+    domain = domain.strip().lower()
+    if "@" in domain:
+        domain = domain.rpartition("@")[2]
+    return domain.strip()
 
 
-def add_company(data: Path, name: str, domain: str) -> bool:
-    """회사에 도메인을 더한다. 이미 있으면 False. 쓰기 전 백업 폴더에 사본을 남긴다."""
-    data = Path(data)
-    domain = _clean_domain(domain)
-    s = load_mail_settings(data)
-    known = {d.lower() for ds in s.companies.values() for d in ds}
-    if domain in known:
-        return False
+def _save(data: Path, s: MailSettings) -> None:
+    """쓰기 전 백업 폴더에 사본을 남기고 설정 글을 다시 쓴다."""
     path = _settings_path(data)
     if path.exists():
         backup_copy(path, data / "백업", datetime.now())
-    s.companies.setdefault(name, []).append(domain)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_settings(s), encoding="utf-8")
+
+
+def add_company(data: Path, name: str, domain: str, factory: bool = False) -> bool:
+    """회사에 도메인을 더한다(factory 면 공장 목록에도). 바뀐 것이 없으면 False. 쓰기 전 백업."""
+    data = Path(data)
+    name, domain = name.strip(), _clean_domain(domain)
+    if not name or not domain:
+        raise MailSettingsError("회사 이름과 도메인을 모두 적어 주세요(예: ACME acme.example)")
+    s = load_mail_settings(data)
+    changed = False
+    known = {d.lower() for ds in s.companies.values() for d in ds}
+    if domain not in known:
+        s.companies.setdefault(name, []).append(domain)
+        changed = True
+    if factory and name not in s.factories:
+        s.factories.append(name)
+        changed = True
+    if changed:
+        _save(data, s)
+    return changed
+
+
+def add_my_address(data: Path, address: str) -> bool:
+    """내 주소를 더한다. 이미 있으면(대소문자 무시) False. @ 가 없으면 MailSettingsError."""
+    data = Path(data)
+    address = address.strip()
+    if "@" not in address or address.startswith("@") or address.endswith("@"):
+        raise MailSettingsError(f"메일 주소 모양이 아닙니다(@ 가 있어야 합니다): {address}")
+    s = load_mail_settings(data)
+    if address.lower() in {a.lower() for a in s.my_addresses}:
+        return False
+    s.my_addresses.append(address)
+    _save(data, s)
+    return True
+
+
+def add_company_domain(data: Path, domain: str) -> bool:
+    """우리 회사 도메인을 더한다. 이미 있으면 False."""
+    data = Path(data)
+    domain = _clean_domain(domain)
+    if not domain:
+        raise MailSettingsError("도메인을 적어 주세요(예: acme.example)")
+    s = load_mail_settings(data)
+    if domain in {d.lower() for d in s.company_domains}:
+        return False
+    s.company_domains.append(domain)
+    _save(data, s)
     return True
 
 

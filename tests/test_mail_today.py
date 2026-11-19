@@ -67,8 +67,8 @@ def test_sheet_order_and_headers(data):
     assert wb.sheetnames == ["오늘 할 일", "① 답할 메일", "② PO 진행", "③ 공장 문의", "④ 빠진 첨부", "이슈 목록"]
     assert tuple(wb.sheetnames) == SHEETS
     assert [c.value for c in wb["② PO 진행"][1]] == ["PO번호", "고객", "PO 받음", "시스템 입력", "공장 승인", "TP", "출하",
-                                                    "납기 회신", "다음 할 일", "근거 메일", "비고"]
-    assert [c.value for c in wb["오늘 할 일"][1]] == ["날짜", "지난 날 수", "이슈", "누구에게", "무엇을", "초안", "추정"]
+                                                    "납기 회신", "고객 문의 대기", "다음 할 일", "근거 메일", "비고"]
+    assert [c.value for c in wb["오늘 할 일"][1]] == ["날짜", "지난 날 수", "이슈", "누구에게", "무엇을", "초안", "추정", "번호"]
 
 
 def test_no_formulas_all_text(data):
@@ -177,7 +177,7 @@ def test_cli_mail_today_prints_top_actions(tmp_path, monkeypatch, capsys):
     assert code == 0
     assert out[0].startswith("결과: 만듦 ") and out[0].endswith("업무정리_2026-11-20.xlsx")
     assert out[1] == "오늘 할 일 1건"
-    assert out[2] == "- 2026-11-18 · PO4500001234-ACME · 공장 · 승인 여부 묻기"
+    assert out[2] == "- 2026-11-18 · PO4500001234-ACME 1번 · 공장 · 승인 여부 묻기"
 
 
 def test_cli_locked_prints_message(tmp_path, monkeypatch, capsys):
@@ -232,3 +232,103 @@ def test_wrong_typed_values_and_bad_timestamp(data):
     (mail_root(data) / ISSUES / "ODD.json").write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
     issues = sheet(build_today(data, TODAY_D, NOW), "이슈 목록")
     assert issues[1][0] == "ODD" and issues[1][3] == "어제" and not issues[1][4]
+
+
+# ---- 최종 고침 B: ① · ③ 가르기(I-1) · 끝난 일(I-9) · 단계 칸(M-7) ----
+from workroom.mail.issue import mark_done
+
+
+def put_meta(data, mid, sent, addr):
+    d = mail_root(data) / STORE / mid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "meta.json").write_text(json.dumps({"메일ID": mid, "보낸시각": sent, "보낸사람": {"이름": "", "주소": addr}},
+                                            ensure_ascii=False), encoding="utf-8")
+
+
+def set_settings(data, text):
+    (mail_root(data) / "메일설정.yaml").write_text(text, encoding="utf-8")
+
+
+def test_skill_like_notes_fill_reply_and_factory_sheets(data):
+    set_settings(data, "내 주소: me@acme.example\n회사:\n  Alpha: [alpha.example]\n  BETA: [beta.example]\n공장: Alpha\n")
+    put_meta(data, "c1", "2026-11-16T09:00:00+09:00", "buyer@beta.example")
+    save_issue(data, note("C1", "4500000011", **{"상대": "고객", "읽은 메일": ["c1"], "초안": [
+        {"번호": "A", "받는 사람": "공장 담당자", "제목": "Approval?", "본문": "Dear John\nPlease"},
+        {"번호": "B", "받는 사람": "고객 구매 담당", "제목": "Update", "본문": "Dear buyer"},
+        {"번호": "C", "받는 사람": "x@alpha.example", "제목": "Ship date", "본문": "Hi"}],
+        "다음 할 일": [
+            {"순서": 1, "언제": "2026-11-19", "누구에게": "공장 담당자", "무엇을": "승인 여부 묻기", "초안 번호": "A"},
+            {"순서": 2, "언제": "2026-11-19", "누구에게": "고객 구매 담당", "무엇을": "중간 답장 보내기", "초안 번호": "B"}]}),
+        NOW)
+    save_issue(data, note("S1", "4500000012", **{"상대": "사내", "초안": [], "다음 할 일": [
+        {"순서": 1, "언제": "2026-11-19", "누구에게": "사내 영업", "무엇을": "회신 내용 공유"}]}), NOW)
+    p = build_today(data, TODAY_D, NOW)
+    reply = sheet(p, "① 답할 메일")
+    assert [r[0] for r in reply[1:]] == ["C1"]
+    assert reply[1][3] == "3"                         # 11-16 고객 메일 → 오늘 11-19 에 다시 셈
+    fac = sheet(p, "③ 공장 문의")
+    assert sorted(r[2] for r in fac[1:]) == ["A", "C"]      # 고객 구매 담당에게 가는 B 는 빠짐
+
+
+def test_waiting_days_recomputed_not_stored(data):
+    set_settings(data, "내 주소: me@acme.example\n")
+    put_meta(data, "c1", "2026-11-10T09:00:00+09:00", "buyer@beta.example")
+    save_issue(data, note("C2", "4500000013", **{"읽은 메일": ["c1"], "기다린날": 1, "우리차례": "모름",
+                                                  "다음 할 일": [{"순서": 1, "언제": "2026-11-19", "누구에게": "John",
+                                                                 "무엇을": "reply with ETA"}], "초안": []}), NOW)
+    reply = sheet(build_today(data, TODAY_D, NOW), "① 답할 메일")
+    assert reply[1][0] == "C2" and reply[1][3] == "9"         # 저장된 1 이 아니라 지금 셈
+
+
+def test_our_turn_flag_must_be_true_not_truthy_string(data):
+    save_issue(data, note("T1", "4500000014", **{"우리차례": "회신 여부 모름(보낸 메일 없음)", "상대": "기타",
+                                                  "초안": [], "다음 할 일": [{"순서": 1, "언제": "2026-11-30",
+                                                                             "누구에게": "사내", "무엇을": "정리"}]}), NOW)
+    save_issue(data, note("T2", "4500000015", **{"우리차례": True, "상대": "기타", "초안": [],
+                                                  "다음 할 일": [{"순서": 1, "언제": "2026-11-30",
+                                                                 "누구에게": "사내", "무엇을": "정리"}]}), NOW)
+    reply = sheet(build_today(data, TODAY_D, NOW), "① 답할 메일")
+    assert [r[0] for r in reply[1:]] == ["T2"]
+
+
+def test_done_items_excluded_everywhere(data):
+    save_issue(data, note("D1", "4500000016", **{
+        "다음 할 일": [{"순서": 1, "언제": "2026-11-18", "누구에게": "고객", "무엇을": "납기 회신하기"},
+                     {"순서": 2, "언제": "2026-11-19", "누구에게": "사내", "무엇을": "남은 일"}],
+        "follow-up": [{"날짜": "2026-11-17", "무엇을": "재촉", "대상": "공장"}], "초안": []}), NOW)
+    mark_done(data, "D1", ["1", "F1"], NOW)
+    p = build_today(data, TODAY_D, NOW)
+    texts = [r[4] for r in sheet(p, "오늘 할 일")[1:] if r[4]]
+    assert texts == ["남은 일"]
+    assert [r[0] for r in sheet(p, "① 답할 메일")[1:]] == []
+    rows = sheet(p, "② PO 진행")
+    assert "남은 일" in dict(zip(rows[0], rows[1]))["다음 할 일"]
+
+
+def test_po_stage_columns_follow_settings(data):
+    set_settings(data, "단계: [시스템 입력, 공장 승인, 선적 서류]\n")
+    save_issue(data, note("P1", "4500000017", **{"상태": {"4500000017": {
+        "선적 서류": {"값": "?", "근거메일": [], "메모": ""}}}}), NOW)
+    rows = sheet(build_today(data, TODAY_D, NOW), "② PO 진행")
+    assert rows[0] == ["PO번호", "고객", "PO 받음", "시스템 입력", "공장 승인", "TP", "출하", "선적 서류",
+                       "다음 할 일", "근거 메일", "비고"]
+    assert dict(zip(rows[0], rows[1]))["선적 서류"] == "?"
+
+
+def test_cli_top_lines_newest_due_first_with_numbers(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    monkeypatch.setattr("workroom.mail.today.now_kst", lambda: FIXED)
+    ensure_mail_folders(tmp_path)
+    put_mail(tmp_path, "m1")
+    save_issue(tmp_path, note(**{"다음 할 일": [
+        {"순서": 1, "언제": "2026-11-12", "누구에게": "공장", "무엇을": "오래된 일"},
+        {"순서": 2, "언제": "2026-11-20", "누구에게": "고객", "무엇을": "오늘 일"}],
+        "follow-up": [{"날짜": "2026-11-18", "무엇을": "재촉", "대상": "공장"}], "초안": []}), NOW)
+    assert cli.main(["--repo", str(tmp_path), "mail-today"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[1] == "오늘 할 일 3건"
+    assert out[2:5] == ["- 2026-11-20 · PO4500001234-ACME 2번 · 고객 · 오늘 일",
+                        "- 2026-11-18 · PO4500001234-ACME F1번 · 공장 · 재촉",
+                        "- 2026-11-12 · PO4500001234-ACME 1번 · 공장 · 오래된 일"]
+    rows = sheet(mail_root(tmp_path) / TODAY / "업무정리_2026-11-20.xlsx", "오늘 할 일")
+    assert [r[4] for r in rows[1:4]] == ["오래된 일", "재촉", "오늘 일"]     # 엑셀은 오래된 것부터

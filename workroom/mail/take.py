@@ -62,3 +62,27 @@ def take_inbox(data: Path, now: datetime) -> TakeResult:
             except OSError:  # 다른 프로그램이 잡고 있으면 가져온 내용은 두고 알린다
                 result.unmovable.append(path.name)
     return result
+
+
+def related_of(data: Path, mail_ids: list[str]) -> list[str]:
+    """가져온 메일과 같은 대화이거나, 그 메일들에 보이는 PO누적 PO번호가 들어 있는 보관함의 다른 메일(최근순)."""
+    from workroom.mail import STORE
+    from workroom.mail.find import related
+    from workroom.mail.show import ledger_po_numbers, po_numbers_seen
+    from workroom.mail.store import BODY, load_meta
+
+    if not mail_ids:
+        return []
+    texts: list[str] = []
+    for mid in mail_ids:
+        try:
+            meta = load_meta(data, mid)
+        except (OSError, ValueError):
+            continue
+        body = mail_root(data) / STORE / mid / BODY
+        texts.append(meta.get("제목", ""))
+        texts += [a.get("이름", "") for a in meta.get("첨부", [])]
+        if body.is_file():
+            texts.append(body.read_text(encoding="utf-8"))
+    ledger_pos, _ = ledger_po_numbers(data)
+    return related(data, mail_ids, po_numbers_seen(texts, ledger_pos))

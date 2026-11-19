@@ -234,10 +234,7 @@ def find_candidates(pos: list[HistoryPo], needs: dict, registered: set[str]) -> 
         if all(any(have.get(key, Decimal(0)) >= qty for key in keys) for keys, qty in want):
             hits.append(po)
     hits.sort(key=lambda p: (p.date or date.min, p.po_no))
-    note = zero_warning(hits)
-    if note:            # history-find 출력에 함께 보인다(명령 쪽을 고치지 않고 알리려고 여기서 찍는다)
-        print(note)
-    return hits
+    return hits     # 품목코드 칸이 숫자인 PO 의 알림은 zero_warning(hits) 로 명령 쪽에서 찍는다
 
 
 def registered_keys(data: Path) -> set[str]:
