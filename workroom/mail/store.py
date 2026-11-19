@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +21,9 @@ RECORD_COLUMNS = ["가져온시각", "메일ID", "보낸시각", "보낸사람",
 META = "meta.json"
 BODY = "body.txt"
 ATTACH = "첨부"
+NAME_MAX = 100  # 첨부 저장 이름 최대 글자 수(확장자 포함)
+_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+             *(f"lpt{i}" for i in range(1, 10))}
 
 
 class StoreError(Exception):
@@ -65,9 +69,23 @@ def _append_record(data: Path, row: dict) -> None:
         f.write((b"\xef\xbb\xbf" if new else b"") + buf.getvalue().encode("utf-8"))
 
 
+def _windows_name(name: str) -> str:
+    """윈도우에서 쓸 수 있는 이름: 못 쓰는 글자는 _, 예약 이름(CON · LPT1 …)은 앞에 _,
+    길면 확장자를 남기고 NAME_MAX 글자로 줄인다."""
+    base = safe_name(name)
+    if base.split(".", 1)[0].strip().lower() in _RESERVED:
+        base = "_" + base
+    if len(base) > NAME_MAX:
+        stem, dot, ext = base.rpartition(".")
+        ext = "." + ext if dot and stem and len(ext) <= 10 else ""
+        stem = base[: len(base) - len(ext)] if ext else base
+        base = stem[: NAME_MAX - len(ext)].rstrip(" .") + ext
+    return base or "_"
+
+
 def _unique(folder: Path, name: str, used: set[str]) -> str:
     """윈도우에서 쓸 수 있는 이름으로 바꾸고, 겹치면 ' (2)' 를 붙인다."""
-    base = safe_name(name)
+    base = _windows_name(name)
     stem, dot, ext = base.rpartition(".")
     if not dot or not stem:
         stem, ext = base, ""
@@ -79,6 +97,26 @@ def _unique(folder: Path, name: str, used: set[str]) -> str:
         cand = f"{stem} ({n}){ext}"
     used.add(cand.lower())
     return cand
+
+
+def _write_file(path: Path, data: bytes) -> None:
+    path.write_bytes(data)
+
+
+def _write_json_atomic(path: Path, value) -> None:
+    """임시 파일에 다 쓴 뒤 바꿔 끼운다(중간에 멈춰도 반쯤 쓴 meta.json 이 남지 않게)."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_meta(path: Path) -> dict | None:
+    """meta.json 을 읽는다. 깨졌거나 못 읽으면 None."""
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return meta if isinstance(meta, dict) and meta.get("메일ID") else None
 
 
 def _safe_append(data: Path, row: dict) -> None:
@@ -117,14 +155,14 @@ def store_mail(data: Path, mail: Mail, now: datetime) -> tuple[str, bool]:
     mail_id = f"{sent:%Y%m%d-%H%M}-{print_[:8]}"
     folder = mail_root(data) / STORE / mail_id
     meta_path = folder / META
-    if meta_path.is_file():
-        old = json.loads(meta_path.read_text(encoding="utf-8"))
+    old = _read_meta(meta_path) if meta_path.is_file() else None
+    if old is not None:
         if old.get("지문") != print_:
             raise StoreError(f"메일ID {mail_id} 가 다른 메일과 겹칩니다. 보관함을 확인하세요")
         if not any(r.get("메일ID") == mail_id for r in records):
             _safe_append(data, _row_from_meta(old))
         return mail_id, False
-    if folder.exists():  # meta 를 쓰기 전에 멈춘 찌꺼기: 비우고 다시 쓴다
+    if folder.exists():  # meta 를 쓰기 전에 멈췄거나 meta 가 깨진 찌꺼기: 비우고 다시 쓴다
         shutil.rmtree(folder)
     att_dir = folder / ATTACH
     att_dir.mkdir(parents=True, exist_ok=True)
@@ -132,10 +170,18 @@ def store_mail(data: Path, mail: Mail, now: datetime) -> tuple[str, bool]:
     atts = []
     for a in mail.attachments:
         saved = _unique(att_dir, a.name, used)
-        (att_dir / saved).write_bytes(a.data)
-        atts.append({"이름": a.name, "저장이름": saved, "inline": bool(a.inline),
-                     "크기": len(a.data)})
-    (folder / BODY).write_text(mail.body or "", encoding="utf-8")
+        entry = {"이름": a.name, "저장이름": saved, "inline": bool(a.inline),
+                 "크기": len(a.data or b"")}
+        try:
+            _write_file(att_dir / saved, bytes(a.data or b""))
+        except Exception as e:  # 한 첨부의 사정: 기록하고 나머지는 계속
+            entry["저장못함"] = f"{type(e).__name__}: {e}"
+            try:
+                (att_dir / saved).unlink(missing_ok=True)
+            except OSError:
+                pass
+        atts.append(entry)
+    (folder / BODY).write_text(mail.body or "", encoding="utf-8", newline="")
     meta = {
         "메일ID": mail_id, "message_id": mail.message_id, "보낸시각": sent.isoformat(),
         "보낸시각추정": bool(mail.sent_is_guess),
@@ -144,7 +190,7 @@ def store_mail(data: Path, mail: Mail, now: datetime) -> tuple[str, bool]:
         "대화": mail.conversation, "첨부": atts, "원본": mail.source,
         "가져온시각": to_kst(now).isoformat(), "지문": print_,
     }
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json_atomic(meta_path, meta)
     _safe_append(data, _row_from_meta(meta))
     return mail_id, True
 
@@ -155,9 +201,14 @@ def load_meta(data: Path, mail_id: str) -> dict:
 
 
 def all_meta(data: Path) -> list[dict]:
-    """보관함의 모든 메일 meta (메일ID 순)."""
+    """보관함의 모든 메일 meta (메일ID 순). 깨졌거나 읽지 못한 meta 는 건너뛴다."""
     root = mail_root(data) / STORE
     if not root.is_dir():
         return []
-    return [json.loads((d / META).read_text(encoding="utf-8"))
-            for d in sorted(root.iterdir()) if (d / META).is_file()]
+    out = []
+    for d in sorted(root.iterdir()):
+        if (d / META).is_file():
+            meta = _read_meta(d / META)
+            if meta is not None:  # 깨진 meta 는 건너뛴다
+                out.append(meta)
+    return out

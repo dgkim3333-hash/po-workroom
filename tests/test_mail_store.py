@@ -142,3 +142,70 @@ def test_guessed_sent_excluded_from_print_and_flagged(tmp_path):
     assert load_meta(tmp_path, mail_id)["보낸시각추정"] is True
     mid2, _ = store_mail(tmp_path, make(), NOW)
     assert load_meta(tmp_path, mid2)["보낸시각추정"] is False
+
+
+# ---- 최종 고침 A ----
+
+def test_attachment_names_trimmed_and_reserved_windows_names(tmp_path):
+    long = "가" * 150 + ".pdf"
+    mail = make(attachments=[Attachment(long, b"1", False), Attachment("CON.txt", b"2", False),
+                             Attachment("lpt1", b"3", False), Attachment("com9.tar.gz", b"4", False)])
+    mail_id, _ = store_mail(tmp_path, mail, NOW)
+    folder = mail_root(tmp_path) / STORE / mail_id / "첨부"
+    saved = [a["저장이름"] for a in load_meta(tmp_path, mail_id)["첨부"]]
+    assert len(saved[0]) <= 100 and saved[0].endswith(".pdf")
+    assert saved[1:] == ["_CON.txt", "_lpt1", "_com9.tar.gz"]
+    assert sorted(p.name for p in folder.iterdir()) == sorted(saved)
+
+
+def test_one_attachment_failing_is_recorded_and_others_saved(tmp_path, monkeypatch):
+    from workroom.mail import store as st
+    real = st._write_file
+
+    def flaky(path, data):
+        if path.name == "bad.pdf":
+            raise OSError("디스크 오류")
+        real(path, data)
+
+    monkeypatch.setattr(st, "_write_file", flaky)
+    mail = make(attachments=[Attachment("ok.pdf", b"1", False), Attachment("bad.pdf", b"2", False),
+                             Attachment("ok2.pdf", b"3", False)])
+    mail_id, new = store_mail(tmp_path, mail, NOW)
+    assert new is True
+    meta = load_meta(tmp_path, mail_id)
+    assert [a["이름"] for a in meta["첨부"]] == ["ok.pdf", "bad.pdf", "ok2.pdf"]
+    assert "저장못함" not in meta["첨부"][0] and "디스크 오류" in meta["첨부"][1]["저장못함"]
+    folder = mail_root(tmp_path) / STORE / mail_id / "첨부"
+    assert sorted(p.name for p in folder.iterdir()) == ["ok.pdf", "ok2.pdf"]
+
+
+def test_meta_written_atomically(tmp_path, monkeypatch):
+    from workroom.mail import store as st
+    calls = []
+    real = st.os.replace
+
+    def spy(src, dst):
+        calls.append((str(src), str(dst)))
+        real(src, dst)
+
+    monkeypatch.setattr(st.os, "replace", spy)
+    mail_id, _ = store_mail(tmp_path, make(), NOW)
+    folder = mail_root(tmp_path) / STORE / mail_id
+    assert any(dst == str(folder / "meta.json") for _, dst in calls)
+    assert sorted(p.name for p in folder.iterdir()) == ["body.txt", "meta.json", "첨부"]
+
+
+def test_all_meta_skips_corrupt_or_unreadable_meta(tmp_path):
+    good, _ = store_mail(tmp_path, make(), NOW)
+    root = mail_root(tmp_path) / STORE
+    for name, raw in (("bad-json", b"{not json"), ("bad-bytes", b"\xff\xfe\x00garbage"),
+                      ("deep", b"[" * 100000 + b"]" * 100000), ("not-dict", b"[1, 2]")):
+        (root / name).mkdir()
+        (root / name / "meta.json").write_bytes(raw)
+    assert [m["메일ID"] for m in all_meta(tmp_path)] == [good]
+
+
+def test_body_written_without_newline_translation(tmp_path):
+    mail_id, _ = store_mail(tmp_path, make(body="첫 줄\r\n둘째 줄\n셋째"), NOW)
+    raw = (mail_root(tmp_path) / STORE / mail_id / "body.txt").read_bytes()
+    assert raw == "첫 줄\r\n둘째 줄\n셋째".encode("utf-8")

@@ -1,11 +1,13 @@
 """메일 파일(.eml · .msg) 읽기. 읽기만 하고 저장은 하지 않는다."""
 from __future__ import annotations
 
+import base64
 import email
+import html
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from email import policy
+from email.policy import EmailPolicy
 from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
 
@@ -38,6 +40,7 @@ class Mail:
     conversation: str = ""
     source: str = ""
     sent_is_guess: bool = False  # 날짜가 없어 파일 수정 시각으로 짐작한 값이면 True
+    thread: str = ""  # 답장 머리글(References · In-Reply-To · Thread-Index)로 찾은 대화 뿌리
 
 
 def to_kst(dt: datetime) -> datetime:
@@ -50,17 +53,73 @@ def to_kst(dt: datetime) -> datetime:
 _PREFIX = re.compile(r"^\s*(?:re|fw|fwd|회신|전달)\s*:\s*", re.IGNORECASE)
 
 
-def conversation_key(subject: str, participants: list[str]) -> str:
-    """제목 앞머리(RE: FW: Fwd: 회신: 전달:)를 떼고 소문자·빈칸 정리 + 참가자 주소."""
+def normalize_subject(subject: str) -> str:
+    """제목 앞머리(RE: FW: Fwd: 회신: 전달:)를 떼고 소문자 · 빈칸 정리."""
     s = subject or ""
     while True:
         t = _PREFIX.sub("", s, count=1)
         if t == s:
             break
         s = t
-    s = " ".join(s.lower().split())
+    return " ".join(s.lower().split())
+
+
+def conversation_key(subject: str, participants: list[str]) -> str:
+    """제목 앞머리(RE: FW: Fwd: 회신: 전달:)를 떼고 소문자·빈칸 정리 + 참가자 주소."""
     people = sorted({p.strip().lower() for p in participants if p and p.strip()})
-    return s + "|" + ",".join(people)
+    return normalize_subject(subject) + "|" + ",".join(people)
+
+
+def norm_id(value) -> str:
+    """Message-ID 비교용: 꺾쇠 · 빈칸을 떼고 소문자."""
+    return str(value or "").strip().strip("<>").strip().lower()
+
+
+_ID_TOKEN = re.compile(r"<[^<>\s]+>")
+
+
+def thread_root(references, in_reply_to, thread_index) -> str:
+    """답장 머리글로 대화 뿌리 열쇠를 만든다. 없으면 "".
+
+    References 의 첫 ID(대화를 연 메일) → In-Reply-To(바로 앞 메일) → Outlook Thread-Index 앞 22바이트.
+    """
+    refs = _ID_TOKEN.findall(str(references or ""))
+    if refs:
+        return "id:" + norm_id(refs[0])
+    irt = _ID_TOKEN.findall(str(in_reply_to or ""))
+    if irt:
+        return "id:" + norm_id(irt[0])
+    if norm_id(in_reply_to):
+        return "id:" + norm_id(in_reply_to)
+    ti = thread_index
+    if isinstance(ti, str):
+        try:
+            ti = base64.b64decode("".join(ti.split())) if ti.strip() else b""
+        except (ValueError, TypeError):
+            ti = b""
+    if isinstance(ti, (bytes, bytearray)) and len(ti) >= 22:
+        return "ti:" + bytes(ti[:22]).hex()
+    return ""
+
+
+def mail_conversation(subject: str, participants: list[str], thread: str = "") -> str:
+    """대화 열쇠: 답장 머리글의 뿌리가 있으면 그것, 없으면 제목 + 참가자."""
+    return thread or conversation_key(subject, participants)
+
+
+_LINE_TAG = re.compile(
+    r"<\s*(?:br|/p|/div|/tr|/li|/h[1-6]|p|div|tr|li)(?:\s[^>]*)?/?\s*>", re.IGNORECASE)
+
+
+def html_to_text(text: str) -> str:
+    """HTML 본문을 읽을 글로: script · style 은 빼고, 줄을 바꾸는 태그는 줄로, 나머지 태그는 지우고 &…; 를 푼다."""
+    t = re.sub(r"<!--.*?-->", " ", text or "", flags=re.DOTALL)
+    t = re.sub(r"<\s*(script|style)\b.*?<\s*/\s*\1\s*>", " ", t, flags=re.DOTALL | re.IGNORECASE)
+    t = _LINE_TAG.sub("\n", t)
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = html.unescape(t)
+    lines = [" ".join(line.split()) for line in t.splitlines()]
+    return "\n".join(line for line in lines if line)
 
 
 def _addrs(values) -> list[str]:
@@ -76,6 +135,62 @@ def _decode_bytes(data: bytes, charset: str | None) -> str:
     return data.decode("latin-1", errors="replace")
 
 
+class _KoreanPolicy(EmailPolicy):
+    """머리글에 RFC2047 없이 날 바이트(utf-8 · cp949)로 쓴 한글을 풀어 읽는 정책."""
+
+    def header_fetch_parse(self, name, value):
+        if isinstance(value, str) and any("\udc80" <= ch <= "\udcff" for ch in value):
+            raw = value.encode("ascii", "surrogateescape")
+            for cs in ("utf-8", "cp949"):
+                try:
+                    value = raw.decode(cs)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                value = raw.decode("latin-1")
+        return super().header_fetch_parse(name, value)
+
+
+_POLICY = _KoreanPolicy()
+
+
+def _leaf_parts(msg):
+    """끝 조각을 차례로. 메일 속 메일(message/rfc822)은 한 조각으로 내고 안으로 들어가지 않는다."""
+    if msg.get_content_type() == "message/rfc822":
+        yield msg
+        return
+    if msg.is_multipart():
+        for sub in msg.get_payload():
+            yield from _leaf_parts(sub)
+        return
+    yield msg
+
+
+def _inner_mail(part) -> tuple[str, bytes]:
+    """메일 속 메일 조각을 (파일 이름, .eml 바이트)로."""
+    payload = part.get_payload()
+    inner = payload[0] if isinstance(payload, list) and payload else None
+    if inner is None:
+        data = part.get_payload(decode=True) or b""
+        return (part.get_filename() or "첨부메일.eml"), data
+    try:
+        data = inner.as_bytes()
+    except Exception:
+        try:
+            data = bytes(inner)
+        except Exception:
+            data = str(inner).encode("utf-8", "replace")
+    try:
+        subject = str(inner["Subject"] or "").strip()
+    except Exception:
+        subject = ""
+    fname = part.get_filename()
+    if fname and fname.lower().endswith(".eml"):
+        return fname, data
+    return f"{subject or '첨부메일'}.eml", data
+
+
 def _part_text(part) -> str:
     """본문 조각을 글자로. 알 수 없는 charset 은 cp949 → utf-8 → latin-1 순."""
     try:
@@ -85,9 +200,20 @@ def _part_text(part) -> str:
         return _decode_bytes(data, part.get_content_charset())
 
 
+def _pick_sender(raw: str) -> tuple[str, str]:
+    """(이름, 주소). 'Last, First <a@b>' 처럼 쉼표가 있어도 @ 가 있는 짝을 고른다. 없으면 주소는 ""."""
+    raw = str(raw or "").strip()
+    for name, addr in getaddresses([raw]):
+        if "@" in addr:
+            if "<" in raw:
+                name = raw.split("<", 1)[0].strip().strip('"').strip() or name
+            return name.strip(), addr.strip()
+    return raw.strip('"').strip(), ""
+
+
 def _read_eml(path: Path) -> Mail:
     raw = path.read_bytes()
-    msg = email.message_from_bytes(raw, policy=policy.default)
+    msg = email.message_from_bytes(raw, policy=_POLICY)
     if not (msg["From"] or msg["Subject"] or msg["Date"] or msg["Message-ID"]):
         raise ValueError("메일 머리글을 찾지 못했습니다")
 
@@ -97,8 +223,7 @@ def _read_eml(path: Path) -> Mail:
         except Exception:
             return ""
 
-    sender = getaddresses([hdr("From")])
-    sender_name, sender_addr = (sender[0] if sender else ("", ""))
+    sender_name, sender_addr = _pick_sender(hdr("From"))
     to = _addrs(msg.get_all("To", []))
     cc = _addrs(msg.get_all("Cc", []))
     sent_is_guess = False
@@ -113,12 +238,15 @@ def _read_eml(path: Path) -> Mail:
     if body_part is not None:
         body = _part_text(body_part)
         if body_part.get_content_subtype() == "html":
-            body = re.sub(r"<[^>]+>", " ", body)
-            body = " ".join(body.split())
+            body = html_to_text(body)
 
     atts: list[Attachment] = []
-    for part in msg.walk():
-        if part.is_multipart():
+    for part in _leaf_parts(msg):
+        if part is msg:
+            continue
+        if part.get_content_type() == "message/rfc822":
+            name, data = _inner_mail(part)
+            atts.append(Attachment(name=name, data=data, inline=False))
             continue
         fname = part.get_filename()
         cid = part.get("Content-ID")
@@ -136,11 +264,13 @@ def _read_eml(path: Path) -> Mail:
 
     subject = hdr("Subject")
     people = ([sender_addr] if sender_addr else []) + to + cc
+    thread = thread_root(hdr("References"), hdr("In-Reply-To"), hdr("Thread-Index"))
     return Mail(
         message_id=hdr("Message-ID").strip(),
         sent=sent, sender_name=sender_name, sender_addr=sender_addr,
         to=to, cc=cc, subject=subject, body=body, attachments=atts,
-        conversation=conversation_key(subject, people), source=str(path), sent_is_guess=sent_is_guess,
+        conversation=mail_conversation(subject, people, thread), source=str(path),
+        sent_is_guess=sent_is_guess, thread=thread,
     )
 
 
@@ -159,16 +289,69 @@ def _open_msg(path: Path):
     return extract_msg.openMsg(str(path), overrideEncoding="cp949")
 
 
+# 보낸 사람 SMTP 주소 · 보낸 사람(대리) SMTP 주소 · 보낸 사람 주소(@ 가 있을 때만)
+_SMTP_PROPS = ("__substg1.0_5D01", "__substg1.0_5D02", "__substg1.0_0C1F")
+
+
+def _msg_smtp(m) -> str:
+    """MAPI 속성에서 보낸 사람 SMTP 주소를 찾는다(@ 가 있는 첫 값). 없으면 ""."""
+    for prop in _SMTP_PROPS:
+        try:
+            value = str(m.getStringStream(prop) or "").strip()
+        except Exception:
+            value = ""
+        if "@" in value and not value.startswith("/"):
+            return value
+    return ""
+
+
+def _msg_thread(m) -> str:
+    header = getattr(m, "header", None)
+
+    def h(name):
+        try:
+            return str(header.get(name) or "") if header is not None else ""
+        except Exception:
+            return ""
+
+    refs, irt, ti = h("References"), h("In-Reply-To"), h("Thread-Index")
+    if not refs:
+        try:
+            refs = str(m.getStringStream("__substg1.0_1039") or "")  # PR_INTERNET_REFERENCES
+        except Exception:
+            refs = ""
+    if not irt:
+        irt = str(getattr(m, "inReplyTo", None) or "")
+    if not ti:
+        try:
+            ti = m.getStream("__substg1.0_00710102") or b""  # PR_CONVERSATION_INDEX
+        except Exception:
+            ti = b""
+    return thread_root(refs, irt, ti)
+
+
+def _msg_attachment(a) -> Attachment | None:
+    """.msg 첨부 하나. 첨부 메일은 .msg 바이트로 내보내고, 파일이 아닌 것은 None."""
+    data = getattr(a, "data", None)
+    if isinstance(data, (bytes, bytearray)):
+        name = a.longFilename or a.shortFilename or "첨부"
+        inline = bool(getattr(a, "cid", None)) and len(data) <= INLINE_MAX_BYTES \
+            and str(getattr(a, "mimetype", "") or "").startswith("image/")
+        return Attachment(name=name, data=bytes(data), inline=inline)
+    if data is not None and hasattr(data, "exportBytes"):
+        raw = data.exportBytes()
+        subject = str(getattr(data, "subject", "") or "").strip()
+        return Attachment(name=f"{subject or '첨부메일'}.msg", data=bytes(raw), inline=False)
+    return None
+
+
 def _read_msg(path: Path) -> Mail:
     m = _open_msg(path)
     try:
         subject = m.subject or ""
-        sender_name, sender_addr = "", ""
-        parsed = getaddresses([str(m.sender or "")])
-        if parsed and parsed[0][1]:
-            sender_name, sender_addr = parsed[0][0].strip(), parsed[0][1].strip()
-        elif m.sender:
-            sender_addr = str(m.sender).strip()
+        sender_name, sender_addr = _pick_sender(str(m.sender or ""))
+        if not sender_addr:
+            sender_addr = _msg_smtp(m)
         to, cc = [], []
         for r in (m.recipients or []):
             addr = (getattr(r, "email", None) or "").strip()
@@ -201,21 +384,28 @@ def _read_msg(path: Path) -> Mail:
         body = m.body or ""
         if isinstance(body, bytes):
             body = _decode_bytes(body, None)
+        if not str(body).strip():
+            try:
+                html_body = getattr(m, "htmlBody", None)
+            except Exception:
+                html_body = None
+            if isinstance(html_body, bytes):
+                html_body = _decode_bytes(html_body, None)
+            if html_body:
+                body = html_to_text(str(html_body))
         atts = []
         for a in m.attachments:
-            data = a.data
-            if not isinstance(data, (bytes, bytearray)):
-                continue  # 첨부 메일 등 파일이 아닌 것은 건너뜀
-            name = a.longFilename or a.shortFilename or "첨부"
-            inline = bool(getattr(a, "cid", None)) and len(data) <= INLINE_MAX_BYTES                 and str(getattr(a, "mimetype", "") or "").startswith("image/")
-            atts.append(Attachment(name=name, data=bytes(data), inline=inline))
+            att = _msg_attachment(a)
+            if att is not None:
+                atts.append(att)
         mid = (getattr(m, "messageId", None) or "").strip()
         people = ([sender_addr] if sender_addr else []) + to + cc
+        thread = _msg_thread(m)
         return Mail(
             message_id=mid, sent=sent, sender_name=sender_name,
             sender_addr=sender_addr, to=to, cc=cc, subject=subject, body=body,
-            attachments=atts, conversation=conversation_key(subject, people),
-            source=str(path), sent_is_guess=sent_is_guess,
+            attachments=atts, conversation=mail_conversation(subject, people, thread),
+            source=str(path), sent_is_guess=sent_is_guess, thread=thread,
         )
     finally:
         m.close()

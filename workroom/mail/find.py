@@ -8,7 +8,7 @@ from pathlib import Path
 
 from workroom.customers import CUSTOMER_FILE, list_customers
 from workroom.mail import STORE, mail_root
-from workroom.mail.parse import KST
+from workroom.mail.parse import KST, norm_id, normalize_subject
 from workroom.mail.settings import MailSettings, load_mail_settings
 from workroom.mail.store import BODY, all_meta
 
@@ -63,8 +63,35 @@ def _domain_hit(q: str, domain: str) -> bool:
     return any(t == q or t.startswith(q) for t in re.split(r"[.\-]", domain) if t)
 
 
+SENT_LABEL = "Outlook 보낸편지함"
+
+
+def is_sent(meta: dict) -> bool:
+    """내가 보낸 메일인가(Outlook 보낸편지함에서 온 메일)."""
+    return meta.get("방향") == "보냄" or meta.get("원본") == SENT_LABEL
+
+
+def _counterparts(meta: dict) -> list[dict]:
+    """회사 · 보낸 사람 조건을 맞춰 볼 상대. 보낸 메일은 받는 사람 · 참조, 받은 메일은 보낸 사람."""
+    if not is_sent(meta):
+        return [meta.get("보낸사람", {}) or {}]
+    detail = meta.get("받는사람상세")
+    if isinstance(detail, list) and detail:
+        return [d for d in detail if isinstance(d, dict)]
+    people = []
+    for v in list(meta.get("받는사람", []) or []) + list(meta.get("참조", []) or []):
+        v = str(v or "").strip()
+        if v:
+            people.append({"이름": "" if "@" in v else v, "주소": v if "@" in v else ""})
+    return people
+
+
 def _company_hit(q: str, meta: dict, settings: MailSettings, customer_names: dict[str, str]) -> bool:
-    sender = meta.get("보낸사람", {})
+    return any(_person_company_hit(q, p, settings, customer_names) for p in _counterparts(meta))
+
+
+def _person_company_hit(q: str, sender: dict, settings: MailSettings,
+                        customer_names: dict[str, str]) -> bool:
     domain, name = _domain(sender.get("주소", "")), _low(sender.get("이름", ""))
     q = _low(q).strip()
     if not q:
@@ -92,22 +119,30 @@ def _company_hit(q: str, meta: dict, settings: MailSettings, customer_names: dic
 
 def match(meta: dict, body, c: Criteria, settings: MailSettings,
           customer_names: dict[str, str]) -> bool:
-    """body 는 글자 또는 글자를 돌려주는 함수(본문은 다른 조건이 맞은 뒤에만 읽는다)."""
+    """body 는 글자 또는 글자를 돌려주는 함수.
+
+    날짜 → 보낸 사람 → 회사 → 제목 · 첨부 이름 순으로 보고, 본문은 그래도 답이 안 나올 때만 읽는다.
+    보낸 메일(Outlook 보낸편지함)은 보낸 사람 · 회사 조건을 받는 사람 · 참조로 맞춰 본다.
+    """
     if not _in_range(meta, c):
         return False
     if c.sender:
-        s = meta.get("보낸사람", {})
-        hay = _low(s.get("이름", "")) + " " + _low(s.get("주소", ""))
+        hay = " ".join(_low(p.get("이름", "")) + " " + _low(p.get("주소", ""))
+                       for p in _counterparts(meta))
         if not any(_low(q) in hay for q in c.sender if q):
             return False
     if c.company and not any(_company_hit(q, meta, settings, customer_names) for q in c.company):
         return False
     if c.po or c.words:
-        text = _searchable(meta, body() if callable(body) else body)
-        if c.po and not any(_low(p) in text for p in c.po if p):
-            return False
-        if c.words and not any(_low(w) in text for w in c.words if w):
-            return False
+        head = _searchable(meta, "")
+        need_po = bool(c.po) and not any(_low(p) in head for p in c.po if p)
+        need_words = bool(c.words) and not any(_low(w) in head for w in c.words if w)
+        if need_po or need_words:
+            text = _searchable(meta, body() if callable(body) else body)
+            if need_po and not any(_low(p) in text for p in c.po if p):
+                return False
+            if need_words and not any(_low(w) in text for w in c.words if w):
+                return False
     return True
 
 
@@ -131,18 +166,38 @@ def find_in_store(data: Path, c: Criteria) -> tuple[list[str], int]:
     return [m["메일ID"] for m in hits[:max(c.limit, 0)]], len(hits)
 
 
+def _people(meta: dict) -> set[str]:
+    s = meta.get("보낸사람", {}) or {}
+    addrs = [s.get("주소", "")] + list(meta.get("받는사람", []) or []) + list(meta.get("참조", []) or [])
+    return {str(a).strip().lower() for a in addrs if a and "@" in str(a)}
+
+
+def same_conversation(a: dict, b: dict, mine: frozenset[str] = frozenset()) -> bool:
+    """같은 대화인가. ① 대화 열쇠가 같다 ② 한쪽의 대화 뿌리가 다른 쪽의 Message-ID 다
+    ③ 앞머리를 뗀 제목이 같고 (내 주소를 뺀) 참가자가 한 명 이상 겹친다."""
+    ka, kb = a.get("대화") or "", b.get("대화") or ""
+    if ka and ka == kb:
+        return True
+    ida, idb = norm_id(a.get("message_id")), norm_id(b.get("message_id"))
+    if (ida and kb == "id:" + ida) or (idb and ka == "id:" + idb):
+        return True
+    sa, sb = normalize_subject(a.get("제목", "")), normalize_subject(b.get("제목", ""))
+    return bool(sa) and sa == sb and bool((_people(a) & _people(b)) - mine)
+
+
 def related(data: Path, mail_ids: list[str], po_numbers: list[str]) -> list[str]:
     """같은 대화이거나 그 PO 번호가 보이는 보관함의 다른 메일(최근순). 준 메일은 뺀다."""
     data = Path(data)
     given = set(mail_ids)
     metas = all_meta(data)
-    convs = {m.get("대화") for m in metas if m["메일ID"] in given and m.get("대화")}
+    mine = frozenset(a.strip().lower() for a in load_mail_settings(data).my_addresses if a.strip())
+    seeds = [m for m in metas if m["메일ID"] in given]
     pos = [_low(p) for p in po_numbers if p]
     out = []
     for m in metas:
         if m["메일ID"] in given:
             continue
-        if (m.get("대화") and m["대화"] in convs) or \
+        if any(same_conversation(g, m, mine) for g in seeds) or \
                 (pos and any(p in _searchable(m, _body(data, m["메일ID"])) for p in pos)):
             out.append(m)
     out.sort(key=lambda m: (m.get("보낸시각", ""), m["메일ID"]), reverse=True)

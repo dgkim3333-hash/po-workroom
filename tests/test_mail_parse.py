@@ -170,3 +170,177 @@ def test_msg_fixture_without_date_marks_guess():
     mail = read_mail_file(FIXTURE)
     assert mail.sent_is_guess is True
     assert mail.to == ["buyer@acme.example"]
+
+
+# ---- 최종 고침 A ----
+
+class _FakeMsg:
+    """extract_msg 메시지 흉내(시험용). 필요한 속성만 둔다."""
+
+    def __init__(self, sender="", streams=None, attachments=(), header=None, **kw):
+        self.subject = kw.get("subject", "PO ACME-1001")
+        self.sender = sender
+        self.recipients = []
+        self.to = kw.get("to", "me@beta.example")
+        self.cc = ""
+        self.date = "Mon, 16 Nov 2026 10:00:00 +0900"
+        self.body = kw.get("body", "본문")
+        self.htmlBody = kw.get("htmlBody")
+        self.attachments = list(attachments)
+        self.messageId = kw.get("messageId", "<f1@acme.example>")
+        self.inReplyTo = kw.get("inReplyTo")
+        self.header = header
+        self._streams = streams or {}
+
+    def getStringStream(self, name, prefix=True):
+        return self._streams.get(name)
+
+    def getStream(self, name, prefix=True):
+        return None
+
+    def close(self):
+        pass
+
+
+def _read_fake(monkeypatch, tmp_path, fake):
+    from workroom.mail import parse
+    monkeypatch.setattr(parse, "_open_msg", lambda path: fake)
+    p = tmp_path / "f.msg"
+    p.write_bytes(b"x")
+    return read_mail_file(p)
+
+
+def test_msg_sender_picks_pair_with_address(monkeypatch, tmp_path):
+    mail = _read_fake(monkeypatch, tmp_path, _FakeMsg(sender="Kim, Buyer <buyer@acme.example>"))
+    assert mail.sender_addr == "buyer@acme.example"
+    assert mail.sender_name == "Kim, Buyer"
+
+
+def test_msg_sender_bare_name_uses_mapi_smtp_props(monkeypatch, tmp_path):
+    fake = _FakeMsg(sender="홍길동", streams={"__substg1.0_5D02": "rep@acme.example",
+                                            "__substg1.0_0C1F": "/O=ACME/CN=X"})
+    mail = _read_fake(monkeypatch, tmp_path, fake)
+    assert mail.sender_addr == "rep@acme.example" and mail.sender_name == "홍길동"
+    fake = _FakeMsg(sender="홍길동", streams={"__substg1.0_0C1F": "ex@acme.example"})
+    assert _read_fake(monkeypatch, tmp_path, fake).sender_addr == "ex@acme.example"
+
+
+def test_msg_sender_bare_name_without_props_stays_empty(monkeypatch, tmp_path):
+    fake = _FakeMsg(sender="홍길동", streams={"__substg1.0_0C1F": "/O=ACME/CN=X"})
+    mail = _read_fake(monkeypatch, tmp_path, fake)
+    assert mail.sender_addr == "" and mail.sender_name == "홍길동"
+
+
+def test_eml_forwarded_mail_becomes_one_eml_attachment(tmp_path):
+    inner = EmailMessage()
+    inner["From"] = "factory@factory.example"
+    inner["Subject"] = "원래 메일"
+    inner["Message-ID"] = "<inner@factory.example>"
+    inner.set_content("안쪽 본문")
+    inner.add_attachment(b"%PDF inner", maintype="application", subtype="pdf",
+                         filename="inner.pdf")
+    outer = _basic()
+    outer.add_attachment(b"%PDF outer", maintype="application", subtype="pdf",
+                         filename="outer.pdf")
+    outer.add_attachment(inner)
+    mail = read_mail_file(_write_eml(tmp_path, outer))
+    names = [a.name for a in mail.attachments]
+    assert names == ["outer.pdf", "원래 메일.eml"]
+    assert "안쪽 본문" not in mail.body
+    import email as _email
+    from email import policy as _policy
+    back = _email.message_from_bytes(mail.attachments[1].data, policy=_policy.default)
+    assert str(back["Subject"]) == "원래 메일"
+
+
+def test_eml_forwarded_mail_without_subject_named_default(tmp_path):
+    inner = EmailMessage()
+    inner["From"] = "factory@factory.example"
+    inner.set_content("x")
+    outer = _basic()
+    outer.add_attachment(inner)
+    mail = read_mail_file(_write_eml(tmp_path, outer))
+    assert [a.name for a in mail.attachments] == ["첨부메일.eml"]
+
+
+def test_msg_embedded_message_exported_as_msg(monkeypatch, tmp_path):
+    class Inner:
+        subject = "공장 회신"
+
+        def exportBytes(self, allowBadEmbed=False):
+            return b"MSGBYTES"
+
+    class Att:
+        longFilename = None
+        shortFilename = None
+        data = Inner()
+
+    class Plain:
+        longFilename = "a.pdf"
+        shortFilename = None
+        data = b"%PDF"
+
+    class Nothing:
+        longFilename = "web"
+        shortFilename = None
+        data = None
+
+    mail = _read_fake(monkeypatch, tmp_path, _FakeMsg(
+        sender="b@acme.example", attachments=[Plain(), Att(), Nothing()]))
+    assert [(a.name, a.data) for a in mail.attachments] == [
+        ("a.pdf", b"%PDF"), ("공장 회신.msg", b"MSGBYTES")]
+
+
+def test_eml_raw_8bit_cp949_and_utf8_headers(tmp_path):
+    for enc in ("cp949", "utf-8"):
+        raw = ("Message-ID: <r1@acme.example>\r\n"
+               "Date: Mon, 16 Nov 2026 10:00:00 +0900\r\n"
+               "From: 홍길동 <buyer@acme.example>\r\n"
+               "To: me@beta.example\r\n"
+               "Subject: PO 납기 문의\r\n"
+               "MIME-Version: 1.0\r\n"
+               "Content-Type: multipart/mixed; boundary=XX\r\n\r\n"
+               "--XX\r\n"
+               "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+               "hi\r\n"
+               "--XX\r\n"
+               "Content-Type: application/pdf\r\n"
+               "Content-Disposition: attachment; filename=\"발주서.pdf\"\r\n\r\n"
+               "PDF\r\n"
+               "--XX--\r\n").encode(enc)
+        p = tmp_path / f"{enc}.eml"
+        p.write_bytes(raw)
+        mail = read_mail_file(p)
+        assert mail.subject == "PO 납기 문의", enc
+        assert (mail.sender_name, mail.sender_addr) == ("홍길동", "buyer@acme.example"), enc
+        assert [a.name for a in mail.attachments] == ["발주서.pdf"], enc
+
+
+def test_eml_html_only_body_becomes_readable_text(tmp_path):
+    msg = _basic()
+    msg.set_content("<html><head><style>p{color:red}</style>"
+                    "<script>alert('x')</script></head><body>"
+                    "<p>Dear&nbsp;Kim,</p><div>PO &amp; 납기<br>둘째 줄</div>"
+                    "<p>&lt;확인&gt;</p></body></html>", subtype="html")
+    mail = read_mail_file(_write_eml(tmp_path, msg))
+    lines = [l for l in mail.body.splitlines() if l.strip()]
+    assert lines == ["Dear\xa0Kim,", "PO & 납기", "둘째 줄", "<확인>"] or \
+        lines == ["Dear Kim,", "PO & 납기", "둘째 줄", "<확인>"]
+    assert "color" not in mail.body and "alert" not in mail.body
+
+
+def test_thread_headers_give_root_conversation(tmp_path):
+    from workroom.mail.parse import thread_root
+    r = _basic("RE: PO ACME-1001 납기")
+    r["In-Reply-To"] = "<B@acme.example>"
+    r["References"] = "<Root@Acme.example> <B@acme.example>"
+    assert read_mail_file(_write_eml(tmp_path, r)).conversation == "id:root@acme.example"
+    r2 = _basic("RE: 다른 제목")
+    r2["In-Reply-To"] = "<Parent@acme.example>"
+    assert read_mail_file(_write_eml(tmp_path, r2, "b.eml")).conversation == "id:parent@acme.example"
+    idx = base64.b64encode(bytes(range(22)) + b"\x01\x02\x03\x04\x05").decode()
+    r3 = _basic()
+    r3["Thread-Index"] = idx
+    assert read_mail_file(_write_eml(tmp_path, r3, "c.eml")).conversation == \
+        "ti:" + bytes(range(22)).hex()
+    assert thread_root("", "", "") == ""

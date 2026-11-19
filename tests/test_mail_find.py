@@ -131,3 +131,62 @@ def test_cli_mail_find_lists_guessed_ids(tmp_path, capsys, monkeypatch):
     assert cli.main(["mail-find"]) == 0
     data = json.loads(capsys.readouterr().out.strip().splitlines()[1])
     assert data["추정"] == [a] and b in data["메일"]
+
+
+# ---- 최종 고침 A ----
+
+def test_sent_mail_matches_company_and_sender_by_recipients(tmp_path):
+    from workroom.mail.find import match
+    s = load_mail_settings(tmp_path)
+    sent = {"제목": "Re: 납기", "보낸시각": "2026-11-10T09:00:00+09:00",
+            "보낸사람": {"이름": "나", "주소": "me@beta.example"},
+            "받는사람": ["buyer@acme.example"], "참조": ["boss@other.example"],
+            "원본": "Outlook 보낸편지함", "첨부": []}
+    assert match(sent, "", Criteria(company=["acme"]), s, {})
+    assert match(sent, "", Criteria(sender=["buyer@acme"]), s, {})
+    assert match(sent, "", Criteria(sender=["boss"]), s, {})
+    assert not match(sent, "", Criteria(sender=["me@beta"]), s, {})
+    detailed = dict(sent, 원본="", 방향="보냄", 받는사람=["Kim Buyer"], 참조=[],
+                    받는사람상세=[{"이름": "Kim Buyer", "주소": "kb@acme.example"}])
+    assert match(detailed, "", Criteria(sender=["kim"]), s, {})
+    assert match(detailed, "", Criteria(company=["acme"]), s, {})
+    received = dict(sent, 원본="a.eml")
+    assert not match(received, "", Criteria(company=["acme"]), s, {})
+    a = put(tmp_path, 1, sender_addr="me@beta.example", to=["buyer@acme.example"],
+            source="Outlook 보낸편지함")
+    assert find_in_store(tmp_path, Criteria(company=["acme"]))[0] == [a]
+
+
+def test_match_reads_body_only_if_subject_or_attachment_did_not_answer(tmp_path):
+    from workroom.mail.find import match
+    s = load_mail_settings(tmp_path)
+    meta = {"제목": "PO 123 확인", "보낸시각": "2026-11-10T09:00:00+09:00",
+            "보낸사람": {"이름": "A", "주소": "a@acme.example"},
+            "첨부": [{"이름": "spec.pdf"}]}
+
+    def boom():
+        raise AssertionError("본문을 읽으면 안 됨")
+
+    assert match(meta, boom, Criteria(po=["123"]), s, {})
+    assert match(meta, boom, Criteria(po=["123"], words=["SPEC"]), s, {})
+    called = []
+    assert match(meta, lambda: called.append(1) or "급함", Criteria(po=["123"], words=["급함"]), s, {})
+    assert called == [1]
+
+
+def test_related_follows_thread_root_and_same_subject_with_common_person(tmp_path):
+    root = put(tmp_path, 1, message_id="<Root@acme.example>", subject="PO 77 납기",
+               conversation="po 77 납기|buyer@acme.example,me@beta.example",
+               sent=datetime(2026, 11, 1, tzinfo=KST))
+    reply = put(tmp_path, 2, subject="회신 바뀐 제목", conversation="id:root@acme.example",
+                sender_addr="me@beta.example", to=["buyer@acme.example"],
+                sent=datetime(2026, 11, 2, tzinfo=KST))
+    later = put(tmp_path, 3, subject="RE: PO 77 납기", conversation="id:lost@x",
+                sender_addr="buyer@acme.example", to=["boss@beta.example"],
+                sent=datetime(2026, 11, 3, tzinfo=KST))
+    stranger = put(tmp_path, 4, subject="RE: PO 77 납기", conversation="z",
+                   sender_addr="x@other.example", to=["y@other.example"],
+                   sent=datetime(2026, 11, 4, tzinfo=KST))
+    got = related(tmp_path, [root], [])
+    assert got == [later, reply] and stranger not in got
+    assert related(tmp_path, [reply], []) == [root]

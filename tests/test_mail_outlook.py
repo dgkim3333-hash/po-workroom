@@ -299,3 +299,107 @@ def test_cli_mail_check_and_find_outlook(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(outlook, "connect", broken)
     assert cli.main(["mail-check"]) == 1
     assert "메일입력" in capsys.readouterr().out
+
+
+# ---- 최종 고침 A ----
+
+class FakeRecipient:
+    def __init__(self, name, address, kind=1):
+        self.Name, self.Address, self.Type = name, address, kind
+
+
+class NestedFolder(FakeFolder):
+    def __init__(self, items, name="하위", subs=()):
+        super().__init__(items)
+        self.Name = name
+        self.Folders = FakeAtts(subs)
+
+
+def test_outlook_sender_without_at_replaced_from_com(tmp_path, monkeypatch):
+    def read(path):
+        n = json.loads(Path(path).read_text(encoding="utf-8"))["n"]
+        return Mail(message_id=f"<m{n}@x>", sent=NOW - timedelta(minutes=n), sender_name="",
+                    sender_addr="Kim", to=["me@mine.example"], cc=[], subject="s", body="b")
+    monkeypatch.setattr(outlook, "read_mail_file", read)
+    ns = FakeNS(_items(1), [])
+    outlook.find_in_outlook(tmp_path, ns, Criteria(), NOW)
+    meta = all_meta(tmp_path)[0]
+    assert meta["보낸사람"] == {"이름": "ACME 담당", "주소": "buyer0@acme.example"}
+    assert "buyer0@acme.example" in meta["대화"] and "kim" not in meta["대화"]
+
+
+def test_outlook_sent_folder_matches_company_by_recipients(tmp_path):
+    reply = FakeItem(1, datetime(2026, 11, 18, 9, 0), subject="RE: 납기")
+    reply.SenderName, reply.SenderEmailAddress = "나", "me@mine.example"
+    reply.To = "Kim Buyer"
+    reply.Recipients = FakeAtts([FakeRecipient("Kim Buyer", "kb@acme.example"),
+                                 FakeRecipient("Boss", "boss@other.example", 2)])
+    other = FakeItem(2, datetime(2026, 11, 18, 8, 0), subject="딴 건")
+    other.SenderName, other.SenderEmailAddress = "나", "me@mine.example"
+    other.Recipients = FakeAtts([FakeRecipient("Z", "z@zeta.example")])
+    inbox_mail = FakeItem(3, datetime(2026, 11, 18, 7, 0))  # buyer3@acme.example 에서 옴
+    ns = FakeNS([inbox_mail], [reply, other])
+    ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(company=["acme"]), NOW)
+    assert total == 2 and reply.saved and not other.saved and inbox_mail.saved
+    ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(sender=["kim buyer"]), NOW)
+    assert total == 1
+
+
+def test_outlook_searches_inbox_subfolders_with_cap(tmp_path):
+    deep = NestedFolder([FakeItem(30, datetime(2026, 11, 17, 9, 0), subject="PO 9 깊은 곳")], "깊이6")
+    for depth in range(5, 1, -1):
+        deep = NestedFolder([], f"깊이{depth}", [deep])
+    sub2 = NestedFolder([FakeItem(20, datetime(2026, 11, 16, 9, 0), subject="PO 9 손자")], "손자")
+    sub1 = NestedFolder([FakeItem(10, datetime(2026, 11, 18, 9, 0), subject="PO 9 고객"),
+                         FakeItem(11, datetime(2026, 1, 1, 9, 0), subject="PO 9 옛날")],
+                        "ACME", [sub2])
+    inbox = NestedFolder([FakeItem(1, datetime(2026, 11, 18, 10, 0), subject="PO 9 받은")],
+                         "받은편지함", [sub1, deep])
+    ns = FakeNS([], [])
+    ns.folders = {6: inbox, 5: FakeFolder([])}
+    skipped = []
+    ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(po=["PO 9"]), NOW, skipped=skipped)
+    assert total == 3 and len(ids) == 3  # 받은 · 고객 · 손자 (90일 밖 · 깊이 제한 밖은 뺌)
+    labels = sorted(m["원본"] for m in all_meta(tmp_path))
+    assert labels == ["Outlook 받은편지함", "Outlook 받은편지함/ACME",
+                      "Outlook 받은편지함/ACME/손자"]
+    assert sub1.Items.visited == 2  # 90일보다 오래된 첫 메일에서 멈춤
+
+
+def test_outlook_subfolder_errors_are_skipped_not_fatal(tmp_path):
+    class BadFolder:
+        Name = "잠긴 폴더"
+
+        @property
+        def Items(self):
+            raise RuntimeError("권한 없음")
+    inbox = NestedFolder(_items(1), "받은편지함", [BadFolder()])
+    ns = FakeNS([], [])
+    ns.folders = {6: inbox, 5: FakeFolder([])}
+    skipped = []
+    ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(), NOW, skipped=skipped)
+    assert total == 1 and any("잠긴 폴더" in s for s in skipped)
+
+
+def test_outlook_body_not_read_when_subject_matches(tmp_path):
+    class NoBody(FakeItem):
+        @property
+        def Body(self):
+            raise AssertionError("본문을 읽으면 안 됨")
+
+        @Body.setter
+        def Body(self, v):
+            pass
+    it = NoBody(1, datetime(2026, 11, 18, 9, 0), subject="PO 123 확인")
+    skipped = []
+    ids, total = outlook.find_in_outlook(tmp_path, FakeNS([it], []), Criteria(po=["123"]), NOW,
+                                         skipped=skipped)
+    assert total == 1 and not skipped
+
+
+def test_outlook_until_only_looks_back_from_until(tmp_path):
+    old = FakeItem(1, datetime(2026, 5, 10, 9, 0), subject="PO 5")
+    older = FakeItem(2, datetime(2025, 12, 1, 9, 0), subject="PO 5")
+    ns = FakeNS([old, older], [])
+    ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(until=date(2026, 5, 31)), NOW)
+    assert total == 1 and old.saved and not older.saved
