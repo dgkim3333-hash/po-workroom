@@ -147,3 +147,18 @@ def test_cli_mail_take_lists_related_by_ledger_po(tmp_path, capsys, monkeypatch)
     assert cli.main(["mail-take"]) == 0
     data = json.loads(capsys.readouterr().out.splitlines()[1])
     assert data["관련"] == [old_id] and old_id not in data["메일"]
+
+
+# ---- 최종 고침 B2: 설정이 깨져도 가져온 메일 ID 를 잃지 않는다 ----
+def test_cli_mail_take_with_broken_settings_still_prints_ids(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    (mail_root(tmp_path) / INBOX).mkdir(parents=True)
+    (mail_root(tmp_path) / "메일설정.yaml").write_text("내 주소: [me@acme.example\n", encoding="utf-8")
+    (mail_root(tmp_path) / INBOX / "a.eml").write_bytes(eml_bytes(1))
+    assert cli.main(["mail-take"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "결과: 가져옴 1통(새 1 · 이미 있던 0)"
+    data = json.loads(lines[1])
+    assert len(data["메일"]) == 1 and data["관련"] == []
+    assert "메일설정.yaml" in data["설정경고"][0]
+    assert not (mail_root(tmp_path) / INBOX / "a.eml").exists()     # 가져온 원본은 옮겨짐

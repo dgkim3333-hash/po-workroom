@@ -131,3 +131,43 @@ def test_mail_company_factory_flag(tmp_path, monkeypatch, capsys):
     assert cli.main(["mail-company", "BETA", "beta.example", "--factory"]) == 0
     assert capsys.readouterr().out.strip() == "기억했습니다"
     assert load_mail_settings(tmp_path).factories == ["Alpha", "BETA"]
+
+
+# ---- 최종 고침 B2: 다른 회사의 도메인 · 원자 쓰기 · 모르는 칸 · 증거 · 한국어 오류 ----
+def test_factory_flag_on_domain_owned_by_other_company(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    assert cli.main(["mail-company", "Alpha", "alpha.example"]) == 0
+    capsys.readouterr()
+    assert cli.main(["mail-company", "알파공업", "alpha.example", "--factory"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert "Alpha" in out and "공장" in out
+    s = load_mail_settings(tmp_path)
+    assert s.factories == ["Alpha"] and s.companies == {"Alpha": ["alpha.example"]}
+
+
+def test_save_keeps_unknown_keys_and_bad_evidence_atomically(tmp_path, monkeypatch):
+    _write(tmp_path, "내 주소: []\n메모: 나중에 볼 것\n증거: 공장 메일\n")
+    s = load_mail_settings(tmp_path)
+    assert any("증거" in w for w in s.warnings)
+    import workroom.mail.settings as st
+    calls = []
+    real = st.os.replace
+    monkeypatch.setattr(st.os, "replace", lambda a, b: (calls.append((a, b)), real(a, b)))
+    assert add_my_address(tmp_path, "me@acme.example") is True
+    assert calls and str(calls[0][1]).endswith("메일설정.yaml")
+    import yaml
+    raw = yaml.safe_load((mail_root(tmp_path) / _SETTINGS).read_text(encoding="utf-8"))
+    assert raw["메모"] == "나중에 볼 것" and raw["증거"] == "공장 메일" and raw["내 주소"] == ["me@acme.example"]
+    assert not list(mail_root(tmp_path).glob("*.tmp"))
+
+
+def test_unreadable_settings_message_is_korean(tmp_path, monkeypatch):
+    _write(tmp_path, "내 주소: []\n")
+    from pathlib import Path
+
+    def boom(self, *a, **k):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(Path, "read_text", boom)
+    with pytest.raises(MailSettingsError) as e:
+        load_mail_settings(tmp_path)
+    assert "Permission" not in str(e.value) and "읽지 못했습니다" in str(e.value)

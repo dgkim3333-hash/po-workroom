@@ -237,8 +237,8 @@ def test_cli_outlook_folder_warnings_are_listed(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(outlook, "connect", lambda: object())
 
     def fake(data, ns, crit, now, errors, skipped):
-        skipped += ["TypeError: 메일 아님", "Outlook 받은편지함/보관: 폴더를 읽지 못함 (OSError: x)",
-                    "Outlook 받은편지함: 하위 폴더가 많아 60개까지만 봤습니다"]
+        skipped += ["TypeError: 메일 아님", outlook.FOLDER_TAG + "Outlook 받은편지함/보관: 폴더를 읽지 못함 (OSError: x)",
+                    outlook.FOLDER_TAG + "Outlook 받은편지함: 하위 폴더가 많아 60개까지만 봤습니다"]
         return [], 0
     monkeypatch.setattr(outlook, "find_in_outlook", fake)
     assert cli.main(["mail-find", "--po", "X", "--outlook"]) == 0
@@ -246,3 +246,17 @@ def test_cli_outlook_folder_warnings_are_listed(tmp_path, capsys, monkeypatch):
     assert data["건너뜀"] == 1
     assert data["폴더경고"] == ["Outlook 받은편지함/보관: 폴더를 읽지 못함 (OSError: x)",
                              "Outlook 받은편지함: 하위 폴더가 많아 60개까지만 봤습니다"]
+
+
+def test_cli_folder_warning_classified_by_tag_not_word(tmp_path, capsys, monkeypatch):
+    from workroom.mail import outlook
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    monkeypatch.setattr(outlook, "connect", lambda: object())
+
+    def fake(data, ns, crit, now, errors, skipped):
+        skipped += ["ValueError: 제목에 폴더 라는 낱말", outlook.FOLDER_TAG + "Outlook 받은편지함/보관: 폴더를 읽지 못함"]
+        return [], 0
+    monkeypatch.setattr(outlook, "find_in_outlook", fake)
+    assert cli.main(["mail-find", "--po", "X", "--outlook"]) == 0
+    data = json.loads(capsys.readouterr().out.splitlines()[1])
+    assert data["건너뜀"] == 1 and data["폴더경고"] == ["Outlook 받은편지함/보관: 폴더를 읽지 못함"]

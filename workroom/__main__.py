@@ -540,10 +540,14 @@ def _run(args) -> int:
         return _factory_missing(repo)
     if args.command == "mail-take":
         from workroom.mail.parse import KST
-        from workroom.mail.settings import ensure_mail_folders
+        from workroom.mail.settings import MailSettingsError, ensure_mail_folders, load_mail_settings
         from workroom.mail.take import related_of, take_inbox
         data = data_folder(repo)
         ensure_mail_folders(data)
+        try:            # 설정이 깨져 있어도 가져오기는 하고, 가져온 메일 ID 는 꼭 찍는다
+            settings_problem = load_mail_settings(data).warnings
+        except MailSettingsError as e:
+            settings_problem = [str(e)]
         r = take_inbox(data, datetime.now(KST))
         if r.mail_ids:
             print(f"결과: 가져옴 {len(r.mail_ids)}통(새 {r.new} · 이미 있던 {r.already})")
@@ -551,15 +555,26 @@ def _run(args) -> int:
             print(f"결과: 가져온 메일 없음 · 읽지 못한 파일 {len(r.unreadable)}개")
         else:
             print("결과: 메일입력에 메일이 없습니다")
-        print(json.dumps({"메일": r.mail_ids, "읽지못함": [f"{n}: {why}" for n, why in r.unreadable],
-                          "못옮김": r.unmovable,
-                          "관련": related_of(data, r.mail_ids)}, ensure_ascii=False))   # 같은 대화 · 같은 PO 의 예전 메일
+        out = {"메일": r.mail_ids, "읽지못함": [f"{n}: {why}" for n, why in r.unreadable], "못옮김": r.unmovable}
+        try:
+            out["관련"] = related_of(data, r.mail_ids)    # 같은 대화 · 같은 PO 의 예전 메일
+        except MailSettingsError as e:
+            out["관련"] = []
+            settings_problem = settings_problem or [str(e)]
+        if settings_problem:
+            out["설정경고"] = settings_problem
+        print(json.dumps(out, ensure_ascii=False))
         return 0
     if args.command == "mail-company":
-        from workroom.mail.settings import add_company, ensure_mail_folders
+        from workroom.mail.settings import _clean_domain, add_company_detail, ensure_mail_folders
         data = data_folder(repo)
         ensure_mail_folders(data)
-        print("기억했습니다" if add_company(data, args.name, args.domain, factory=args.factory) else "이미 있습니다")
+        changed, owner = add_company_detail(data, args.name, args.domain, factory=args.factory)
+        if owner != args.name.strip():      # 그 도메인은 이미 다른 이름으로 기억된 회사
+            where = f"도메인 {_clean_domain(args.domain)} 는 이미 「{owner}」 로 기억되어 있습니다"
+            print(f"{where}. 「{owner}」 를 공장으로 기억했습니다" if changed else f"이미 있습니다({where})")
+        else:
+            print("기억했습니다" if changed else "이미 있습니다")
         return 0
     if args.command in ("mail-me", "mail-domain"):
         from workroom.mail.settings import add_company_domain, add_my_address, ensure_mail_folders
@@ -751,7 +766,8 @@ def _run(args) -> int:
                "관련": related(data, ids, crit.po) if ids else []}
         if errors:
             out["읽지못함"] = errors
-        folder_notes = [s for s in skipped if "폴더" in s]     # 열지 못한 폴더 · 60개 상한(읽기만 하다 멈춘 곳)
+        from workroom.mail.outlook import FOLDER_TAG
+        folder_notes = [s[len(FOLDER_TAG):] for s in skipped if s.startswith(FOLDER_TAG)]   # 열지 못한 폴더 · 60개 상한
         items_skipped = len(skipped) - len(folder_notes)
         if items_skipped:
             out["건너뜀"] = items_skipped

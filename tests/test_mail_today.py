@@ -332,3 +332,25 @@ def test_cli_top_lines_newest_due_first_with_numbers(tmp_path, monkeypatch, caps
                         "- 2026-11-12 · PO4500001234-ACME 1번 · 공장 · 오래된 일"]
     rows = sheet(mail_root(tmp_path) / TODAY / "업무정리_2026-11-20.xlsx", "오늘 할 일")
     assert [r[4] for r in rows[1:4]] == ["오래된 일", "재촉", "오늘 일"]     # 엑셀은 오래된 것부터
+
+
+# ---- 최종 고침 B2: 기다리기 · 재촉은 답이 아님 · 고객/공장 일이 다 끝나면 다시 센 우리차례를 쓰지 않음 ----
+def test_waiting_or_chasing_is_not_a_reply(data):
+    save_issue(data, note("W1", "4500000021", **{"초안": [], "다음 할 일": [
+        {"순서": 1, "언제": "2026-11-19", "누구에게": "고객", "무엇을": "회신 기다리기"},
+        {"순서": 2, "언제": "2026-11-19", "누구에게": "공장", "무엇을": "답 없으면 재촉"},
+        {"순서": 3, "언제": "2026-11-19", "누구에게": "factory", "무엇을": "wait for reply"},
+        {"순서": 4, "언제": "2026-11-19", "누구에게": "customer", "무엇을": "follow up on reply"}]}), NOW)
+    assert sheet(build_today(data, TODAY_D, NOW), "① 답할 메일")[1:] == []
+
+
+def test_recomputed_turn_ignored_when_all_partner_actions_done(data):
+    set_settings(data, "내 주소: me@acme.example\n")
+    put_meta(data, "s0", "2026-11-15T09:00:00+09:00", "me@acme.example")
+    put_meta(data, "c1", "2026-11-16T09:00:00+09:00", "buyer@beta.example")   # 바깥 메일 뒤에 내 메일 없음 → 우리 차례
+    save_issue(data, note("U1", "4500000022", **{"읽은 메일": ["s0", "c1"], "초안": [], "다음 할 일": [
+        {"순서": 1, "언제": "2026-11-19", "누구에게": "고객", "무엇을": "견적 보내기"},
+        {"순서": 2, "언제": "2026-11-19", "누구에게": "사내", "무엇을": "보고"}]}), NOW)
+    assert [r[0] for r in sheet(build_today(data, TODAY_D, NOW), "① 답할 메일")[1:]] == ["U1"]
+    mark_done(data, "U1", ["1"], NOW)
+    assert sheet(build_today(data, TODAY_D, datetime(2026, 11, 19, 11, 0, tzinfo=KST)), "① 답할 메일")[1:] == []

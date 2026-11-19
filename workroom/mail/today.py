@@ -31,6 +31,7 @@ FACTORY_WORDS = ("공장", "factory")
 CUSTOMER_WORDS = ("고객", "customer")
 INSIDE_WORDS = ("사내", "내부")
 REPLY_WORDS = ("답", "회신", "reply")     # 「답」 이 답장 · 답변도 잡는다
+NOT_REPLY_WORDS = ("기다리", "재촉", "wait", "follow up", "follow-up", "chase")   # 답을 기다리는 일은 답장이 아님
 
 
 class TodayError(Exception):
@@ -161,18 +162,20 @@ def _action_party(n: dict, a: dict, settings: MailSettings) -> str:
 
 def _is_reply(n: dict, a: dict, settings: MailSettings) -> bool:
     what = _s(a.get("무엇을")).lower()
-    return _action_party(n, a, settings) in ("고객", "공장") and any(w in what for w in REPLY_WORDS)
+    return (_action_party(n, a, settings) in ("고객", "공장") and any(w in what for w in REPLY_WORDS)
+            and not any(w in what for w in NOT_REPLY_WORDS))
 
 
 def _owes_reply(n: dict, settings: MailSettings, turn) -> bool:
-    """우리 차례인 이슈: 끝나지 않은 고객 · 공장 「답 · 회신 · reply」 할 일이 있거나, 메모의 우리차례가 true 이거나,
-    읽은 메일로 다시 센 우리차례가 true(이미 답한 할 일을 끝남으로 했으면 빼냄)."""
+    """우리 차례인 이슈: 끝나지 않은 고객 · 공장 「답 · 회신 · reply」 할 일(기다리기 · 재촉은 아님)이 있거나,
+    메모의 우리차례가 true 이거나, 읽은 메일로 다시 센 우리차례가 true(고객 · 공장 할 일이 모두 끝났으면 쓰지 않음)."""
     acts = [a for a in _lst(n.get("다음 할 일")) if isinstance(a, dict)]
     if any(_is_reply(n, a, settings) and not _done(a) for a in acts):
         return True
     if n.get("우리차례") is True:
         return True
-    return turn is True and not any(_is_reply(n, a, settings) and _done(a) for a in acts)
+    partner = [a for a in acts if _action_party(n, a, settings) in ("고객", "공장")]
+    return turn is True and not (partner and all(_done(a) for a in partner))
 
 
 def _ids(value) -> list[str]:

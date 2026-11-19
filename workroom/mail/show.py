@@ -246,32 +246,51 @@ def _is_factory(domain: str, settings: MailSettings) -> bool:
 QUOTE_KEEP = 20   # 「>」 로 시작하는 인용 줄은 이만큼만 보여 준다
 _ORIGINAL = re.compile(r"^\s*-{2,}\s*(Original Message|원본 메시지|Forwarded message|전달된 메시지)\s*-{2,}\s*$", re.I)
 _FROM = re.compile(r"^\s*\*?(From|보낸 사람)\s*:\*?\s", re.I)
-_SENT = re.compile(r"^\s*\*?(Sent|Date|보낸 날짜)\s*:\*?\s", re.I)
-_WROTE = re.compile(r"^\s*(\d{4}년 .*작성:?|On .+ wrote:)\s*$")
-_KO_FROM = re.compile(r"^\s*\*?보낸 사람\s*:")
+_SENT = re.compile(r"^\s*\*?(Sent|Date|보낸 날짜|받는 사람)\s*:\*?\s", re.I)
+_WROTE = re.compile(r"^\s*(\d{4}년 .*님이 작성:?|On .+ wrote:)\s*$")
+_HEADER = re.compile(r"^\s*\*?(From|Sent|Date|To|Cc|Subject|보낸 사람|보낸 날짜|받는 사람|참조|제목)\s*:", re.I)
+OWN_SHORT = 3      # 인용 앞 자기 글이 이만큼 이하면 첫 인용은 접지 않는다(「아래 답 참고」 · 짧은 전달)
+_POINTS_BELOW = ("below", "inline", "아래", "참고", "fyi", "see", "attached", "fw", "forward")
 
 
 def _starts_quote(lines: list[str], i: int) -> bool:
     line = lines[i]
-    if _ORIGINAL.match(line) or _WROTE.match(line) or _KO_FROM.match(line):
+    if _ORIGINAL.match(line) or _WROTE.match(line):
         return True
-    if _FROM.match(line):   # From: 다음 몇 줄 안에 Sent: 가 있어야 이전 메일 머리글
+    if _FROM.match(line):   # From: · 보낸 사람: 다음 몇 줄 안에 Sent: · 보낸 날짜: · 받는 사람: 이 있어야 머리글
         return any(_SENT.match(n) for n in lines[i + 1:i + 5])
     return False
 
 
+def _header_end(lines: list[str], i: int) -> int:
+    """인용 머리글 묶음(구분 줄 · From · Sent · To · Subject …) 바로 다음 줄 번호. 머리글은 늘 보여 준다."""
+    if _WROTE.match(lines[i]):
+        return i + 1
+    j = i + 1
+    while j < len(lines) and j - i < 10 and _HEADER.match(lines[j]):
+        j += 1
+    return j
+
+
 def fold_quoted(body: str, mail_id: str) -> tuple[str, int]:
-    """이전 메일 인용(원본 메시지 · From/Sent 머리글 · 보낸 사람: · 「… 작성:」 뒤 전부, 21번째부터의 「>」 줄)을
-    한 줄 표시로 접는다. (글, 접은 줄 수). 인용 앞에 글이 없으면(전달만 한 메일) 첫 인용은 접지 않는다."""
+    """이전 메일 인용을 한 줄 표시로 접는다. (글, 접은 줄 수).
+
+    인용 시작: 원본 메시지 · 전달 구분 줄, From/보낸 사람 + Sent/보낸 날짜/받는 사람 머리글, 「… 님이 작성:」 · 「On … wrote:」.
+    인용 앞 자기 글이 3줄 이하이거나 아래 · 참고 · see · FYI · fw 같은 말이 있으면 첫 인용은 접지 않고 그다음 인용부터 접는다.
+    접는 인용의 머리글 줄은 남긴다. 「>」 줄은 20줄까지만 보이고 나머지를 접는다.
+    """
     lines = body.splitlines()
     marks = [i for i in range(len(lines)) if _starts_quote(lines, i)]
     cut = None
-    if marks and any(l.strip() for l in lines[:marks[0]]):
-        cut = marks[0]
-    elif marks:     # 전달만 한 메일: 첫 머리글 묶음 뒤에 글이 있고 그 뒤에 또 인용이 오면 거기서 접는다
-        end = next((j for j in range(marks[0] + 1, len(lines)) if not lines[j].strip()), marks[0] + 1)
-        cut = next((i for i in marks if i > end and any(l.strip() for l in lines[end:i])), None)
-    head = lines if cut is None else lines[:cut]
+    if marks:
+        own = [l for l in lines[:marks[0]] if l.strip()]
+        points = any(w in " ".join(own).lower() for w in _POINTS_BELOW)
+        if len(own) > OWN_SHORT and not points:
+            cut = marks[0]
+        else:       # 첫 인용은 본문 일부로 보고, 그 머리글 묶음 뒤에 오는 다음 인용부터 접는다
+            end = _header_end(lines, marks[0])
+            cut = next((i for i in marks if i >= end and any(l.strip() for l in lines[end:i])), None)
+    head = lines if cut is None else lines[:_header_end(lines, cut)]
     kept, quoted, folded = [], 0, 0
     for line in head:
         if line.lstrip().startswith(">"):
@@ -281,7 +300,7 @@ def fold_quoted(body: str, mail_id: str) -> tuple[str, int]:
                 continue
         kept.append(line)
     if cut is not None:
-        folded += len(lines) - cut
+        folded += len(lines) - _header_end(lines, cut)
     if not folded:
         return body, 0
     kept.append(f"(이전 인용 {folded}줄 접음 — 전체는 메일함\\{mail_id}\\body.txt)")

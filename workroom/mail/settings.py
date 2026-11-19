@@ -1,4 +1,5 @@
 """메일설정.yaml 읽기 · 쓰기와 메일 폴더 준비."""
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,9 @@ DEFAULT_FACTORY_DAYS = 2
 DEFAULT_CUSTOMER_DAYS = 3
 
 
+KNOWN_KEYS = ("내 주소", "회사 도메인", "회사", "공장", "단계", "증거", "공장 follow-up 영업일", "고객 follow-up 영업일")
+
+
 class MailSettingsError(Exception):
     """메일설정.yaml 을 읽거나 고칠 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
 
@@ -34,10 +38,14 @@ class MailSettings:
     factory_days: int = DEFAULT_FACTORY_DAYS
     customer_days: int = DEFAULT_CUSTOMER_DAYS
     warnings: list[str] = field(default_factory=list)    # 읽으며 쓰지 않은 값(파일에는 다시 쓰지 않음)
+    extra: dict = field(default_factory=dict)            # 프로그램이 모르는 칸 · 모양이 달라 못 쓴 증거(다시 쓸 때 그대로 둠)
 
 
 def _dump(value) -> str:
-    return yaml.safe_dump(value, allow_unicode=True, default_flow_style=None, sort_keys=False).rstrip("\n")
+    text = yaml.safe_dump(value, allow_unicode=True, default_flow_style=None, sort_keys=False)
+    if text.startswith("{"):     # 값이 글자 하나뿐인 칸은 「이름: 값」 줄로(한 줄 사전이 되면 뒤 줄과 섞인다)
+        text = yaml.safe_dump(value, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    return text.rstrip("\n")
 
 
 def render_settings(s: MailSettings) -> str:
@@ -55,12 +63,15 @@ def render_settings(s: MailSettings) -> str:
         "# 단계: 이슈가 거치는 단계 이름(순서대로)",
         _dump({"단계": s.stages}),
         "# 증거: 각 단계가 끝났다고 볼 메일의 모양",
-        _dump({"증거": s.evidence}),
+        _dump({"증거": s.extra["증거"] if "증거" in s.extra else s.evidence}),
         "# 공장 follow-up 영업일: 공장에 보내고 답이 없을 때 다시 챙길 때까지의 영업일",
         f"공장 follow-up 영업일: {s.factory_days}",
         "# 고객 follow-up 영업일: 고객에 보내고 답이 없을 때 다시 챙길 때까지의 영업일",
         f"고객 follow-up 영업일: {s.customer_days}",
     ]
+    others = {k: v for k, v in s.extra.items() if k not in KNOWN_KEYS}
+    if others:
+        parts += ["# 프로그램이 모르는 칸(그대로 둡니다)", _dump(others)]
     return "\n".join(parts) + "\n"
 
 
@@ -109,12 +120,17 @@ def load_mail_settings(data: Path) -> MailSettings:
             where = f" {mark.line + 1}번째 줄 근처" if mark is not None else ""
             raise MailSettingsError(f"메일설정.yaml 의 모양이 잘못되었습니다{where}. 메모장에서 고친 뒤 다시 하세요"
                                     f"(괄호 · 콜론 · 들여쓰기를 확인, 파일: {path})") from None
-        except (OSError, UnicodeDecodeError) as e:
-            raise MailSettingsError(f"메일설정.yaml 을 읽지 못했습니다: {e}") from None
+        except UnicodeDecodeError:
+            raise MailSettingsError("메일설정.yaml 을 읽지 못했습니다(글자 모양이 UTF-8 이 아닙니다). "
+                                    "메모장에서 UTF-8 로 다시 저장하세요") from None
+        except OSError:
+            raise MailSettingsError("메일설정.yaml 을 읽지 못했습니다(다른 프로그램이 잡고 있거나 권한이 없을 수 있습니다). "
+                                    f"파일: {path}") from None
         if loaded is not None and not isinstance(loaded, dict):
             raise MailSettingsError("메일설정.yaml 은 「이름: 값」 줄로 되어 있어야 합니다. 메모장에서 고친 뒤 다시 하세요")
         raw = loaded or {}
     s = MailSettings()
+    s.extra = {k: v for k, v in raw.items() if k not in KNOWN_KEYS}
     addrs = _texts(raw.get("내 주소"))
     s.my_addresses = [a for a in addrs if "@" in a]
     bad = [a for a in addrs if "@" not in a]
@@ -133,8 +149,10 @@ def load_mail_settings(data: Path) -> MailSettings:
     evidence = raw.get("증거")
     if isinstance(evidence, dict) and evidence:
         s.evidence = {str(k): str(v) for k, v in evidence.items()}
-    elif evidence:
-        s.warnings.append("메일설정.yaml 「증거」 모양이 달라 기본값을 썼습니다")
+    elif evidence:      # 지우지 않고 그대로 두며 알린다(이번에는 기본값으로 읽음)
+        s.extra["증거"] = evidence
+        s.warnings.append("메일설정.yaml 「증거」 가 「단계 이름: 설명」 모양이 아니어서 이번에는 기본값으로 읽었습니다"
+                          "(파일의 값은 그대로 둠 · 메모장에서 고치세요)")
     s.factory_days = _days(raw, "공장 follow-up 영업일", DEFAULT_FACTORY_DAYS)
     s.customer_days = _days(raw, "고객 follow-up 영업일", DEFAULT_CUSTOMER_DAYS)
     return s
@@ -148,32 +166,46 @@ def _clean_domain(domain: str) -> str:
 
 
 def _save(data: Path, s: MailSettings) -> None:
-    """쓰기 전 백업 폴더에 사본을 남기고 설정 글을 다시 쓴다."""
+    """쓰기 전 백업 폴더에 사본을 남기고, 임시 파일에 다 쓴 뒤 바꿔 끼운다(쓰다 실패해도 지금 파일은 그대로)."""
     path = _settings_path(data)
-    if path.exists():
-        backup_copy(path, data / "백업", datetime.now())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_settings(s), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        if path.exists():
+            backup_copy(path, data / "백업", datetime.now())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(render_settings(s), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise MailSettingsError("메일설정.yaml 을 쓰지 못했습니다(다른 프로그램이 잡고 있거나 권한이 없을 수 있습니다). "
+                                "파일은 그대로입니다") from None
 
 
-def add_company(data: Path, name: str, domain: str, factory: bool = False) -> bool:
-    """회사에 도메인을 더한다(factory 면 공장 목록에도). 바뀐 것이 없으면 False. 쓰기 전 백업."""
+def add_company_detail(data: Path, name: str, domain: str, factory: bool = False) -> tuple[bool, str]:
+    """회사에 도메인을 더한다(factory 면 공장 목록에도). (바뀌었는가, 그 도메인의 회사 이름).
+    도메인이 이미 다른 회사 것이면 그 회사를 그대로 쓴다(factory 면 그 회사를 공장으로). 쓰기 전 백업."""
     data = Path(data)
     name, domain = name.strip(), _clean_domain(domain)
     if not name or not domain:
         raise MailSettingsError("회사 이름과 도메인을 모두 적어 주세요(예: ACME acme.example)")
     s = load_mail_settings(data)
+    owner = next((comp for comp, ds in s.companies.items() if domain in {d.lower() for d in ds}), None)
     changed = False
-    known = {d.lower() for ds in s.companies.values() for d in ds}
-    if domain not in known:
+    if owner is None:
         s.companies.setdefault(name, []).append(domain)
+        owner = name
         changed = True
-    if factory and name not in s.factories:
-        s.factories.append(name)
+    if factory and owner not in s.factories:
+        s.factories.append(owner)
         changed = True
     if changed:
         _save(data, s)
-    return changed
+    return changed, owner
+
+
+def add_company(data: Path, name: str, domain: str, factory: bool = False) -> bool:
+    """add_company_detail 의 「바뀌었는가」 만."""
+    return add_company_detail(data, name, domain, factory)[0]
 
 
 def add_my_address(data: Path, address: str) -> bool:

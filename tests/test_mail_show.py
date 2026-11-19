@@ -247,15 +247,38 @@ def _store_one(tmp_path, body, subject="PO 문의"):
     return mid
 
 
+OWN = "Hello Kim,\nThe order is confirmed.\nShip date moves to 12/3.\nRegards, Lee\n"   # 자기 글 4줄
+
+
 def test_fold_quoted_after_original_message_and_reply_headers():
-    body = "Please confirm.\n\n-----Original Message-----\nFrom: x\nold 1\nold 2\n"
+    body = OWN + "\n-----Original Message-----\nFrom: x\nSent: y\n\nold 1\nold 2\n"
     text, n = fold_quoted(body, "MID1")
-    assert text.splitlines()[0] == "Please confirm." and "old 1" not in text
-    assert n == 4 and "(이전 인용 4줄 접음 — 전체는 메일함\\MID1\\body.txt)" in text
+    assert text.startswith(OWN) and "old 1" not in text
+    assert "-----Original Message-----\nFrom: x\nSent: y\n" in text         # 머리글 줄은 남김
+    assert n == 3 and "(이전 인용 3줄 접음 — 전체는 메일함\\MID1\\body.txt)" in text
     for marker in ("From: Kim\nSent: Monday\nTo: me\nSubject: x\nold", "보낸 사람: 김\n보낸 날짜: 월\nold",
-                   "2026년 11월 18일 (수) 오전 9:00, Kim 님이 작성:\n> old"):
-        text, n = fold_quoted("새 글\n" + marker, "M")
-        assert text.startswith("새 글\n") and "old" not in text and n > 0, marker
+                   "보낸 사람: 김\n받는 사람: 이\nold", "2026년 11월 18일 (수) 오전 9:00, Kim 님이 작성:\n> old"):
+        text, n = fold_quoted(OWN + marker, "M")
+        assert text.startswith(OWN) and "old" not in text and n > 0, marker
+
+
+def test_fold_keeps_first_block_when_reply_points_below_or_is_short():
+    see_below = "Please see my answers below.\n\n-----Original Message-----\nFrom: x\nSent: y\n\n1. price? -> 100\n"
+    assert fold_quoted(see_below, "M") == (see_below, 0)
+    ko = "안녕하세요\n문의하신 내용\n아래에 답을 달았습니다\n감사합니다\n\n-----Original Message-----\nFrom: x\nSent: y\n\n1. 납기? → 12/3\n"
+    assert fold_quoted(ko, "M") == (ko, 0)
+    fwd = "FYI\n\n---------- Forwarded message ---------\nFrom: a\nDate: b\n\nShip date is 11/30\n"
+    assert fold_quoted(fwd, "M") == (fwd, 0)
+    older = see_below + "\n-----Original Message-----\nFrom: g\nSent: z\n\nolder text\n"
+    text, n = fold_quoted(older, "M")
+    assert "1. price? -> 100" in text and "From: g" in text and "older text" not in text and n == 2
+
+
+def test_fold_needs_real_header_not_bare_korean_sender_line():
+    body = "안녕하세요.\n보낸 사람: 구매팀 홍길동\n납기는 12/3 입니다."
+    assert fold_quoted(body, "M") == (body, 0)
+    body2 = OWN + "2026년 계획서 작성:\n내용은 그대로"          # 「님이 작성」 이 아니면 인용 아님
+    assert fold_quoted(body2, "M") == (body2, 0)
 
 
 def test_fold_keeps_first_20_quote_lines_and_plain_from_line():
@@ -274,7 +297,8 @@ def test_fold_does_not_hide_forward_only_body():
 
 def test_cli_show_block_first_folded_and_fenced(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
-    mid = _store_one(tmp_path, "New question\n-----Original Message-----\nold secret line\n")
+    mid = _store_one(tmp_path, "New question\nabout the TP\nfor next week\nthanks\n"
+                               "-----Original Message-----\nFrom: a\nSent: b\n\nold secret line\n")
     assert cli.main(["mail-show", mid]) == 0
     out = capsys.readouterr().out
     lines = out.splitlines()
@@ -285,7 +309,7 @@ def test_cli_show_block_first_folded_and_fenced(tmp_path, capsys, monkeypatch):
     assert first == last
     assert "----- 본문 시작 -----\nNew question\n" in out and "----- 본문 끝 -----" in out
     assert out.index("----- 본문 시작 -----") < out.index("New question") < out.index("----- 본문 끝 -----")
-    assert "old secret line" not in out and "이전 인용 2줄 접음" in out
+    assert "old secret line" not in out and "이전 인용 2줄 접음" in out and "From: a" in out
     assert cli.main(["mail-show", mid, "--full"]) == 0
     assert "old secret line" in capsys.readouterr().out
 
@@ -334,7 +358,7 @@ def test_fold_forwarded_mail_keeps_forward_but_folds_older_quote():
     body = ("-----Original Message-----\nFrom: f\nSent: x\n\nShip date is 11/30.\n\n"
             "-----Original Message-----\nFrom: g\nSent: y\n\nolder text\n")
     text, n = fold_quoted(body, "M")
-    assert "Ship date is 11/30." in text and "older text" not in text and n == 5
+    assert "Ship date is 11/30." in text and "older text" not in text and n == 2 and "From: g" in text
 
 
 def test_cli_show_attachment_not_saved_is_unreadable_not_crash(tmp_path, capsys, monkeypatch):

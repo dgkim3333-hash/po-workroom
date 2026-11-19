@@ -332,3 +332,15 @@ def test_cli_note_save_failure_is_reported(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("workroom.mail.issue.os.replace", blocked)
     code, out = run(monkeypatch, capsys, tmp_path, "mail-note", str(src))
     assert code == 1 and out.splitlines()[0] == "결과: 저장하지 않음" and "잡고 있음" in out
+
+
+def test_duplicate_order_numbers_are_renumbered(tmp_path):
+    from workroom.mail.issue import item_numbers
+    note = good(**{"다음 할 일": [
+        {"순서": 2, "언제": "2026-11-19", "누구에게": "공장", "무엇을": "a"},
+        {"순서": 1, "언제": "2026-11-19", "누구에게": "공장", "무엇을": "b"},
+        {"순서": 2, "언제": "2026-11-19", "누구에게": "공장", "무엇을": "c"}], "초안": []})
+    nos = [n for n, _ in item_numbers(note)]
+    assert nos == ["1", "2", "3", "F1"] and len(set(nos)) == len(nos)
+    ok = good()
+    assert [n for n, _ in item_numbers(ok)] == ["1", "F1"]

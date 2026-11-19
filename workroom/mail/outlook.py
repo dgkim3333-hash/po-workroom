@@ -27,6 +27,7 @@ LABELS = {INBOX: "Outlook 받은편지함", SENT: "Outlook 보낸편지함"}
 DEFAULT_DAYS = 90
 MAX_DEPTH = 4  # 받은편지함 아래 몇 단계까지 볼까
 MAX_FOLDERS = 60  # 하위 폴더를 몇 개까지 볼까
+FOLDER_TAG = "[폴더] "  # skipped 중 폴더 단위 알림(열지 못한 폴더 · 개수 상한)의 머리표. 명령이 이것으로 가른다
 SENDER_SMTP_PROP = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"  # PR_SENDER_SMTP_ADDRESS
 TEMP_DIR = "임시"
 HELP = ("Outlook 을 읽지 못했습니다. 새 Outlook 이거나 회사 설정이 막았을 수 있습니다. "
@@ -212,12 +213,12 @@ def _subfolders(folder, label: str, depth: int, budget: list[int], skipped: list
         return
     except Exception as e:
         if skipped is not None:
-            skipped.append(f"{label}: 하위 폴더 목록을 읽지 못함 ({type(e).__name__})")
+            skipped.append(f"{FOLDER_TAG}{label}: 하위 폴더 목록을 읽지 못함 ({type(e).__name__})")
         return
     for sub in subs:
         if budget[0] <= 0:
             if skipped is not None:
-                skipped.append(f"{label}: 하위 폴더가 많아 {MAX_FOLDERS}개까지만 봤습니다")
+                skipped.append(f"{FOLDER_TAG}{label}: 하위 폴더가 많아 {MAX_FOLDERS}개까지만 봤습니다")
             return
         budget[0] -= 1
         try:
@@ -289,7 +290,7 @@ def find_in_outlook(data: Path, ns, c: Criteria, now: datetime,
                 if folder is root:
                     raise OutlookError(f"{HELP} ({type(e).__name__})") from e
                 if skipped is not None:
-                    skipped.append(f"{label}: 폴더를 읽지 못함 ({type(e).__name__}: {e})")
+                    skipped.append(f"{FOLDER_TAG}{label}: 폴더를 읽지 못함 ({type(e).__name__}: {e})")
     keep = sorted(heap, key=lambda k: (k[0], k[1]), reverse=True)
     ids: list[str] = []
     tmp_root = mail_root(data) / TEMP_DIR

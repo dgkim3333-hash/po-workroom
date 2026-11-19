@@ -261,17 +261,11 @@ def find_issue(data: Path, mail_ids: list[str], po_numbers: list[str]) -> dict |
 def item_numbers(note: dict) -> list[tuple[str, dict]]:
     """다음 할 일 · follow-up 의 번호(다음 할 일은 순서, 없으면 몇 번째 / follow-up 은 F1 · F2 …)와 그 항목."""
     out: list[tuple[str, dict]] = []
-    seen: set[str] = set()
-    acts = note.get("다음 할 일")
-    for i, a in enumerate(acts if isinstance(acts, list) else [], 1):
-        if not isinstance(a, dict):
-            continue
-        order = a.get("순서")
-        no = str(order) if isinstance(order, int) and not isinstance(order, bool) else str(i)
-        if no in seen:
-            no = str(i)
-        seen.add(no)
-        out.append((no, a))
+    acts = [a for a in (note.get("다음 할 일") if isinstance(note.get("다음 할 일"), list) else []) if isinstance(a, dict)]
+    orders = [a.get("순서") for a in acts]
+    by_order = all(isinstance(o, int) and not isinstance(o, bool) for o in orders) and len(set(orders)) == len(orders)
+    for i, a in enumerate(acts, 1):   # 순서가 빠졌거나 겹치면 모두 놓인 차례(1 · 2 · 3 …)로 번호를 매긴다
+        out.append((str(a["순서"]) if by_order else str(i), a))
     fus = note.get("follow-up")
     for i, f in enumerate(fus if isinstance(fus, list) else [], 1):
         if isinstance(f, dict):
