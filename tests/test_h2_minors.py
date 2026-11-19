@@ -138,3 +138,32 @@ def test_broken_excel_name_only_from_the_place_that_opened_it():
     with pytest.raises(zipfile.BadZipFile) as caught:
         opener()
     assert _broken_excel_name(caught.value) == ""
+
+
+# ---- cidn: 같은 품목 두 번(M9) · 마저 만든 회차 안내(H2-3) ----
+@pytest.mark.parametrize("second", ["VTS-MFD-12=2", "vts-mfd-12=1", " VTS-MFD-12 =2"])
+def test_cidn_same_item_twice_is_refused(tmp_path, capsys, monkeypatch, second):
+    from tests.test_crash_safety import _golden, rounds_of
+    from tests.test_cli import run
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    capsys.readouterr()
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1", second)
+    assert code == 1 and "품목코드 VTS-MFD-12 를 두 번 적었습니다" in out, out
+    assert rounds_of(data, "PO-1001") == ["1"]                 # 새 회차를 만들지 않음
+
+
+def test_cidn_finishing_a_stopped_round_says_so_on_first_line(tmp_path, capsys, monkeypatch):
+    from tests.test_crash_safety import Crash, _golden
+    from tests.test_cli import run
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("workroom.cidn.resync_po", lambda *a, **k: (_ for _ in ()).throw(Crash("PO누적 직전")))
+        with pytest.raises(Crash):
+            run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
+    capsys.readouterr()
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
+    first = out.splitlines()[0]
+    assert code == 0 and first.startswith("멈췄던 2회차를 마저 만들었습니다"), out
+    assert "CI · DN 을 만들었습니다" not in out
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
+    assert out.splitlines()[0].startswith("CI · DN 을 만들었습니다") and "(3회차)" in out, out

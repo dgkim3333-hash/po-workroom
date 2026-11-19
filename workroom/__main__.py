@@ -588,21 +588,34 @@ def _run(args) -> int:
     if args.command == "cidn":
         from workroom.cidn import make_cidn
         from workroom.numbers import AmountError, parse_amount
+        from workroom.cidn import shipped_so_far
+        from workroom.markup import item_code
         quantities = None
         if args.qty is not None:
             quantities = {}
+            seen: dict[str, str] = {}
             for item in args.qty:
                 code, sep, qty = item.rpartition("=")
+                code = code.strip()
+                if sep and code and item_code(code) in seen:   # 앞 값을 조용히 버리지 않는다(검증2 M9)
+                    print(f"품목코드 {seen[item_code(code)]} 를 두 번 적었습니다('{item}'). 한 품목은 한 번만 적어 주세요"
+                          "(아무것도 만들지 않았습니다)")
+                    return 1
                 try:
-                    quantities[code.strip()] = parse_amount(qty) if sep and code.strip() else None
+                    quantities[code] = parse_amount(qty) if sep and code else None
                 except AmountError:
-                    quantities[code.strip()] = None
-                if quantities[code.strip()] is None:
+                    quantities[code] = None
+                if quantities[code] is None:
                     print(f"수량은 품목코드=수량 모양으로 적어야 합니다(예: --qty 01234567=6): '{item}'")
                     return 1
+                seen[item_code(code)] = code
+        rounds_before = shipped_so_far(data_folder(repo), args.po_no)[1]
         result = make_cidn(repo, args.po_no, quantities, now)
         plan = result.plan
-        print(f"CI · DN 을 만들었습니다: {result.xlsx.name}, {result.pdf.name} ({result.round_no}회차)")
+        if result.round_no <= rounds_before:   # 새 회차가 아니라 앞 실행이 중간에 멈춘 회차를 마무리했다
+            print(f"멈췄던 {result.round_no}회차를 마저 만들었습니다: {result.xlsx.name}, {result.pdf.name} ({result.round_no}회차) — 새 회차는 만들지 않았습니다")
+        else:
+            print(f"CI · DN 을 만들었습니다: {result.xlsx.name}, {result.pdf.name} ({result.round_no}회차)")
         print(f"품목 {len(plan.lines)}줄 · 공급가액 {_money(plan.subtotal)} · 부가세 {_money(plan.vat)} · 합계 {_money(plan.total)}")
         for line in plan.lines:
             print(f"  {line.part} × {format(line.qty, 'f')}")
