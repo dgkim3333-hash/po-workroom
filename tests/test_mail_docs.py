@@ -74,3 +74,11 @@ def test_readme_and_setup_mention_mail():
     setup = (ROOT / "pc-setup" / "PC준비_안내.md").read_text(encoding="utf-8")
     for word in ("메일 정리", "메일입력", "메일 연결 시험해 줘", "보내지"):
         assert word in setup, word
+
+
+def test_mail_issue_temp_note_and_related():
+    text = _skill("mail-issue")
+    assert "%TEMP%" in text and "관련" in text and "mail-find --po" in text
+    assert "안에는 쓰지 않는다" in text
+    assert "`메일\이슈` (없으면" not in text
+    assert "M 이 N 보다" in text and "내주소설정" in text and "읽지못함" in text
