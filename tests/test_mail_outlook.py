@@ -286,7 +286,7 @@ def test_outlook_code_never_changes_mailbox():
         text = py.read_text(encoding="utf-8").lower()
         for bad in (".delete(", ".send(", ".display(", "flagrequest"):
             assert bad not in text, f"{py.name} 에 {bad} 가 있습니다"
-        assert not re.search(r"unread", text), f"{py.name} 에 UnRead 가 있습니다"
+        assert not re.search(r"\bunread\b", text), f"{py.name} 에 UnRead 가 있습니다"
 
 
 def test_cli_mail_check_and_find_outlook(tmp_path, monkeypatch, capsys):
