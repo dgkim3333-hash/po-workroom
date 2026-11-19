@@ -66,7 +66,7 @@ Expand-Archive -LiteralPath $zip -DestinationPath $unpack -Force
 $fresh = Get-ChildItem -LiteralPath $unpack -Directory | Select-Object -First 1
 if (-not $fresh) { Stop-Install '받은 파일이 비어 있습니다. 인터넷 연결을 확인하세요.' }
 New-Item -ItemType Directory -Force -Path $Target | Out-Null
-foreach ($old in @('workroom', 'tests', 'pc-setup', (Join-Path '.claude' 'skills'))) {
+foreach ($old in @('workroom', 'tests', 'pc-setup', (Join-Path '.claude' 'skills'), (Join-Path '.claude' 'hooks'))) {
     $oldPath = Join-Path $Target $old
     if (Test-Path -LiteralPath $oldPath) { Remove-Item -LiteralPath $oldPath -Recurse -Force }
 }
