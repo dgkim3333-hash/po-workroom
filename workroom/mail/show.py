@@ -7,32 +7,51 @@ import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from workroom.mail.parse import read_mail_file, to_kst
+from workroom.mail.parse import KST, read_mail_file, to_kst
 from workroom.mail.settings import MailSettings
 
 PDF_EXT = {".pdf"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif"}
 _EXT = r"(?:pdf|xlsx?|docx?|csv|zip)"
 _QUOTED = re.compile(r"[\"'“‘「『]([^\"'”’」』\n]{1,120}?\.%s)[\"'”’」』]" % _EXT, re.IGNORECASE)
-_TOKEN = re.compile(r"(?<![\w\-.])[\w\-.()가-힣]+\.%s(?![\w])" % _EXT, re.IGNORECASE)
+_TOKEN = re.compile(r"(?<![\w\-.])[\w\-.()가-힣]+\.%s(?![\w\-@]|\.\w)" % _EXT, re.IGNORECASE)
 
 
 def _cell(v) -> str:
     return str(v).strip()
 
 
+MAX_ROWS = 5000  # 시트 하나에서 이만큼 행을 보면 멈춘다(빈 칸만 이어지는 시트 대비)
+MAX_TEXT = 20000  # csv · txt · 메일 속 메일 본문의 글자 상한
+
+
+def _cap(text: str) -> tuple[str, str]:
+    if len(text) > MAX_TEXT:
+        return text[:MAX_TEXT], "잘림"
+    return text, "읽음"
+
+
 def _xlsx_text(path: Path, max_cells: int) -> tuple[str, str]:
     import openpyxl
 
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    lines, count, cut = [], 0, False
+    wf = openpyxl.load_workbook(path, read_only=True, data_only=False)
+    lines, count, cut, no_value = [], 0, False, 0
     try:
-        for ws in wb.worksheets:
+        for ws, wsf in zip(wb.worksheets, wf.worksheets):
             lines.append(f"[시트 {ws.title}]")
-            for row in ws.iter_rows(values_only=True):
+            rows_f = wsf.iter_rows(values_only=True)
+            for n, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                frow = next(rows_f, ())
+                if n > MAX_ROWS:
+                    cut = True
+                    break
                 vals = []
-                for v in row:
+                for i, v in enumerate(row):
                     if v is None or _cell(v) == "":
+                        f = frow[i] if i < len(frow) else None
+                        if isinstance(f, str) and f.startswith("="):
+                            no_value += 1  # 엑셀이 계산해 저장한 값이 없는 수식
                         continue
                     if count >= max_cells:
                         cut = True
@@ -47,7 +66,25 @@ def _xlsx_text(path: Path, max_cells: int) -> tuple[str, str]:
                 break
     finally:
         wb.close()
-    return "\n".join(lines), "잘림" if cut else "읽음"
+        wf.close()
+    status = "잘림" if cut else "읽음"
+    if no_value:
+        status += f" · 수식 {no_value}개는 계산된 값 없음"
+    return "\n".join(lines), status
+
+
+def _xls_cell(wb, cell) -> str:
+    import xlrd
+
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        try:
+            return xlrd.xldate.xldate_as_datetime(cell.value, wb.datemode).strftime("%Y-%m-%d")
+        except Exception:
+            return _cell(cell.value)
+    v = cell.value
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return _cell(v)
 
 
 def _xls_text(path: Path, max_cells: int) -> tuple[str, str]:
@@ -57,16 +94,19 @@ def _xls_text(path: Path, max_cells: int) -> tuple[str, str]:
     lines, count, cut = [], 0, False
     for ws in wb.sheets():
         lines.append(f"[시트 {ws.name}]")
-        for r in range(ws.nrows):
+        for r in range(min(ws.nrows, MAX_ROWS + 1)):
+            if r >= MAX_ROWS:
+                cut = True
+                break
             vals = []
-            for v in ws.row_values(r):
-                if v == "" or v is None:
+            for c in ws.row(r):
+                if c.value == "" or c.value is None:
                     continue
                 if count >= max_cells:
                     cut = True
                     break
                 count += 1
-                vals.append(_cell(v))
+                vals.append(_xls_cell(wb, c))
             if vals:
                 lines.append(" | ".join(vals))
             if cut:
@@ -116,7 +156,7 @@ def attachment_text(path: Path, max_cells: int = 2000) -> tuple[str, str]:
             raw = path.read_bytes()
             for cs in ("utf-8-sig", "cp949"):
                 try:
-                    return raw.decode(cs), "읽음"
+                    return _cap(raw.decode(cs))
                 except UnicodeDecodeError:
                     continue
             return "", "읽지 못함: 글자 모양을 알 수 없음"
@@ -184,24 +224,36 @@ def _is_factory(domain: str, settings: MailSettings) -> bool:
     return False
 
 
+_LAST = datetime(9999, 12, 31, tzinfo=KST)
+
+
 def waiting(metas: list[dict], settings: MailSettings, today: date) -> dict:
-    """누구 차례인지 · 기다린 날(달력 날) · 기본 follow-up 날짜."""
+    """누구 차례인지 · 기다린 날(달력 날) · 기본 follow-up 날짜.
+
+    우리차례: True / False / 문자열(판단 불가 이유: 내 주소 설정 없음 · 보낸 메일 없음 · 바깥 메일 없음).
+    보낸시각이 없거나 깨진 메일은 추정으로 보고 맨 뒤로 보낸다(기다린날은 None, 기다린날추정 True).
+    """
     mine = {a.lower() for a in settings.my_addresses}
     company = {d.lower() for d in settings.company_domains}
 
     def when(m):
-        return to_kst(datetime.fromisoformat(m["보낸시각"]))
+        try:
+            return to_kst(datetime.fromisoformat(m["보낸시각"]))
+        except (KeyError, TypeError, ValueError):
+            return _LAST
 
     ordered = sorted(metas, key=when)
     outside = [m for m in ordered if _addr(m) not in mine and _domain(_addr(m)) not in company]
     sent = [m for m in ordered if _addr(m) in mine]
-    res = {"우리차례": False, "기다린날": None, "기본followup": None,
-           "마지막바깥메일": None, "내주소설정": bool(mine)}
+    res = {"우리차례": "바깥 메일 없음", "기다린날": None, "기다린날추정": False,
+           "기본followup": None, "마지막바깥메일": None, "내주소설정": bool(mine)}
     if not outside:
         return res
     last = outside[-1]
     res["마지막바깥메일"] = last["메일ID"]
-    res["기다린날"] = (today - when(last).date()).days
+    broken = when(last) is _LAST or when(last) == _LAST
+    res["기다린날추정"] = bool(last.get("보낸시각추정")) or broken
+    res["기다린날"] = None if broken else (today - when(last).date()).days
     days = settings.factory_days if _is_factory(_domain(_addr(last)), settings) else settings.customer_days
     res["기본followup"] = add_business_days(today, days).isoformat()
     if not mine:

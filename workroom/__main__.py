@@ -562,6 +562,8 @@ def _run(args) -> int:
             bodies[m["메일ID"]] = body_file.read_text(encoding="utf-8") if body_file.is_file() else ""
             sender = m.get("보낸사람", {})
             guess = " (추정)" if m.get("보낸시각추정") else ""
+            if not m.get("보낸시각"):
+                guess = " (시각 알 수 없음 · 추정)"
             print(f"### {m['메일ID']}")
             print(f"날짜: {m.get('보낸시각', '')}{guess}")
             print(f"보낸 사람: {sender.get('이름', '')} <{sender.get('주소', '')}>")
@@ -587,7 +589,7 @@ def _run(args) -> int:
             a["이름"] for m in metas for a in m.get("첨부", [])]
         w = waiting(metas, load_mail_settings(data), now.date())
         counted = {"오늘": now.date().isoformat(),
-                   **{k: w[k] for k in ("우리차례", "기다린날", "기본followup", "마지막바깥메일", "내주소설정")},
+                   **{k: w[k] for k in ("우리차례", "기다린날", "기다린날추정", "기본followup", "마지막바깥메일", "내주소설정")},
                    "PO누적번호": po_numbers_seen(texts, ledger_pos),
                    "빠진첨부후보": missing_attachments(metas, bodies)}
         print("## 프로그램이 센 것")
@@ -607,9 +609,9 @@ def _run(args) -> int:
         crit = Criteria(po=args.po, words=args.word, sender=args.sender, company=args.company,
                         since=since, until=until, limit=args.limit)
         errors: list[str] = []
+        skipped: list[str] = []
         if args.outlook:
             from workroom.mail import outlook
-        skipped: list[str] = []
             try:
                 ids, total = outlook.find_in_outlook(data, outlook.connect(), crit, now, errors, skipped)
             except outlook.OutlookError as e:
@@ -630,10 +632,10 @@ def _run(args) -> int:
                "관련": related(data, ids, crit.po) if ids else []}
         if errors:
             out["읽지못함"] = errors
-        print(json.dumps(out, ensure_ascii=False))
-        return 0
         if skipped:
             out["건너뜀"] = len(skipped)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
     if args.command in ("site-method", "site-method-record", "site-wait"):
         from workroom import site_method as sm
         if args.command == "site-wait":

@@ -32,9 +32,10 @@ def test_xlsx_attachment_values_only_and_truncated(tmp_path):
     p = tmp_path / "a.xlsx"
     wb.save(p)
     text, status = attachment_text(p)
-    assert status == "읽음" and "Items" in text and "P-1" in text and "=1+2" not in text
+    assert status == "읽음 · 수식 1개는 계산된 값 없음"  # 계산 안 된 수식은 조용히 넘기지 않고 알림
+    assert "Items" in text and "P-1" in text and "=1+2" not in text
     text2, status2 = attachment_text(p, max_cells=5)
-    assert status2 == "잘림" and "P-29" not in text2
+    assert status2.startswith("잘림") and "P-29" not in text2
 
 
 def test_docx_attachment_text(tmp_path):
@@ -137,9 +138,71 @@ def test_cli_mail_show_has_counted_block(tmp_path, capsys, monkeypatch):
     assert "PO 문의" in out and "b@beta.example" in out and "Items.csv" in out and "Spec.pdf" in out
     head, block = out.split("## 프로그램이 센 것\n")
     data = json.loads(block.strip().splitlines()[0])
-    assert set(data) == {"오늘", "우리차례", "기다린날", "기본followup", "마지막바깥메일",
+    assert data["기다린날추정"] is False
+    assert set(data) == {"오늘", "우리차례", "기다린날", "기다린날추정", "기본followup", "마지막바깥메일",
                          "내주소설정", "PO누적번호", "빠진첨부후보"}
     assert data["마지막바깥메일"] == mid and data["우리차례"] == "회신 여부 모름(보낸 메일 없음)"
     assert data["빠진첨부후보"] == [{"언급메일": mid, "파일": "Spec.pdf"}]
     assert cli.main(["mail-show", "nope"]) == 1
     assert "없는 메일ID: nope" in capsys.readouterr().out
+
+
+def test_xlsx_row_cap_cuts_even_when_cells_empty(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "x"
+    ws["A6000"] = "late"
+    p = tmp_path / "big.xlsx"
+    wb.save(p)
+    text, status = attachment_text(p)
+    assert status.startswith("잘림") and "late" not in text
+
+
+def test_xls_integers_and_dates(tmp_path, monkeypatch):
+    import xlrd
+    from workroom.mail import show
+
+    class C:
+        def __init__(self, ctype, value):
+            self.ctype, self.value = ctype, value
+
+    class Sheet:
+        name, nrows = "S", 1
+        def row(self, r):
+            return [C(xlrd.XL_CELL_NUMBER, 3.0), C(xlrd.XL_CELL_NUMBER, 2.5), C(xlrd.XL_CELL_DATE, 46000.0)]
+    class Book:
+        datemode = 0
+        def sheets(self):
+            return [Sheet()]
+    monkeypatch.setattr(xlrd, "open_workbook", lambda p: Book())
+    text, status = show._xls_text(tmp_path / "a.xls", 100)
+    assert status == "읽음" and text.splitlines()[1] == "3 | 2.5 | 2025-12-09"
+
+
+def test_text_attachments_capped_at_20000_chars(tmp_path):
+    (tmp_path / "a.csv").write_text("a" * 25000, encoding="utf-8")
+    text, status = attachment_text(tmp_path / "a.csv")
+    assert status == "잘림" and len(text) == 20000
+
+
+def test_missing_attachment_name_needs_boundary():
+    metas = [meta("m1", "2026-11-10T09:00:00+09:00", "f@factory.example")]
+    bodies = {"m1": "see www.pdf-tools.com and john.zip@x.com then Spec.xlsx."}
+    assert missing_attachments(metas, bodies) == [{"언급메일": "m1", "파일": "Spec.xlsx"}]
+
+
+def test_guessed_or_broken_time_is_flagged_not_fact():
+    a = meta("m1", "2026-11-20T09:00:00+09:00", "b@beta.example")
+    a["보낸시각추정"] = True
+    w = waiting([a], settings(), date(2026, 11, 21))
+    assert w["기다린날추정"] is True and w["기다린날"] == 1
+    broken = meta("m2", "", "b@beta.example")
+    w = waiting([a, broken], settings(), date(2026, 11, 21))
+    assert w["마지막바깥메일"] == "m2" and w["기다린날"] is None and w["기다린날추정"] is True
+    del broken["보낸시각"]
+    assert waiting([broken], settings(), date(2026, 11, 21))["기다린날추정"] is True
+
+
+def test_no_outside_mail_is_a_string():
+    metas = [meta("m1", "2026-11-20T09:00:00+09:00", "me@acme.example")]
+    assert waiting(metas, settings(), date(2026, 11, 21))["우리차례"] == "바깥 메일 없음"
