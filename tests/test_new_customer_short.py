@@ -135,3 +135,58 @@ def test_planned_short_ignores_a_hangul_address_but_uses_the_english_name():
     assert planned_short(ex) == "BETA COOLING"
     ex.extra.update({"고객영문명": "베타냉각", "고객영문주소1": ""})
     assert planned_short(ex) is None
+
+
+# ---- 최종 고침 C3: 새 고객의 약칭이 고객표에서 다른 회사 것이면 PO 를 만들지 않는다 ----
+def put_table(data, rows):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["약칭", "고객명에 들어가는 글자", "영문 상호", "주소 1", "주소 2", "확인"])
+    for row in rows:
+        ws.append(row)
+    wb.save(data / CUSTOMER_FILE)
+
+
+def nothing_made(data):
+    assert not (data / "T&C출력" / "T&C_PO-1001.xlsx").exists()
+    assert not list((data / "키인파일출력").glob("*.xlsx"))
+    assert not (data / "PO누적" / "PO누적.xlsx").exists() or ledger_customers(data) == set()
+
+
+def test_new_customer_short_taken_by_another_company_stops(work):  # noqa: F811
+    repo, data = work
+    put_table(data, [["BETA COOLING", "BETA COOLING", "BETA COOLING SYSTEMS INC", "9, Other-ro,", "Busan", None]])
+    before = (data / CUSTOMER_FILE).read_bytes()
+    _, js = put_po(data, **NEW_CUSTOMER)                     # 영문 상호 BETA COOLING CO., LTD → 약칭 BETA COOLING
+    outcome = process_one(repo, js, NOW)
+    assert outcome.status == "확인필요", outcome
+    assert any("약칭 BETA COOLING 이 다른 회사(BETA COOLING SYSTEMS INC)에 이미 있습니다" in r and "고객영문약칭" in r
+               for r in outcome.reasons), outcome.reasons
+    nothing_made(data)
+    assert (data / CUSTOMER_FILE).read_bytes() == before
+
+
+def test_chosen_english_short_taken_by_another_company_stops(work):  # noqa: F811
+    repo, data = work
+    put_table(data, [["BETA", "BETA", "BETA TRADING CO., LTD", "9, Other-ro,", "Busan", None]])
+    _, js = put_po(data, **{"고객명": "베타냉각", "고객영문약칭": "BETA"})
+    outcome = process_one(repo, js, NOW)
+    assert outcome.status == "확인필요" and any("약칭 BETA 이 다른 회사" in r for r in outcome.reasons), outcome.reasons
+    nothing_made(data)
+
+
+def test_new_customer_short_of_the_same_company_is_fine(work):  # noqa: F811
+    repo, data = work
+    put_table(data, [["BETA", "BETA", "Beta Cooling Co., Ltd.", "1, Test-ro, Test-gu,", "Seoul", None]])
+    _, js = put_po(data, **{**NEW_CUSTOMER, "고객영문약칭": "BETA"})
+    outcome = process_one(repo, js, NOW)
+    assert outcome.status == "성공", outcome.reasons
+    assert tc_customer(data) == "BETA"
+
+
+def test_po_process_skill_explains_short_taken_reason():
+    from pathlib import Path
+    text = (Path(__file__).parents[1] / ".claude" / "skills" / "po-process" / "SKILL.md").read_text(encoding="utf-8")
+    assert "다른 회사" in text and "고객영문약칭" in text
+    line = next(l for l in text.splitlines() if "다른 회사" in l)
+    assert "고객영문약칭" in line

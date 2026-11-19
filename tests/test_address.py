@@ -366,6 +366,6 @@ def test_process_reports_short_taken_and_does_not_borrow_the_address(work):
     table(data / CUSTOMER_FILE, [["ACME", "ACME", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", None]])
     _, js = put_po(data, 고객명="베타상사", 고객영문명="ACME Co., Ltd.", 고객영문주소1="5, Test-ro,", 고객영문주소2="Daegu",
                    주소출처="주소변환")
-    outcome = process_one(repo, js, NOW)
-    assert any("확인필요:" in n and "다른 회사" in n for n in outcome.notes), outcome.notes
+    outcome = process_one(repo, js, NOW)        # C3: 새 고객 약칭이 다른 회사 것이면 PO 를 만들지 않는다
+    assert outcome.status == "확인필요" and any("다른 회사" in r for r in outcome.reasons), outcome.reasons
     assert find_address(data / CUSTOMER_FILE, "베타상사") is None

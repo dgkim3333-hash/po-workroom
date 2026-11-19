@@ -123,6 +123,30 @@ def short_name(table: list[tuple[str, str]], customer: str) -> str | None:
     return max(hits)[1] if hits else None
 
 
+def short_owner(path: Path, short: str, name: str) -> str | None:
+    """새 줄에 약칭 short 를 쓰면 다른 회사와 겹치나. 겹치면 그 회사(영문 상호, 없으면 고객명 글자), 아니면 None.
+
+    고객표에 그 약칭 줄이 있고, 그 줄들의 영문 상호 가운데 name 과 같은 회사가 없으면 겹친다(name 이 비어 같은 회사인지
+    알 수 없을 때도). save_address 의 ShortTaken 과 같은 검사로, PO 정리가 결과를 만들기 전에 부른다.
+    """
+    path = Path(path)
+    if not short or not path.exists():
+        return None
+    header, rows = _read(path)
+    at = {column: header.index(column) if column in header else None for column in ALL_COLUMNS}
+    return _owner([(_cell(row, at[SHORT_COLUMN]), _cell(row, at[KEYWORD_COLUMN]), _cell(row, at[NAME_COLUMN])) for row in rows],
+                  short, name)
+
+
+def _owner(rows: list[tuple[str, str, str]], short: str, name: str) -> str | None:
+    """rows: (약칭, 고객명 글자, 영문 상호). short_owner 의 판단."""
+    mine = [r for r in rows if r[0] and _norm(r[0]) == _norm(short)]
+    names = [r[2] for r in mine if r[2]]
+    if mine and not any(_same_company(have, name) for have in names):   # customers-import 의 owner 검사와 같은 뜻
+        return names[0] if names else mine[0][1]
+    return None
+
+
 def find_address(path: Path, customer: str) -> Address | None:
     """그 고객의 영문 상호 · 주소. 같은 약칭의 줄 가운데 주소가 적힌 줄을 쓴다. 없으면 None."""
     path = Path(path)
@@ -204,11 +228,10 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
         row_no = same[0]
     else:
         short = new_short or short_from_english(name) or plain_name(customer)
-        mine = [r for r in used if _norm(text(r, SHORT_COLUMN)) == _norm(short)]
-        names = [text(r, NAME_COLUMN) for r in mine if text(r, NAME_COLUMN)]
-        if mine and not any(_same_company(have, name) for have in names):   # customers-import 의 owner 검사와 같은 뜻
+        owner = _owner([(text(r, SHORT_COLUMN), text(r, KEYWORD_COLUMN), text(r, NAME_COLUMN)) for r in used], short, name)
+        if owner is not None:
             wb.close()
-            raise ShortTaken(text(mine[0], SHORT_COLUMN), names[0] if names else text(mine[0], KEYWORD_COLUMN))
+            raise ShortTaken(short, owner)
         row_no = (used[-1] if used else 1) + 1
         ws.cell(row_no, at[SHORT_COLUMN], short)
         ws.cell(row_no, at[KEYWORD_COLUMN], plain_name(customer))
