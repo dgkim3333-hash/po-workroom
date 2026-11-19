@@ -155,3 +155,51 @@ def test_save_address_refuses_a_similar_row_even_without_names(tmp_path):
     with _pytest.raises(CustomerError):            # 다른 회사 영문 상호를 그 줄에 쓰지 않는다(약칭도 같게 주어도)
         save_address(path, "ACME Labs Inc.", "ACME LABS INC.", "5, Lab-ro,", "Daejeon", "확인 필요", "ACME")
     assert [list(r) for r in openpyxl.load_workbook(path).active.iter_rows(values_only=True)] == before
+
+
+# ---- 검증2 E3-1: 영문 상호 칸이 빈 줄에 다른 회사 영문 상호 · 주소가 들어가지 않는다 ----
+def test_name_less_row_is_not_lent_to_another_company(tmp_path):
+    data = tmp_path
+    path = table(data / CUSTOMER_FILE, [["ACME", "ACME", None, None, None, "영어 이름만 입력, 주소 확인 필요"]])
+    template = data / "CIDN양식.xlsx"
+    make_template(template, partner_rows=())
+    ex = ex_good(customer="ACME Labs Inc.", extra={"고객영문명": "ACME Labs Inc.", "고객영문주소1": "5, Lab-ro,",
+                                                    "고객영문주소2": "Daejeon", "주소출처": "PO 영문"})
+    block, notes = resolve_address(data, template, ex)
+    rows = [list(r) for r in openpyxl.load_workbook(path).active.iter_rows(values_only=True)]
+    assert rows[1] == ["ACME", "ACME", None, None, None, "영어 이름만 입력, 주소 확인 필요"], rows   # ACME 줄은 그대로
+    assert block is not None and "5, Lab-ro," in block
+    assert all(r[0] != "ACME" or r[3] is None for r in rows[1:]), rows
+
+
+def test_save_address_refuses_a_name_less_row_of_another_company(tmp_path):
+    from workroom.customers import CustomerError, save_address
+    path = table(tmp_path / CUSTOMER_FILE, [["ACME", "ACME", None, None, None, None]])
+    with pytest.raises(CustomerError):      # 같은 약칭으로는 쓰지 않는다(ACME 줄은 다른 회사일 수 있음)
+        save_address(path, "ACME Labs Inc.", "ACME Labs Inc.", "5, Lab-ro,", "Daejeon", "확인 필요", "ACME")
+    assert save_address(path, "ACME Labs Inc.", "ACME Labs Inc.", "5, Lab-ro,", "Daejeon", "확인 필요") == "ACME LABS"
+    rows = [list(r) for r in openpyxl.load_workbook(path).active.iter_rows(values_only=True)]
+    assert rows[1] == ["ACME", "ACME", None, None, None, None]            # ACME 줄은 그대로, 새 줄로
+    path = table(tmp_path / "t2.xlsx", [["ACME", "ACME", None, None, None, None]])
+    link_name(path, "ACME", "ACME Labs Inc.", NOW, tmp_path / "백업")     # 같은 회사라고 이으면 채운다
+    assert save_address(path, "ACME Labs Inc.", "ACME Labs Inc.", "5, Lab-ro,", "Daejeon", "확인 필요") == "ACME"
+
+
+def test_english_only_path_saves_the_english_name(work):
+    from workroom.cidn import remember_address
+    repo, data = work
+    ex = ex_good(customer="(주)베타 냉각", extra={"고객영문명": "Beta Cooling Co., Ltd."})
+    notes = remember_address(data, ex)
+    rows = [list(r) for r in openpyxl.load_workbook(data / CUSTOMER_FILE).active.iter_rows(values_only=True)]
+    mine = [r for r in rows if r[0] == "BETA COOLING"]
+    assert mine and mine[0][2] == "Beta Cooling Co., Ltd." and mine[0][3] is None, (rows, notes)
+
+
+def test_no_address_note_uses_the_po_customer_name_when_similar(work):
+    repo, data = work
+    template = data / "CIDN양식.xlsx"
+    make_template(template, partner_rows=())
+    block, notes = resolve_address(data, template, ex_good(customer="ACME Labs Inc."))
+    assert block is None
+    last = notes[-1]
+    assert "'ACME Labs Inc.' 의 주소가 없어" in last and "'ACME' 의 주소가 없어" not in last, notes

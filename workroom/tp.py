@@ -23,6 +23,7 @@ from workroom.records import Pending, append_record_csv, fingerprint, read_recor
 TP_RECORD = "TP기록.csv"
 TP_COLUMNS = ["처리일시", "원본파일", "원본지문", "상태", "PO번호", "사유"]
 USED, WAIT, CHECK = "넣음", "아직 쓰지 않음", "확인필요"
+EXPIRED = "유효기간 지남"   # 기다리던 TP 가 맞는 PO 를 찾았지만 기간이 지나 넣지 않았음을 한 번 알린 뒤(tp-pending 목록에는 남는다)
 APPLYING = "넣는 중"     # 이 PO 에 넣기로 정하고 키인 · PO누적을 고치기 전에 먼저 적는다(중간에 꺼지면 다시 할 때 같은 PO 에 마저 넣음)
 TP_REQUIRED = ["처리일시", "원본지문", "상태"]   # 없으면 망가진 TP기록
 SKIPPED = "건너뜀"
@@ -371,6 +372,57 @@ def reset_used_tps(data: Path, now: datetime, po_no: str) -> int:
     return count
 
 
+# ---- 기다리던 TP 끼리 같은 PO 를 다투는지(retry_waiting · apply_tp 가 같이 쓴다, 검증2 E3) ----
+def _present_prints(data: Path) -> set[str]:
+    """Approved TP 폴더(하위 폴더 제외)에 지금 있는 TP PDF 의 지문. 폴더에서 뺀 TP 는 더 이상 다투지 않는다."""
+    folder = Path(data) / TP_IN
+    if not folder.is_dir():
+        return set()
+    return {fingerprint(p) for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"}
+
+
+def applying_pos(latest: dict[str, dict], exclude: str = "") -> dict[str, str]:
+    """다른 TP 가 「넣는 중」으로 잡은 PO → 그 TP 원본파일. exclude 는 지금 보는 TP 의 지문."""
+    return {row.get("PO번호", ""): row.get("원본파일", "") for fp, row in latest.items()
+            if fp != exclude and row.get("상태") == APPLYING and row.get("PO번호")}
+
+
+def waiting_claims(data: Path, ledger: list[LedgerRow], today: date, latest: dict[str, dict], exclude: str = "",
+                   states: tuple[str, ...] = (WAIT,)) -> tuple[dict[str, list[tuple[TpDoc, Path, str]]], list[tuple[TpDoc, str, str]]]:
+    """기다리던 TP(states, Approved TP 폴더에 있는 것)를 ledger(넣는 중 PO 를 뺀 것)와 맞춰 본다.
+
+    (PO → [(TP, 추출 JSON, 상태)], 기간만 지난 TP 의 [(TP, 맞는 PO, 지문)]). 이미 PO누적에 들어간 Q번호 · 지문이 바뀐 추출은 뺀다.
+    """
+    present = _present_prints(data)
+    claims: dict[str, list[tuple[TpDoc, Path, str]]] = {}
+    expired: list[tuple[TpDoc, str, str]] = []
+    for print_, rec in latest.items():
+        state = rec.get("상태", "")
+        if print_ == exclude or state not in states or print_ not in present:
+            continue
+        path = work_names(data, print_)[1]
+        try:
+            doc = load_tp(path)
+        except TpError:
+            continue                                # 추출 JSON 이 없거나 깨졌으면 건너뛴다(새 TP 로 다시 읽으면 된다)
+        if doc.fingerprint != print_ or any(row.tp.strip() == doc.q_no for row in ledger):
+            continue                                # 이미 PO누적에 들어간 TP 는 다른 PO 에 맞추지 않는다(tp-apply 가 마무리)
+        if doc.valid_until < today:
+            late = match_tp(doc, ledger, today, allow_expired=True).po_no
+            if late is not None:
+                expired.append((doc, late, print_))
+            continue
+        found = match_tp(doc, ledger, today).po_no
+        if found is not None:
+            claims.setdefault(found, []).append((doc, path, state))
+    return claims, expired
+
+
+def clash_text(q_nos: list[str], po_no: str) -> str:
+    return (f"TP 둘 이상({', '.join(q_nos)})이 PO {po_no} 에 맞아 넣지 않았습니다 — 맞는 TP 하나만 남기세요"
+            f"(틀린 TP PDF 를 {TP_IN} 폴더에서 빼고 「새 TP 왔어」라고 하세요)")
+
+
 # ---- tp-apply ----
 @dataclass
 class TpOutcome:
@@ -429,7 +481,19 @@ def apply_tp(data: Path, extraction_path: Path, now: datetime, allow_expired: bo
     if resume:
         result = TpMatch(resume, f"앞서 PO {resume} 에 넣다 중간에 멈춘 TP 를 마저 넣었습니다({tp.q_no})", USED)
     else:
-        result = match_tp(tp, rows, now.date(), allow_expired)
+        busy = applying_pos(latest, tp.fingerprint)          # 다른 TP 가 「넣는 중」으로 잡은 PO 는 후보가 아니다(E3)
+        free = [row for row in rows if row.po_no not in busy]
+        result = match_tp(tp, free, now.date(), allow_expired)
+        if result.po_no is None and busy:
+            taken = match_tp(tp, rows, now.date(), allow_expired).po_no
+            if taken in busy:
+                return done(WAIT, f"맞는 PO {taken} 는 다른 TP({busy[taken]})를 넣는 중입니다. 그 TP 를 「새 TP 왔어」로 마저 넣은 뒤에도 "
+                                  "이 TP 가 남으면 어느 TP 가 맞는지 확인해 주세요")
+        if result.po_no is not None:     # 기다리던 다른 TP 도 같은 PO 에 맞으면 넣지 않는다(retry_waiting 과 같은 판단)
+            claims, _ = waiting_claims(data, free, now.date(), latest, tp.fingerprint, (WAIT, CHECK, EXPIRED))
+            rivals = [doc.q_no for doc, _, _ in claims.get(result.po_no, [])]
+            if rivals:
+                return done(CHECK, clash_text([tp.q_no] + rivals, result.po_no))
     if note and result.po_no is not None:
         result.reason = f"{result.reason} · {note}"
 
@@ -477,33 +541,24 @@ def _squash(text: str) -> str:
     return "".join(str(text or "").split()).upper()
 
 
-def fill_blank_specs(data: Path, now: datetime) -> tuple[list[str], list[str]]:
-    """PO누적 · 키인 파일에서 공장 품목코드는 공장코드표와 같은데 사양 코드 칸만 빈 줄을 표의 사양 코드로 채운다.
-
-    공장코드표를 사람이 엑셀에서 고쳤거나 factory-add 로 빈 사양 칸을 채운 뒤에 부른다. 있는 값은 바꾸지 않는다.
-    (채운 고객 품목코드, 알림). 엑셀에 열려 있는 파일은 건드리지 않고 알림만.
-    """
-    from workroom.keyin import fill_factory, read_keyin
-    data = Path(data)
-    notes: list[str] = []
-    try:
-        table = load_factory(data / FACTORY_FILE)
-    except FactoryError as e:
-        return [], [str(e)]
-    if not table:
-        return [], []
-
+def _spec_wanted(table: dict):
     def wanted(part: str, factory: str, spec: str):
         found = factory_for(table, part)
         if found is not None and found.spec and factory and not spec_key(spec) and _squash(found.factory) == _squash(factory):
             return found
         return None
-    filled: list[str] = []
-    try:
-        rows = read_ledger(data)
-    except Exception as e:
-        return [], [f"{ACCUM_FILE} 를 읽지 못해 사양 코드를 채우지 못했습니다: {e}"]
-    ledger_needs = any(wanted(r.part, r.factory, r.spec) for r in rows)
+    return wanted
+
+
+def spec_fill_targets(data: Path, table: dict) -> tuple[bool, list[Path]]:
+    """공장코드표 table 로 빈 사양 칸을 채울 곳: (PO누적을 고치나, 고칠 키인 파일들). fill_blank_specs 와 factory-add 사전 검사가 같이 쓴다.
+
+    PO누적을 읽지 못하면 예외를 그대로 올린다.
+    """
+    from workroom.keyin import read_keyin
+    data = Path(data)
+    wanted = _spec_wanted(table)
+    ledger_needs = any(wanted(r.part, r.factory, r.spec) for r in read_ledger(data))
     keyins: list[Path] = []
     keyin_dir = data / KEYIN_OUT
     for path in sorted(keyin_dir.glob("키인_*.xlsx")) if keyin_dir.is_dir() else []:
@@ -512,6 +567,30 @@ def fill_blank_specs(data: Path, now: datetime) -> tuple[list[str], list[str]]:
                 keyins.append(path)
         except Exception:
             continue                                # 읽을 수 없는 키인 파일은 건드리지 않는다
+    return ledger_needs, keyins
+
+
+def fill_blank_specs(data: Path, now: datetime) -> tuple[list[str], list[str]]:
+    """PO누적 · 키인 파일에서 공장 품목코드는 공장코드표와 같은데 사양 코드 칸만 빈 줄을 표의 사양 코드로 채운다.
+
+    공장코드표를 사람이 엑셀에서 고쳤거나 factory-add 로 빈 사양 칸을 채운 뒤에 부른다. 있는 값은 바꾸지 않는다.
+    (채운 고객 품목코드, 알림). 엑셀에 열려 있는 파일은 건드리지 않고 알림만.
+    """
+    from workroom.keyin import fill_factory
+    data = Path(data)
+    notes: list[str] = []
+    try:
+        table = load_factory(data / FACTORY_FILE)
+    except FactoryError as e:
+        return [], [str(e)]
+    if not table:
+        return [], []
+    filled: list[str] = []
+    try:
+        ledger_needs, keyins = spec_fill_targets(data, table)
+    except Exception as e:
+        return [], [f"{ACCUM_FILE} 를 읽지 못해 사양 코드를 채우지 못했습니다: {e}"]
+    wanted = _spec_wanted(table)
     targets = ([ledger_path(data)] if ledger_needs else []) + keyins
     locked = [f"{path.name}({state})" for path in targets if (state := lock_state(path))]
     if locked:      # 하나라도 열려 있거나 읽기 전용이면 아무것도 고치지 않는다(PO누적과 키인 파일이 어긋나지 않게). 알림만
@@ -541,52 +620,40 @@ def fill_blank_specs(data: Path, now: datetime) -> tuple[list[str], list[str]]:
 def retry_waiting(data: Path, now: datetime, skip: str = "") -> list[str]:
     """「아직 쓰지 않음」인 TP 가운데 지금 PO누적과 맞는 PO 가 딱 하나인 것을 넣는다(다시 처리 없이 · T&C 는 건드리지 않음).
 
-    먼저 기다리던 TP 를 모두 맞춰 보고, 같은 PO 에 둘 이상 맞으면 그 PO 에는 아무것도 넣지 않고 알린다(use_waiting_tp 와 같음).
+    먼저 기다리던 TP 를 모두 맞춰 보고(waiting_claims — apply_tp 와 같은 판단), 같은 PO 에 둘 이상 맞으면 그 PO 에는 아무것도
+    넣지 않고 알린다. 다투는 쪽에는 확인필요 · 유효기간 지남 TP 도 들어간다(Approved TP 폴더에 있는 것만).
     「넣는 중」(앞 실행이 넣다 꺼짐) TP 의 PO 는 다른 TP 에 주지 않는다(그 TP 는 「새 TP 왔어」로 마저 넣는다).
-    유효기간이 지난 TP 는 넣지 않고, 맞는 PO 가 있으면 알린다. 맞는 PO 가 없으면 TP기록에 아무것도 더하지 않는다.
-    skip: 방금 tp-apply 로 따로 맞춰 본 TP 의 지문. 돌려주는 것은 사용자에게 보일 줄들.
+    유효기간이 지난 TP 가 맞으면 「유효기간 지남」으로 기록하고 한 번만 알린다(tp-pending 목록에는 남는다).
+    맞는 PO 가 없으면 TP기록에 아무것도 더하지 않는다. skip: 방금 tp-apply 로 따로 맞춰 본 TP 의 지문.
     """
     data = Path(data)
     latest = latest_tp(data)
-    waiting = [row for row in latest.values() if row.get("상태") == WAIT and row.get("원본지문") != skip]
-    if not waiting:
+    if not any(row.get("상태") == WAIT and fp != skip for fp, row in latest.items()):
         return []
     if is_locked(data / TP_RECORD):
         return [f"{TP_RECORD} 가 엑셀에 열려 있어 기다리던 TP 를 다시 맞춰 보지 않았습니다. 닫고 다시 하세요"]
-    reserved = {row.get("PO번호", "") for row in latest.values() if row.get("상태") == APPLYING and row.get("PO번호")}
+    busy = applying_pos(latest)
     try:
-        ledger = read_ledger(data)
+        ledger = [row for row in read_ledger(data) if row.po_no not in busy]   # 넣는 중인 PO 는 후보에서 뺀다
     except Exception as e:
         return [f"{ACCUM_FILE} 를 읽지 못해 기다리던 TP 를 다시 맞춰 보지 않았습니다: {e}"]
-    if reserved:       # 넣는 중인 PO 는 이미 TP 가 정해진 것으로 보고 후보에서 뺀다
-        ledger = [row for row in ledger if row.po_no not in reserved]
+    claims, expired = waiting_claims(data, ledger, now.date(), latest, states=(WAIT, CHECK, EXPIRED))
     lines: list[str] = []
-    by_po: dict[str, list[tuple[TpDoc, Path]]] = {}
-    for rec in waiting:
-        print_ = rec.get("원본지문", "")
-        path = work_names(data, print_)[1]
-        try:
-            doc = load_tp(path)
-        except TpError:
-            continue                                # 추출 JSON 이 없거나 깨졌으면 건너뛴다(새 TP 로 다시 읽으면 된다)
-        if doc.fingerprint != print_:
-            continue
-        if any(row.tp.strip() == doc.q_no for row in ledger):
-            continue                                # 이미 PO누적에 들어간 TP 는 다른 PO 에 맞추지 않는다(tp-apply 가 마무리)
-        if doc.valid_until < now.date():
-            late = match_tp(doc, ledger, now.date(), allow_expired=True)
-            if late.po_no is not None:
-                lines.append(f"기다리던 TP {doc.q_no} 가 PO {late.po_no} 에 맞지만 유효기간({doc.valid_until})이 지나 넣지 않았습니다. "
-                             "넣으려면 「새 TP 왔어」라고 한 뒤 확인하세요")
-            continue
-        found = match_tp(doc, ledger, now.date()).po_no
-        if found is not None:
-            by_po.setdefault(found, []).append((doc, path))
-    for po_no, docs in by_po.items():
+    for doc, po_no, print_ in expired:
+        if latest.get(print_, {}).get("상태") != WAIT or print_ == skip:
+            continue                                # 이미 한 번 알렸다(유효기간 지남)
+        record(data, now, latest[print_].get("원본파일", ""), print_, EXPIRED, "",
+               f"PO {po_no} 에 맞지만 유효기간({doc.valid_until})이 지났습니다")
+        lines.append(f"기다리던 TP {doc.q_no} 가 PO {po_no} 에 맞지만 유효기간({doc.valid_until})이 지나 넣지 않았습니다. "
+                     "넣으려면 「새 TP 왔어」라고 한 뒤 확인하세요")
+    for po_no, docs in claims.items():
+        mine = [(doc, path) for doc, path, state in docs if state == WAIT and doc.fingerprint != skip]
+        if not mine:
+            continue                                # 기다리던 TP 가 없는 PO(확인필요 TP 끼리)는 여기서 다루지 않는다
         if len(docs) > 1:
-            lines.append(f"TP 둘 이상({', '.join(d.q_no for d, _ in docs)})이 PO {po_no} 에 맞아 넣지 않았습니다 — 맞는 TP 하나만 남기세요")
+            lines.append(clash_text([doc.q_no for doc, _, _ in docs], po_no))
             continue
-        doc, path = docs[0]
+        doc, path = mine[0]
         try:
             outcome = apply_tp(data, path, now)
         except Exception as e:

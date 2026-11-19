@@ -179,6 +179,16 @@ def is_similar(customer: str, keyword: str, names: list[str], english: str = "")
     return not any(mine == c or _word_in(c, mine) or _word_in(mine, c) for c in cores)
 
 
+def _nameless_other(customer: str, keyword: str, short: str, names: list[str], english: str) -> bool:
+    """그 약칭 줄들에 영문 상호가 하나도 없을 때: PO 의 영문 상호(english)가 약칭과 같은 회사로 보이지 않고, 고객 이름이 맞은 글자
+    그대로도 아니면 참(검증2 E3 — 영문 상호가 빈 줄을 다른 회사가 빌려 쓰지 않게). english 가 없으면 견줄 수 없어 거짓."""
+    if names or not english or has_hangul(english) or has_hangul(customer) or not keyword.isascii():
+        return False
+    if _core(customer) == _core(keyword):
+        return False                                # 고객 이름 그대로 이은 줄(customer-link)
+    return not _same_company(short, english)
+
+
 def similar_name(path: Path, customer: str, english: str = "") -> Address | None:
     """고객표에서 이 고객에 맞은 줄이 「비슷한 이름」(is_similar)이면 그 약칭의 영문 상호 · 주소(주소가 없으면 빈 칸), 아니면 None."""
     path = Path(path)
@@ -192,8 +202,10 @@ def similar_name(path: Path, customer: str, english: str = "") -> Address | None
     at = {column: header.index(column) if column in header else None for column in ALL_COLUMNS}
     mine = [row for row in rows if _cell(row, at[SHORT_COLUMN]) == short]
     names = [_cell(row, at[NAME_COLUMN]) for row in mine if _cell(row, at[NAME_COLUMN])]
-    if not is_similar(customer, keyword, names, english):
+    if not is_similar(customer, keyword, names, english) and not _nameless_other(customer, keyword, short, names, english):
         return None
+    if not names:
+        return Address(short, "", "", "", "", True, keyword)
     with_line = next((row for row in mine if _cell(row, at[NAME_COLUMN]) and _cell(row, at[LINE1_COLUMN])), None)
     if with_line is None:
         return Address(short, names[0], "", "", "", True, keyword)
@@ -203,7 +215,7 @@ def similar_name(path: Path, customer: str, english: str = "") -> Address | None
 
 def similar_note(customer: str, found: Address) -> str:
     """「비슷한 이름」 알림. 같은 회사면 잇고, 다른 회사면 영어 약칭을 정하게 한다."""
-    return (f"고객 이름 '{customer}' 이 고객표의 글자 '{found.keyword}'(약칭 {found.short} · 영문 상호 {found.name})에 일부만 맞습니다. "
+    return (f"고객 이름 '{customer}' 이 고객표의 글자 '{found.keyword}'(약칭 {found.short} · 영문 상호 {found.name or '없음'})에 일부만 맞습니다. "
             f"다른 회사일 수 있어 그 약칭 · 주소를 쓰지 않았습니다. 같은 회사면 「customer-link {found.short} \"{customer}\"」로 잇고, "
             f"다른 회사면 추출 JSON 의 고객영문약칭 칸에 이 회사의 영어 이름을 적어 다시 실행하세요")
 
@@ -314,10 +326,10 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
     short = best[1] if best else None
     if short is not None:
         names = [text(r, NAME_COLUMN) for r in used if text(r, SHORT_COLUMN) == short and text(r, NAME_COLUMN)]
-        if is_similar(customer, best[0], names, name):
+        if is_similar(customer, best[0], names, name) or _nameless_other(customer, best[0], short, names, name):
             if not (new_short or short_from_english(name)):    # 새 줄을 만들 영어 이름이 없으면 그 줄에도 쓰지 않는다(E2)
                 wb.close()
-                raise SimilarName(f"고객 이름 '{customer}' 이 고객표의 글자 '{best[0]}'(약칭 {short} · 영문 상호 {names[0]})에 일부만 "
+                raise SimilarName(f"고객 이름 '{customer}' 이 고객표의 글자 '{best[0]}'(약칭 {short} · 영문 상호 {names[0] if names else '없음'})에 일부만 "
                                   "맞습니다(비슷한 이름). 다른 회사일 수 있어 고객표에 쓰지 않았습니다. 같은 회사면 "
                                   f"「customer-link {short} \"{customer}\"」로 잇고, 다른 회사면 새 고객으로 영어 이름(고객영문약칭)을 정해 주세요")
             short = None          # 다른 회사로 보이는 짧은 글자 줄은 쓰지 않고, 정해 준 영어 이름으로 새 줄(P10)
@@ -349,6 +361,9 @@ def save_address(path: Path, customer: str, name: str, line1: str, line2: str, n
     if line1:
         if not text(row_no, NAME_COLUMN):           # 이미 적힌 영문 상호는 바꾸지 않는다
             ws.cell(row_no, at[NAME_COLUMN], name or customer)
+    elif name and not text(row_no, NAME_COLUMN):     # 주소가 없어도 영문 상호는 남긴다(다음에 같은 회사인지 가릴 수 있게, E3)
+        ws.cell(row_no, at[NAME_COLUMN], name)
+    if line1:
         ws.cell(row_no, at[LINE1_COLUMN], line1)
         ws.cell(row_no, at[LINE2_COLUMN], line2 or None)
     ws.cell(row_no, at[NOTE_COLUMN], note or None)

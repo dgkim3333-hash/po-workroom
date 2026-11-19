@@ -150,3 +150,83 @@ def test_factory_add_spec_fill_checks_locks_first(work, capsys, monkeypatch):
     from workroom.factory_codes import factory_for
     assert factory_for(load_factory(data / FACTORY_FILE), "VTS-SENS-LEAK").spec == ""
     assert [r.spec for r in read_ledger(data) if r.part == "VTS-SENS-LEAK"] == [""]
+
+
+# ---- 검증2 E3 ----
+def _two_tps_one_waiting(repo, data, capsys):
+    """TP1 은 사양 빈칸으로 기다리는 중, 사양을 손으로 고친 뒤 TP2 가 옴."""
+    from tests.test_tp import put_tp as put
+    add_codes(data / FACTORY_FILE, NO_SPEC, "시험", PO_NOW, data / "백업")
+    assert process_one(repo, put_po(data)[1], PO_NOW).status == "성공"
+    _, js1 = put(data, "tp1.pdf", Q번호="Q000001")
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(js1))
+    assert out.splitlines()[0] == "결과: 아직 쓰지 않음", out
+    put_spec_by_hand(data)
+    _, js2 = put(data, "tp2.pdf", Q번호="Q000002")
+    return js1, js2
+
+
+def test_tp_apply_refuses_when_a_waiting_tp_fits_the_same_po(work, capsys):
+    """E3-2: tp-apply 로 바로 넣어도 기다리던 다른 TP 가 같은 PO 에 맞으면 넣지 않는다(실행 순서와 상관없이 같은 결과)."""
+    repo, data = work
+    js1, js2 = _two_tps_one_waiting(repo, data, capsys)
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(js2))
+    assert out.splitlines()[0] == "결과: 확인필요", out
+    assert "Q000001" in out and "Q000002" in out and "PO-1001" in out and "하나만" in out, out
+    assert {r.tp for r in read_ledger(data)} == {""}
+    code, out = run(capsys, "--repo", str(repo), "tp-pending")      # 기다리던 TP1 도 혼자 들어가지 않는다
+    assert {r.tp for r in read_ledger(data)} == {""}, out
+    (data / "Approved TP" / "tp2.pdf").unlink()                      # 틀린 TP 를 폴더에서 빼면
+    code, out = run(capsys, "--repo", str(repo), "tp-pending")
+    assert "다시 맞춰 넣은 TP: Q000001 → PO PO-1001" in out, out
+    assert {r.tp for r in read_ledger(data)} == {"Q000001"}
+
+
+def test_tp_apply_does_not_take_a_po_another_tp_is_applying(work, capsys):
+    """E3-3: 다른 TP 가 「넣는 중」으로 잡은 PO 를 새 TP 가 가져가지 않는다. 넣는 중 TP 는 마저 넣는다."""
+    from tests.test_tp import put_tp as put
+    from workroom.tp import APPLYING, record
+    repo, data = work
+    add_codes(data / FACTORY_FILE, NO_SPEC, "시험", PO_NOW, data / "백업")
+    assert process_one(repo, put_po(data)[1], PO_NOW).status == "성공"
+    put_spec_by_hand(data)
+    _, js1 = put(data, "tp1.pdf", Q번호="Q000001")
+    record(data, PO_NOW, "tp1.pdf", json.loads(js1.read_text(encoding="utf-8"))["원본지문"], APPLYING, "PO-1001", "시험")
+    _, js2 = put(data, "tp2.pdf", Q번호="Q000002")
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(js2))
+    assert out.splitlines()[0] != "결과: 넣음" and "넣는 중" in out, out
+    assert {r.tp for r in read_ledger(data)} == {""}
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(js1))
+    assert out.splitlines()[0] == "결과: 넣음", out
+    assert {r.tp for r in read_ledger(data)} == {"Q000001"}
+
+
+def test_expired_waiting_tp_is_reported_once_and_stays_listed(work, capsys):
+    """E3-5: 유효기간 지난 기다리던 TP 의 알림은 한 번만. tp-pending 목록에는 계속 나온다."""
+    from workroom.tp import record
+    repo, data = work
+    add_codes(data / FACTORY_FILE, NO_SPEC, "시험", PO_NOW, data / "백업")
+    assert process_one(repo, put_po(data)[1], PO_NOW).status == "성공"
+    _, js = put_tp(data, 유효기간="2026-11-12")
+    record(data, PO_NOW, "tp_Q000001.pdf", json.loads(js.read_text(encoding="utf-8"))["원본지문"], WAIT, "", "시험: 기다림으로")
+    put_spec_by_hand(data)
+    code, out = run(capsys, "--repo", str(repo), "tp-pending")
+    assert "유효기간" in out and "넣지 않았습니다" in out, out
+    code, out = run(capsys, "--repo", str(repo), "tp-pending")
+    assert "넣지 않았습니다" not in out, out
+    assert out.strip().splitlines()[-1] == "대기 1건"
+    code, out = run(capsys, "--repo", str(repo), "factory-add", "NEW-1=F-NEW-1")
+    assert "넣지 않았습니다" not in out, out
+
+
+def test_factory_add_precheck_covers_every_spec_fill_target(work, capsys, monkeypatch):
+    """E3-4: factory-add 사전 검사가 fill_blank_specs 의 대상(표 전체 기준)과 같다 — 손으로 고친 다른 품목의 키인도 본다."""
+    from workroom.factory_codes import factory_for, load_factory
+    repo, data = work
+    stuck(repo, data, capsys)
+    put_spec_by_hand(data)                       # VTS-SENS-LEAK 사양은 손으로 넣음(PO누적 · 키인은 아직 빔)
+    monkeypatch.setattr("workroom.excel_out.is_locked", lambda p: p.name == "키인_PO-1001.xlsx")
+    code, out = run(capsys, "--repo", str(repo), "factory-add", "NEW-1=F-NEW-1")
+    assert code == 1 and "키인_PO-1001.xlsx" in out, out
+    assert factory_for(load_factory(data / FACTORY_FILE), "NEW-1") is None
+    assert [r.spec for r in read_ledger(data) if r.part == "VTS-SENS-LEAK"] == [""]

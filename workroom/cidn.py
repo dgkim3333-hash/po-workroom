@@ -267,7 +267,8 @@ def remember_address(data: Path, ex: Extraction) -> list[str]:
                          and similar_name(table, ex.customer, english_name) is None):
             return found[4] if found else []
         try:     # 주소는 없지만 영어 이름은 기억해 다음 PO 부터 묻지 않게(24.14)
-            saved = save_address(table, ex.customer, "", "", "", "영어 이름만 입력, 주소 확인 필요", short)
+            saved = save_address(table, ex.customer, english_name if not has_hangul(english_name) else "", "", "",
+                                 "영어 이름만 입력, 주소 확인 필요", short)
         except ShortTaken as e:
             return (found[4] if found else []) + [short_taken_note(ex, e)]
         except (NoEnglishShort, SimilarName) as e:
@@ -320,7 +321,7 @@ def resolve_address(data: Path, template: Path, ex: Extraction) -> tuple[str | N
             return _block(name or ex.customer, line1, line2), notes
         return None, notes
 
-    short = short_name(load_customers(table), ex.customer)
+    short = None if similar is not None else short_name(load_customers(table), ex.customer)   # 비슷한 이름이면 PO 의 고객 이름으로 말한다
     written = ex.extra.get("고객주소", "").strip()
     notes.append(f"고객표에 '{short or ex.customer}' 의 주소가 없어 주소 칸에 「{NO_ADDRESS}」를 넣었습니다."
                  + (f" PO 에 적힌 주소: {written}." if written else "")

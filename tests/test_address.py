@@ -84,7 +84,8 @@ def test_save_address_without_an_english_name_never_makes_a_korean_short(tmp_pat
 
 def test_save_address_fills_an_existing_customer_and_widens_an_old_table(tmp_path):
     path = table(tmp_path / CUSTOMER_FILE, [["ACME", "ACME"], ["ACME", "에이씨엠이"]], headers=HEADERS[:2])
-    short = save_address(path, "ACME Cooling", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", "확인 필요")
+    # 영문 상호가 없는 옛 줄은 고객 이름이 글자 그대로일 때만 채운다(검증2 E3 — 짧은 글자만 맞은 다른 회사가 빌려 쓰지 않게)
+    short = save_address(path, "ACME", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", "확인 필요")
     assert short == "ACME"
     assert rows_of(path) == [HEADERS, ["ACME", "ACME", "ACME COOLING CO., LTD", "1, Test-ro,", "Seoul", "확인 필요"],
                              ["ACME", "에이씨엠이", None, None, None, None]]

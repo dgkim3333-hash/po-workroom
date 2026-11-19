@@ -315,6 +315,19 @@ def _factory_add(repo: Path, args, now: datetime) -> int:
     ledger_file = ledger_path(data)
     if ledger_file.exists() and any(touched(row) for row in read_ledger(data)):
         will_change.append(ledger_file)
+    # 넣은 뒤 표 전체로 빈 사양 칸을 채울 곳(tp.fill_blank_specs 와 같은 계산, 검증2 E3)
+    from dataclasses import replace as _replace
+    from workroom.factory_codes import FactoryCode
+    from workroom.tp import spec_fill_targets
+    after = dict(before)
+    for customer, factory, spec in entries:
+        key = item_code(customer)
+        if key not in after:
+            after[key] = FactoryCode(customer, factory, spec)
+        elif spec and not after[key].spec and "".join(after[key].factory.split()).upper() == "".join(factory.split()).upper():
+            after[key] = _replace(after[key], spec=spec)
+    ledger_needs, spec_keyins = spec_fill_targets(data, after)
+    will_change += [path for path in ([ledger_file] if ledger_needs else []) + spec_keyins if path not in will_change]
     locked = [path.name for path in will_change if excel_out.is_locked(path)]
     if locked:
         print("엑셀에 열려 있는 파일이 있어 아무것도 바꾸지 않았습니다: " + ", ".join(locked) + ". 닫고 다시 하세요")
