@@ -1,0 +1,96 @@
+"""보관함 조건 찾기 · 회사 짝 시험. 가짜 ACME · BETA 자료만 쓴다."""
+import json
+from datetime import date, datetime
+
+from workroom import __main__ as cli
+from workroom.mail.find import Criteria, find_in_store, related
+from workroom.mail.parse import KST, Attachment, Mail
+from workroom.mail.settings import add_company, load_mail_settings
+from workroom.mail.store import store_mail
+
+NOW = datetime(2026, 11, 19, 10, 0, tzinfo=KST)
+
+
+def put(tmp_path, n, **kw):
+    base = dict(
+        message_id=f"<m{n}@acme.example>", sent=datetime(2026, 11, 10, 9, 0, tzinfo=KST),
+        sender_name="ACME 담당", sender_addr="buyer@acme.example", to=["me@beta.example"],
+        cc=[], subject=f"문의 {n}", body="본문", attachments=[], conversation=f"c{n}", source="a.eml")
+    base.update(kw)
+    return store_mail(tmp_path, Mail(**base), NOW)[0]
+
+
+def test_find_by_po_in_subject_body_or_attachment_name(tmp_path):
+    a = put(tmp_path, 1, subject="PO ACME-1001 확인")
+    b = put(tmp_path, 2, body="번호 acme-1001 입니다")
+    c = put(tmp_path, 3, attachments=[Attachment("ACME-1001.pdf", b"x", False)])
+    put(tmp_path, 4, subject="다른 건")
+    ids, total = find_in_store(tmp_path, Criteria(po=["ACME-1001"]))
+    assert set(ids) == {a, b, c} and total == 3
+    ids, _ = find_in_store(tmp_path, Criteria(po=["NOPE", "ACME-1001"], words=["확인"]))
+    assert ids == [a]
+
+
+def test_find_by_company_via_settings_domain_and_display_name(tmp_path):
+    add_company(tmp_path, "ACME", "acme.example")
+    a = put(tmp_path, 1, sender_addr="x@Acme.Example", sender_name="홍")
+    b = put(tmp_path, 2, sender_addr="y@other.example", sender_name="ACME 영업")
+    put(tmp_path, 3, sender_addr="z@beta.example", sender_name="BETA")
+    ids, total = find_in_store(tmp_path, Criteria(company=["acme"]))
+    assert set(ids) == {a, b} and total == 2
+    assert load_mail_settings(tmp_path).companies == {"ACME": ["acme.example"]}
+
+
+def test_find_by_sender_name_or_address(tmp_path):
+    a = put(tmp_path, 1, sender_name="Kim Buyer", sender_addr="k@acme.example")
+    b = put(tmp_path, 2, sender_name="Lee", sender_addr="lee@beta.example")
+    assert find_in_store(tmp_path, Criteria(sender=["kim"]))[0] == [a]
+    assert find_in_store(tmp_path, Criteria(sender=["LEE@beta"]))[0] == [b]
+
+
+def test_find_date_range_is_kst_inclusive_end_day(tmp_path):
+    d9 = put(tmp_path, 1, sent=datetime(2026, 11, 9, 23, 59, tzinfo=KST))
+    d10 = put(tmp_path, 2, sent=datetime(2026, 11, 10, 23, 59, tzinfo=KST))
+    d11 = put(tmp_path, 3, sent=datetime(2026, 11, 11, 0, 0, tzinfo=KST))
+    ids, _ = find_in_store(tmp_path, Criteria(since=date(2026, 11, 10), until=date(2026, 11, 10)))
+    assert ids == [d10]
+    ids, _ = find_in_store(tmp_path, Criteria(until=date(2026, 11, 10)))
+    assert set(ids) == {d9, d10} and d11 not in ids
+
+
+def test_find_limit_returns_newest_and_total(tmp_path):
+    for n in range(35):
+        put(tmp_path, n, sent=datetime(2026, 10, 1, 9, 0, tzinfo=KST).replace(day=1 + n % 28, hour=n % 24))
+    ids, total = find_in_store(tmp_path, Criteria())
+    assert total == 35 and len(ids) == 30
+    ids2, _ = find_in_store(tmp_path, Criteria(limit=1))
+    assert ids2 == ids[:1]
+
+
+def test_related_finds_same_conversation_and_po(tmp_path):
+    a = put(tmp_path, 1, conversation="same", sent=datetime(2026, 11, 10, tzinfo=KST))
+    b = put(tmp_path, 2, conversation="same", sent=datetime(2026, 11, 8, tzinfo=KST))
+    c = put(tmp_path, 3, conversation="x", subject="PO ACME-9 건", sent=datetime(2026, 11, 9, tzinfo=KST))
+    put(tmp_path, 4, conversation="y")
+    assert related(tmp_path, [a], ["ACME-9"]) == [c, b]
+    assert related(tmp_path, [a], []) == [b]
+
+
+def test_cli_mail_company(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    assert cli.main(["mail-company", "ACME", "acme.example"]) == 0
+    assert "기억했습니다" in capsys.readouterr().out
+    assert cli.main(["mail-company", "ACME", "@ACME.example"]) == 0
+    assert "이미 있습니다" in capsys.readouterr().out
+
+
+def test_cli_mail_find_output(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    a = put(tmp_path, 1, subject="PO ACME-1001")
+    assert cli.main(["mail-find", "--po", "ACME-1001", "--since", "2026-11-01"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[0] == "결과: 찾음 1통(맞은 것 1통 중 최근 1통)"
+    data = json.loads(lines[1])
+    assert data["메일"] == [a] and data["조건"]["since"] == "2026-11-01"
+    assert cli.main(["mail-find", "--po", "NONE"]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == "결과: 찾은 메일이 없습니다"
