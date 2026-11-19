@@ -212,3 +212,23 @@ def test_malformed_notes_are_skipped(data):
     rows = sheet(p, "오늘 할 일")
     assert [r[4] for r in rows[1:] if r[4]] == ["남는 일"]
     assert sheet(p, "③ 공장 문의")[1:] == [] and sheet(p, "④ 빠진 첨부")[1:] == []
+
+
+def test_deep_json_and_stray_files_ignored(data):
+    folder = mail_root(data) / ISSUES
+    save_issue(data, note("GOOD"), NOW)
+    (folder / "deep.json").write_text("[" * 100000, encoding="utf-8")
+    (folder / "copy.json").write_text((folder / "GOOD.json").read_text(encoding="utf-8"), encoding="utf-8")   # 이름이 다른 사본
+    nodate = note("NODATE")
+    (folder / "NODATE.json").write_text(json.dumps(nodate, ensure_ascii=False), encoding="utf-8")   # 정리일시 없음
+    p = build_today(data, TODAY_D, NOW)
+    assert [r[0] for r in sheet(p, "이슈 목록")[1:]] == ["GOOD"]
+    assert len([r for r in sheet(p, "오늘 할 일")[1:] if r[4] == "승인 여부 묻기"]) == 1
+
+
+def test_wrong_typed_values_and_bad_timestamp(data):
+    bad = note("ODD", **{"다음 할 일": 5, "초안": 3, "follow-up": True})
+    bad["정리일시"] = "어제"
+    (mail_root(data) / ISSUES / "ODD.json").write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+    issues = sheet(build_today(data, TODAY_D, NOW), "이슈 목록")
+    assert issues[1][0] == "ODD" and issues[1][3] == "어제" and not issues[1][4]

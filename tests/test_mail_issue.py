@@ -255,3 +255,15 @@ def test_unicode_digit_date_rejected(tmp_path):
     note = good()
     note["다음 할 일"][0]["언제"] = "２０２６-11-19"  # 전각 숫자
     assert any("언제" in p for p in check_issue(tmp_path, note))
+
+
+def test_find_issue_ignores_stray_files(tmp_path):
+    setup(tmp_path)
+    save_issue(tmp_path, good(), NOW)
+    folder = mail_root(tmp_path) / ISSUES
+    stray = json.loads((folder / "PO4500001234-ACME.json").read_text(encoding="utf-8"))
+    stray["정리일시"] = "2030-01-01T00:00:00+09:00"
+    (folder / "copy.json").write_text(json.dumps(stray, ensure_ascii=False), encoding="utf-8")
+    (folder / "deep.json").write_text("[" * 100000, encoding="utf-8")
+    found = find_issue(tmp_path, ["m1"], [])
+    assert found["_경로"].endswith("PO4500001234-ACME.json")

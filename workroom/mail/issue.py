@@ -238,8 +238,8 @@ def find_issue(data: Path, mail_ids: list[str], po_numbers: list[str]) -> dict |
             note = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError, RecursionError):
             continue
-        if not isinstance(note, dict):
-            continue
+        if not isinstance(note, dict) or note.get("이슈ID") != p.stem or not note.get("정리일시"):
+            continue   # 떠도는 사본 · 임시 메모는 이슈로 세지 않는다
         if not (mids & _strs(note.get("읽은 메일")) or pos & _strs(note.get("PO번호들"))):
             continue
         if best is None or str(note.get("정리일시", "")) > str(best.get("정리일시", "")):

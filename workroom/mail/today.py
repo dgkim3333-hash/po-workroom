@@ -57,9 +57,9 @@ def load_notes(data: Path) -> list[dict]:
         for p in sorted(folder.glob("*.json")):
             try:
                 n = json.loads(p.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 continue
-            if isinstance(n, dict):
+            if isinstance(n, dict) and n.get("이슈ID") == p.stem and n.get("정리일시"):   # 떠도는 사본은 뺀다
                 notes.append(n)
     notes.sort(key=lambda n: _s(n.get("정리일시")))
     return notes
