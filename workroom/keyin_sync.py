@@ -78,8 +78,9 @@ def sync_customers(data: Path, now: datetime, write: bool) -> list[SyncRow]:
             if not write:
                 rows.append(SyncRow(path.name, po_no, current, name, "바꿀 것"))
                 continue
-            if excel_out.is_locked(path):
-                rows.append(SyncRow(path.name, po_no, current, name, "엑셀에 열려 있음"))
+            state = excel_out.lock_state(path)          # 읽기 전용이어도 멈추지 않고 그 파일만 알린다
+            if state:
+                rows.append(SyncRow(path.name, po_no, current, name, state))
                 continue
             ws["B3"].value = name
             backup_copy(path, data / "백업", now)

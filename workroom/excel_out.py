@@ -47,6 +47,13 @@ def is_read_only(path: Path) -> bool:
     return not os.access(path, os.W_OK)
 
 
+def lock_state(path: Path) -> str:
+    """알림만 할 곳에서 쓴다(멈추지 않음): 「읽기 전용」 · 「엑셀에 열려 있음」 · 빈 글자(고칠 수 있음)."""
+    if is_read_only(path):
+        return "읽기 전용"
+    return "엑셀에 열려 있음" if is_locked(path) else ""
+
+
 def is_locked(path: Path) -> bool:
     """다른 프로그램(엑셀 · PDF 뷰어 등)이 파일을 열고 있으면 True. 없는 파일은 False.
 

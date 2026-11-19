@@ -11,7 +11,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 from workroom.config import KEYIN_OUT, TP_IN
-from workroom.excel_out import is_locked
+from workroom.excel_out import is_locked, lock_state
 from workroom.extraction import STATE_READ, STATE_UNREADABLE, STYLES, ExtractionError, _check_ambiguous
 from workroom.factory_codes import FACTORY_FILE, FactoryError, factory_for, load_factory, spec_key
 from workroom.keyin import KeyinError, TpFill, fill_tp
@@ -402,7 +402,8 @@ def apply_tp(data: Path, extraction_path: Path, now: datetime, allow_expired: bo
         return TpOutcome(CHECK, reason=str(e), fingerprint=e.fingerprint)
     except TpError as e:
         return TpOutcome(CHECK, reason=str(e))          # 지문을 믿을 수 없어 기록하지 않는다
-    last = latest_tp(data).get(tp.fingerprint, {})
+    latest = latest_tp(data)
+    last = latest.get(tp.fingerprint, {})
     if last.get("상태") == USED:
         return TpOutcome(SKIPPED, reason="이미 넣은 TP 입니다", q_no=tp.q_no)
     rows = read_ledger(data)
@@ -420,6 +421,11 @@ def apply_tp(data: Path, extraction_path: Path, now: datetime, allow_expired: bo
         if len(holders) > 1:
             return done(CHECK, f"TP {tp.q_no} 가 이미 여러 PO({', '.join(holders)})의 {ACCUM_FILE} TP 칸에 있습니다. 대표에게 알려 주세요")
         resume = holders[0] if holders else ""
+        others = [r.get("원본파일", "") for r in latest.values() if r.get("원본지문") != tp.fingerprint
+                  and r.get("상태") in (USED, APPLYING) and r.get("PO번호") == resume] if resume else []
+        if others:       # 그 PO 에는 다른 TP 파일이 이미 「넣음」이다 = 같은 Q번호로 고쳐 온 TP. 이어 넣기가 아니다
+            return done(CHECK, f"같은 Q번호의 다른 TP({', '.join(others)})가 이미 PO {resume} 에 들어 있습니다({tp.q_no}) — "
+                               "고친 TP 면 키인 파일의 TP 칸을 바꿔야 하니 대표에게 알려 주세요(키인 · PO누적은 그대로 두었습니다)", resume)
     if resume:
         result = TpMatch(resume, f"앞서 PO {resume} 에 넣다 중간에 멈춘 TP 를 마저 넣었습니다({tp.q_no})", USED)
     else:
@@ -507,9 +513,9 @@ def fill_blank_specs(data: Path, now: datetime) -> tuple[list[str], list[str]]:
         except Exception:
             continue                                # 읽을 수 없는 키인 파일은 건드리지 않는다
     targets = ([ledger_path(data)] if ledger_needs else []) + keyins
-    locked = [path.name for path in targets if is_locked(path)]
-    if locked:      # 하나라도 열려 있으면 아무것도 고치지 않는다(PO누적과 키인 파일이 어긋나지 않게)
-        return [], [f"엑셀에 열려 있어 빈 사양 코드를 채우지 못했습니다: {', '.join(locked)}. 닫고 다시 하세요"]
+    locked = [f"{path.name}({state})" for path in targets if (state := lock_state(path))]
+    if locked:      # 하나라도 열려 있거나 읽기 전용이면 아무것도 고치지 않는다(PO누적과 키인 파일이 어긋나지 않게). 알림만
+        return [], [f"고칠 수 없는 파일이 있어 빈 사양 코드를 채우지 못했습니다: {', '.join(locked)}. 닫거나 읽기 전용을 풀고 다시 하세요"]
     if ledger_needs:
         def change(all_rows: list[LedgerRow]) -> list[LedgerRow]:
             for row in all_rows:

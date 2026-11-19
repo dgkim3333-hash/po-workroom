@@ -42,6 +42,9 @@ def _broken(path: Path, why: str) -> RecordFileError:
                            f"멈췄습니다. 대표에게 알려 주세요(백업 폴더에 「{Path(path).stem}_날짜시각」 사본이 있으면 그것으로 되돌릴 수 있습니다)")
 
 
+broken_record = _broken      # 다른 모듈이 칸 내용을 더 볼 때(출하기록 공장서류 칸 등) 같은 글로 멈추게
+
+
 def _parse_record(path: Path, raw: bytes, required: list[str]) -> list[list[str]]:
     """기록 파일 바이트를 줄 목록으로. 0바이트 · 글자 깨짐 · 머리글에 꼭 있어야 할 칸이 없음 · 마지막 줄이 잘림이면 RecordFileError."""
     if not raw:

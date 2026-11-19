@@ -26,13 +26,13 @@ from workroom.customers import (
     CUSTOMER_FILE, CustomerError, NoEnglishShort, ShortTaken, SimilarName, find_address, load_customers, plain_name, save_address, short_from_english,
     short_name, similar_name, similar_note,
 )
-from workroom.excel_out import is_locked
+from workroom.excel_out import ReadOnlyFileError, is_locked
 from workroom.extraction import SHORT_KEY, Extraction, Unreadable, load_extraction
 from workroom.juso import has_hangul, two_lines
 from workroom.markup import item_code, part_key
 from workroom.numbers import EXCEL_DIGITS, exact, significant_digits
 from workroom.po_ledger import ACCUM_FILE, ledger_path, resync_po
-from workroom.records import append_record_csv, read_record_csv, rewrite_record_csv, safe_name, success_by_po
+from workroom.records import append_record_csv, broken_record, read_record_csv, rewrite_record_csv, safe_name, success_by_po
 
 MAX_LINES = 10            # 양식의 품목 줄 수(CI 11줄 · DN 10줄 중 작은 쪽)
 SHIP_FILE = "출하기록.csv"
@@ -272,7 +272,7 @@ def remember_address(data: Path, ex: Extraction) -> list[str]:
             return (found[4] if found else []) + [short_taken_note(ex, e)]
         except (NoEnglishShort, SimilarName) as e:
             return (found[4] if found else []) + [str(e)]
-        except CustomerError as e:
+        except (CustomerError, ReadOnlyFileError) as e:       # 읽기 전용 고객표도 알림만(CI · DN 은 계속)
             return (found[4] if found else []) + [f"고객표에 영어 이름을 저장하지 못했습니다: {e}. 고객표를 닫아 두면 다음에 저장합니다"]
         return (found[4] if found else []) + [f"고객표에 '{ex.customer}' 의 영어 이름 '{saved}' 를 저장했습니다(주소는 아직 없음). "
                                               "고객 CI · DN 을 만들기 전에 고객표에 영문 주소를 넣어 주세요. "
@@ -284,7 +284,7 @@ def remember_address(data: Path, ex: Extraction) -> list[str]:
         return [short_taken_note(ex, e)]
     except (NoEnglishShort, SimilarName) as e:
         return [str(e)]
-    except CustomerError as e:
+    except (CustomerError, ReadOnlyFileError) as e:
         return [f"고객표에 주소를 저장하지 못했습니다: {e}. 고객표를 닫아 두면 다음에 저장합니다"]
     return [f"고객표에 '{saved}' 의 주소를 저장했습니다(출처: {source}). "
             "고객표의 주소를 확인하고, 맞으면 확인 칸을 지우세요"]
@@ -488,13 +488,23 @@ def _unfinished_plan(data: Path, ex: Extraction, shipped: dict[str, Decimal], la
         return None
     if not ledger or any(ledger.get(key) != before.get(key, Decimal(0)) for key in last_qty):
         return None                                      # PO누적이 이미 그 회차를 담고 있다 = 앞 실행은 끝났다
-    return again if {part_key(line.part): line.qty for line in again.lines} == last_qty else None
+    want = {part_key(line.part): line.qty for line in again.lines}
+    if want == last_qty:
+        return again
+    if last_qty.items() <= want.items():                 # 남은 줄이 이번 요청의 일부: 앞 실행이 회차를 기록하다 끊겼을 수 있다
+        raise CidnError(f"PO {ex.po_no} 의 {last}회차가 출하기록에 이번 요청의 일부 품목만 남아 있고 {ACCUM_FILE} 에는 아직 "
+                        f"들어가지 않았습니다(앞 실행이 기록하다 멈췄을 수 있음). 새로 만들면 같은 품목이 두 번 나갑니다. "
+                        f"그 회차가 맞으면 `ledger-sync {ex.po_no}` 로 맞춘 뒤 남은 품목만 다시 말해 주세요. 모르겠으면 대표에게 알려 주세요")
+    return None
 
 
 def _set_aside_orphans(data: Path, now: datetime, paths: list[Path]) -> list[str]:
     """출하기록에 없는 회차 이름의 파일(앞 실행이 엑셀 작업 뒤 기록 전에 꺼져 남은 것)을 백업 폴더로 옮긴다. 옮긴 이름들."""
+    taken = {Path(r.get("파일", "")).stem for r in _ship_rows(data) if r.get("파일")}
     moved = []
     for path in paths:
+        if path.exists() and path.stem in taken:     # 다른 PO(이름이 같게 바뀌는 PO번호)의 출하기록이 가리키는 파일이다
+            raise CidnError(f"같은 이름의 파일이 이미 있습니다: {path.name}(출하기록의 다른 회차 파일). 지우거나 옮긴 뒤 다시 하세요")
         if path.exists():
             if is_locked(path):
                 raise CidnError(f"{path.name} 가 열려 있습니다. 닫고 다시 하세요")
@@ -596,8 +606,17 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
 
 
 def _ship_rows(data: Path) -> list[dict]:
-    """출하기록의 줄들. 없으면 빈 목록, 망가졌으면(0바이트 · 머리글 없음 · 잘림) RecordFileError."""
-    return read_record_csv(Path(data) / SHIP_FILE, SHIP_REQUIRED)
+    """출하기록의 줄들. 없으면 빈 목록, 망가졌으면(0바이트 · 머리글 없음 · 잘림) RecordFileError.
+
+    공장서류 칸의 지문이 64자리가 아니면(마지막 칸이 쓰다 잘림) 그 지문으로 앞 실행을 알아볼 수 없으므로 역시 멈춘다.
+    """
+    path = Path(data) / SHIP_FILE
+    rows = read_record_csv(path, SHIP_REQUIRED)
+    for row in rows:
+        for token in (row.get("공장서류") or "").split():
+            if len(token) != 64 or any(c not in "0123456789abcdef" for c in token):
+                raise broken_record(path, "공장서류 칸의 지문이 잘렸습니다")
+    return rows
 
 
 def _files_of(data: Path, rows: list[dict]) -> list[Path]:
@@ -627,6 +646,23 @@ def has_shipments(data: Path, po_no: str) -> bool:
 def shipment_files(data: Path, po_no: str) -> list[Path]:
     """그 PO 로 만든 CI · DN 파일들(출하기록 기준)."""
     return _files_of(data, [r for r in _ship_rows(data) if r.get("PO번호") == po_no])
+
+
+def _cancel_logged(data: Path, po_no: str, round_no: int) -> bool:
+    """실행기록에서 그 회차를 마지막으로 만든 뒤에 이미 「CIDN취소」 줄이 있는가(취소하다 꺼진 뒤 다시 할 때)."""
+    try:
+        text = (Path(data) / RUN_LOG).read_bytes().decode("utf-8-sig", "replace")
+    except OSError:
+        return False
+    made, cancel = f"CIDN {po_no} {round_no}회차 ", f"CIDN취소 {po_no} {round_no}회차"
+    logged = False
+    for line in text.splitlines():
+        rest = line.split(" ", 2)[2] if line.count(" ") >= 2 else ""
+        if rest.startswith(made):
+            logged = False
+        elif rest.strip() == cancel:
+            logged = True
+    return logged
 
 
 def cancel_last_cidn(repo: Path, po_no: str, now: datetime) -> str:
@@ -673,9 +709,10 @@ def cancel_last_cidn(repo: Path, po_no: str, now: datetime) -> str:
                      "「공장 CI 왔어」로 다시 넣으면 고객 CI · DN(과 PL)을 다시 만듭니다")
     lines.extend(kept)
     try:
-        with open(data / RUN_LOG, "ab") as f:
-            new = f.tell() == 0
-            f.write((BOM if new else b"") + f"{now:%Y-%m-%d %H:%M:%S} CIDN취소 {po_no} {last}회차\r\n".encode("utf-8"))
+        if not _cancel_logged(data, po_no, last):       # 앞 실행이 실행기록까지 쓰고 꺼졌으면 다시 쓰지 않는다
+            with open(data / RUN_LOG, "ab") as f:
+                new = f.tell() == 0
+                f.write((BOM if new else b"") + f"{now:%Y-%m-%d %H:%M:%S} CIDN취소 {po_no} {last}회차\r\n".encode("utf-8"))
     except OSError:
         pass                                         # 실행기록은 덤이다. 못 써도 취소는 마저 한다
     rewrite_record_csv(path, SHIP_COLUMNS, kept_rows)  # 마지막: 이것이 끝나야 「취소함」. 그 전에 꺼지면 다시 하면 이어서 한다

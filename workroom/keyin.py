@@ -80,6 +80,20 @@ def _q_part(label) -> str:
     return str(label or "").split(" · ")[0].strip()
 
 
+def _same_tp(ws, at: dict[str, int], rows: dict[str, list[int]], fill: TpFill) -> bool:
+    """키인에 든 TP(B5 의 Q · 요청일 · 유효기간, 줄마다 TP 단가 · 금액)가 이번에 채울 값과 같은가."""
+    def head(label) -> list[str]:
+        return [part.strip() for part in str(label or "").split(" · ")[:3]]
+    if head(ws["B5"].value) != head(fill.label):
+        return False
+    for key, (unit, amount, _) in fill.lines.items():
+        for i in rows.get(key, []):
+            have = (ws.cell(i, at[TP_UNIT]).value, ws.cell(i, at[TP_AMOUNT]).value)
+            if any(v is None or Decimal(str(v)) != want for v, want in zip(have, (unit, amount))):
+                return False
+    return True
+
+
 def _columns(ws, path: Path) -> dict[str, int]:
     """7행 머리글 이름 → 칸 번호. 옛 순서 파일도 이름으로 찾는다. 꼭 있어야 할 칸이 없으면 KeyinError."""
     found = {str(c.value).strip(): c.column for c in ws[HEADER_ROW] if c.value is not None}
@@ -249,7 +263,8 @@ def fill_tp(path: Path, fill: TpFill, backup_dir: Path, now: datetime, same_ok: 
     """키인 파일의 TP 칸(TP 단가 · TP 금액 · 메모, 머리글 이름으로 찾음)과 TP 행(B5)을 채우고 유로 합계를 쓴다. 고치기 전에 백업한다.
 
     이미 TP 가 들어 있거나 파일에 없는 품목이 있거나 엑셀에 열려 있으면 아무것도 쓰지 않고 KeyinError.
-    same_ok: 같은 Q 번호의 TP 가 이미 들어 있으면(넣다 중간에 꺼진 뒤 다시 할 때) 쓰지 않고 False. 썼으면 True.
+    same_ok: 이번에 채울 TP 가 이미 그대로 들어 있으면(넣다 중간에 꺼진 뒤 다시 할 때) 쓰지 않고 False. 썼으면 True.
+    같은 Q 번호인데 TP 단가 · 금액이나 B5 글(Q · 요청일 · 유효기간)이 다르면 KeyinError(고친 TP 일 수 있다 — 덮지 않는다).
     """
     from workroom import excel_out
     path = Path(path)
@@ -265,7 +280,10 @@ def fill_tp(path: Path, fill: TpFill, backup_dir: Path, now: datetime, same_ok: 
         total_row = next((i for i in range(r, r + 3) if ws.cell(i, 1).value == TOTAL_LABEL), None)
         has_tp = any(ws.cell(i, at[TP_UNIT]).value is not None for ones in rows.values() for i in ones)
         if same_ok and has_tp and _q_part(ws["B5"].value) == _q_part(fill.label):
-            return False
+            if _same_tp(ws, at, rows, fill):
+                return False
+            raise KeyinError(f"{path.name} 에 같은 Q번호({_q_part(fill.label)})의 TP 가 이미 있는데 값이 다릅니다(B5 「{ws['B5'].value}」). "
+                             "고친 TP 면 대표에게 알려 주세요(키인 파일은 그대로 두었습니다)")
         if ws["B5"].value is not None or has_tp:
             raise KeyinError(f"{path.name} 에는 이미 TP 가 들어 있습니다")
         absent = [key for key in fill.lines if key not in rows]

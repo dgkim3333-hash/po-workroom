@@ -539,3 +539,161 @@ def test_broken_keyin_file_gives_plain_error(tmp_path, capsys, raw):
     _, tpjs = put_tp(data)
     code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
     assert "Traceback" not in out and "키인_PO-1001.xlsx 를 열지 못했습니다" in out, out
+
+
+# ==== 고침 H1-2(검토 결과) ====
+def _keyin_rows(data, name="키인_PO-1001.xlsx"):
+    ws = openpyxl.load_workbook(data / "키인파일출력" / name)["키인"]
+    return [[c.value for c in row] for row in ws.iter_rows()]
+
+
+def test_revised_tp_with_same_q_number_is_check_not_used(tmp_path, capsys):
+    """같은 Q번호로 고친 TP(지문이 다름)는 「넣음」이 아니라 확인필요. 키인은 그대로."""
+    import copy
+    from tests.test_tp import TP_LINES
+    repo, data = _tp_base(tmp_path)
+    _, tpjs = put_tp(data)
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+    assert out.splitlines()[0] == "결과: 넣음", out
+    before = _keyin_rows(data)
+    lines = copy.deepcopy(TP_LINES)
+    lines[0]["승인TP"] = "90,000"
+    _, tpjs2 = put_tp(data, name="tp_Q000001_rev.pdf", 품목=lines, 유효기간="2026-12-31")
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs2))
+    assert out.splitlines()[0] == "결과: 확인필요" and "같은 Q번호의 다른 TP" in out and "PO-1001" in out, out
+    assert _keyin_rows(data) == before
+    states = {r["원본파일"]: r["상태"] for r in latest_tp(data).values()}
+    assert states == {"tp_Q000001.pdf": USED, "tp_Q000001_rev.pdf": "확인필요"}
+
+
+def test_resume_with_different_values_in_keyin_is_check(tmp_path):
+    """이어 넣을 때 키인에 같은 Q번호지만 값이 다른 TP 가 있으면 건너뛰지 않고 KeyinError."""
+    from workroom.keyin import KeyinError, TpFill, fill_tp
+    repo, data = _tp_base(tmp_path)
+    keyin = data / "키인파일출력" / "키인_PO-1001.xlsx"
+    from workroom.markup import item_code
+    key = item_code("VTS-CDU-300")
+    fill = TpFill("Q000001 · 요청 2026-11-10 · 유효 2027-12-10", {key: (Decimal("9619"), Decimal("96190"), False)})
+    assert fill_tp(keyin, fill, data / "백업", NOW) is True
+    assert fill_tp(keyin, fill, data / "백업", NOW, same_ok=True) is False           # 같은 값이면 그대로 둔다
+    other = TpFill(fill.label, {key: (Decimal("9000"), Decimal("90000"), False)})
+    with pytest.raises(KeyinError, match="값이 다릅니다"):
+        fill_tp(keyin, other, data / "백업", NOW, same_ok=True)
+
+
+def _read_only(path):
+    import stat
+    os.chmod(path, stat.S_IREAD)
+
+
+def _writable(path):
+    import stat
+    os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="윈도 읽기 전용 속성")
+def test_keyin_sync_goes_on_past_a_read_only_keyin(tmp_path, capsys):
+    from workroom.keyin_sync import sync_customers
+    repo, data = _tp_base(tmp_path)
+    _, js = put_po(data, name="ACME_PO_1003.pdf", content=b"%PDF 1003", PO번호="PO-1003")
+    assert process_one(repo, js, LATER).status == "성공"
+    for name in ("키인_PO-1001.xlsx", "키인_PO-1003.xlsx"):
+        wb = openpyxl.load_workbook(data / "키인파일출력" / name)
+        wb["키인"]["B3"].value = "다른 이름"
+        wb.save(data / "키인파일출력" / name)
+    ro = data / "키인파일출력" / "키인_PO-1001.xlsx"
+    _read_only(ro)
+    try:
+        rows = sync_customers(data, LATER, write=True)
+    finally:
+        _writable(ro)
+    by = {r.file: r.status for r in rows}
+    assert "읽기 전용" in by["키인_PO-1001.xlsx"] and by["키인_PO-1003.xlsx"] == "바꿈", by
+
+
+@pytest.mark.skipif(os.name != "nt", reason="윈도 읽기 전용 속성")
+def test_tp_pending_lists_even_if_ledger_is_read_only(tmp_path, capsys):
+    from workroom.po_ledger import update_ledger
+    repo, data = _tp_base(tmp_path)
+
+    def blank(rows):
+        for row in rows:
+            if row.part == "VTS-MFD-12":
+                row.spec = ""
+        return rows
+    update_ledger(data, NOW, blank)
+    put_tp(data)
+    ledger = data / "PO누적" / "PO누적.xlsx"
+    _read_only(ledger)
+    try:
+        code, out = run(capsys, "--repo", str(repo), "tp-pending")
+    finally:
+        _writable(ledger)
+    assert code == 0 and "읽기 전용" in out and "대기 1건" in out, out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="윈도 읽기 전용 속성")
+def test_remember_address_read_only_customer_table_is_a_note(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from workroom.cidn import remember_address
+    from workroom.customers import CUSTOMER_FILE
+    repo, data = base(tmp_path)
+    monkeypatch.setattr("workroom.cidn._english_address", lambda ex: ("NEWCO LTD", "1 Test-ro", "Seoul", "시험", []))
+    ex = SimpleNamespace(customer="뉴코", extra={"고객영문약칭": "NEWCO"}, po_no="PO-9")
+    table = data / CUSTOMER_FILE
+    _read_only(table)
+    try:
+        notes = remember_address(data, ex)
+    finally:
+        _writable(table)
+    assert any("읽기 전용" in n for n in notes), notes
+
+
+def test_orphan_name_used_by_another_po_record_is_refused(tmp_path, capsys, monkeypatch):
+    """safe_name 이 같은 다른 PO(「PO-1.」 · 「PO-1」)의 출하기록 파일은 옮기지 않고 멈춘다."""
+    from workroom.cidn import _set_aside_orphans
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    target = data / "CIDN출력" / "CIDN_PO-1001_2.xlsx"
+    target.write_bytes(b"other po")
+    append_record_csv(data / SHIP_FILE, ["일시", "PO번호", "회차", "파트넘버", "수량", "파일", "공장서류"],
+                      ["일시", "PO번호", "회차", "파트넘버", "수량"],
+                      [{"일시": "2026-11-16 09:00:00", "PO번호": "PO-1001.", "회차": "2", "파트넘버": "VTS-MFD-12",
+                        "수량": "1", "파일": "CIDN_PO-1001_2.xlsx"}])
+    with pytest.raises(CidnError, match="같은 이름"):
+        _set_aside_orphans(data, LATER, [target])
+    assert target.read_bytes() == b"other po"
+
+
+def test_half_written_multi_item_round_is_not_made_again(tmp_path, capsys, monkeypatch):
+    """두 품목 회차의 앞 줄만 남고 끊긴 뒤 같은 말을 다시 하면 새 회차를 만들지 않고 멈춘다."""
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    append_record_csv(data / SHIP_FILE, ["일시", "PO번호", "회차", "파트넘버", "수량", "파일", "공장서류"],
+                      ["일시", "PO번호", "회차", "파트넘버", "수량"],
+                      [{"일시": "2026-11-16 10:30:00", "PO번호": "PO-1001", "회차": "2", "파트넘버": "VTS-MFD-12",
+                        "수량": "1", "파일": "CIDN_PO-1001_2.xlsx"}])
+    for suffix in (".xlsx", ".pdf"):
+        (data / "CIDN출력" / f"CIDN_PO-1001_2{suffix}").write_bytes(b"x")
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1", "VTS-QD-DN25=2")
+    assert code == 1 and "2회차" in out and "ledger-sync" in out, out
+    assert rounds_of(data, "PO-1001") == ["1", "2"]
+
+
+def test_truncated_factory_tag_is_refused(tmp_path, capsys, monkeypatch):
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    raw = (data / SHIP_FILE).read_bytes()
+    assert raw.endswith(b"\r\n")
+    (data / SHIP_FILE).write_bytes(raw[:-12])                    # 마지막 칸(공장서류 지문)이 잘림
+    with pytest.raises(RecordFileError, match="잘렸"):
+        _ship_rows(data)
+
+
+def test_cancel_again_after_crash_logs_once(tmp_path, capsys, monkeypatch):
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("workroom.cidn.rewrite_record_csv", lambda *a, **k: (_ for _ in ()).throw(Crash("출하기록 직전")))
+        with pytest.raises(Crash):
+            cancel_last_cidn(repo, "PO-1001", LATER)
+    code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")
+    assert code == 0, out
+    log = (data / "실행기록.txt").read_text(encoding="utf-8-sig")
+    assert log.count("CIDN취소 PO-1001 1회차") == 1, log
