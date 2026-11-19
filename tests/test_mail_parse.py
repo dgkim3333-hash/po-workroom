@@ -344,3 +344,58 @@ def test_thread_headers_give_root_conversation(tmp_path):
     assert read_mail_file(_write_eml(tmp_path, r3, "c.eml")).conversation == \
         "ti:" + bytes(range(22)).hex()
     assert thread_root("", "", "") == ""
+
+
+# ---- 최종 고침 A2 ----
+
+def test_msg_embedded_export_retries_then_records_failure(monkeypatch, tmp_path):
+    calls = []
+
+    class Flaky:
+        subject = "고친 메일"
+
+        def exportBytes(self, allowBadEmbed=False):
+            calls.append(allowBadEmbed)
+            if not allowBadEmbed:
+                raise ValueError("bad embed")
+            return b"OK"
+
+    class Broken:
+        subject = "깨진 메일"
+
+        def exportBytes(self, allowBadEmbed=False):
+            raise RuntimeError("못 내보냄")
+
+    def att(inner):
+        class A:
+            longFilename = None
+            shortFilename = None
+            data = inner
+        return A()
+
+    mail = _read_fake(monkeypatch, tmp_path, _FakeMsg(
+        sender="b@acme.example", attachments=[att(Flaky()), att(Broken())]))
+    assert calls == [False, True]
+    assert [(a.name, a.data, a.error) for a in mail.attachments][0] == ("고친 메일.msg", b"OK", "")
+    bad = mail.attachments[1]
+    assert bad.name == "깨진 메일.msg" and bad.data == b"" and "못 내보냄" in bad.error
+
+
+def test_eml_inner_mail_that_cannot_be_written_is_recorded(tmp_path, monkeypatch):
+    from workroom.mail import parse
+    inner = EmailMessage()
+    inner["Subject"] = "안쪽"
+    inner.set_content("x")
+    outer = _basic()
+    outer.add_attachment(inner)
+    p = _write_eml(tmp_path, outer)
+
+    def boom(self, *a, **k):
+        raise RuntimeError("못 씀")
+    monkeypatch.setattr(parse.email.message.Message, "as_bytes", boom)
+    monkeypatch.setattr(parse.email.message.Message, "__bytes__", boom)
+    monkeypatch.setattr(parse.email.message.Message, "__str__", boom)
+    monkeypatch.setattr(parse.email.message.MIMEPart, "__str__", boom)
+    mail = read_mail_file(p)
+    assert [a.name for a in mail.attachments] == ["안쪽.eml"]
+    assert mail.attachments[0].data == b"" and "못 씀" in mail.attachments[0].error

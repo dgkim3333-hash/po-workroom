@@ -209,3 +209,58 @@ def test_body_written_without_newline_translation(tmp_path):
     mail_id, _ = store_mail(tmp_path, make(body="첫 줄\r\n둘째 줄\n셋째"), NOW)
     raw = (mail_root(tmp_path) / STORE / mail_id / "body.txt").read_bytes()
     assert raw == "첫 줄\r\n둘째 줄\n셋째".encode("utf-8")
+
+
+# ---- 최종 고침 A2 ----
+
+def test_attachment_with_read_error_recorded_not_written(tmp_path):
+    mail = make(attachments=[Attachment("깨진 메일.msg", b"", False, error="RuntimeError: 못 내보냄"),
+                             Attachment("ok.pdf", b"1", False)])
+    mail_id, _ = store_mail(tmp_path, mail, NOW)
+    meta = load_meta(tmp_path, mail_id)
+    assert meta["첨부"][0]["저장못함"] == "RuntimeError: 못 내보냄"
+    assert "저장못함" not in meta["첨부"][1]
+    folder = mail_root(tmp_path) / STORE / mail_id / "첨부"
+    assert sorted(p.name for p in folder.iterdir()) == ["ok.pdf"]
+
+
+def test_record_without_readable_meta_is_rewritten(tmp_path):
+    mail = make(attachments=[Attachment("a.pdf", b"1", False)])
+    mail_id, _ = store_mail(tmp_path, mail, NOW)
+    folder = mail_root(tmp_path) / STORE / mail_id
+    (folder / "meta.json").write_bytes(b"{broken")
+    again, new = store_mail(tmp_path, mail, NOW)
+    assert again == mail_id and new is True
+    assert load_meta(tmp_path, mail_id)["제목"] == "PO 1001 문의"
+    import shutil
+    shutil.rmtree(folder)
+    again, new = store_mail(tmp_path, mail, NOW)
+    assert again == mail_id and new is True and (folder / "첨부" / "a.pdf").is_file()
+    with open(mail_root(tmp_path) / RECORD, encoding="utf-8-sig", newline="") as f:
+        assert len(list(csv.DictReader(f))) == 1
+
+
+def test_load_meta_raises_plain_store_error(tmp_path):
+    import pytest
+    from workroom.mail import store as st
+    mail_id, _ = store_mail(tmp_path, make(), NOW)
+    (mail_root(tmp_path) / STORE / mail_id / "meta.json").write_bytes(b"{broken")
+    with pytest.raises(st.StoreError) as e:
+        load_meta(tmp_path, mail_id)
+    assert mail_id in str(e.value)
+    assert isinstance(e.value, ValueError)  # 예전처럼 ValueError 로 잡는 곳도 그대로 동작
+    with pytest.raises(st.StoreError):
+        load_meta(tmp_path, "20260101-0000-deadbeef")
+
+
+def test_windows_name_more_reserved_and_suffix_within_limit(tmp_path):
+    from workroom.mail import store as st
+    names = ["CONIN$.txt", "conout$", "COM0.log", "lpt0"]
+    long = "나" * 120 + ".xlsx"
+    mail = make(attachments=[Attachment(n, b"x", False) for n in names] +
+                [Attachment(long, b"1", False), Attachment(long, b"2", False)])
+    mail_id, _ = store_mail(tmp_path, mail, NOW)
+    saved = [a["저장이름"] for a in load_meta(tmp_path, mail_id)["첨부"]]
+    assert saved[:4] == ["_CONIN$.txt", "_conout$", "_COM0.log", "_lpt0"]
+    assert all(len(s) <= st.NAME_MAX for s in saved)
+    assert saved[4] != saved[5] and saved[5].endswith(" (2).xlsx")

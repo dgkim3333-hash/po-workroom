@@ -24,6 +24,7 @@ class Attachment:
     name: str
     data: bytes
     inline: bool
+    error: str = ""  # 꺼내지 못한 첨부면 그 이유(보관함 meta 에 「저장못함」으로 적힌다)
 
 
 @dataclass
@@ -167,28 +168,31 @@ def _leaf_parts(msg):
     yield msg
 
 
-def _inner_mail(part) -> tuple[str, bytes]:
-    """메일 속 메일 조각을 (파일 이름, .eml 바이트)로."""
+def _inner_mail(part) -> Attachment:
+    """메일 속 메일 조각을 .eml 첨부로. 바이트로 만들지 못하면 이유를 담은 빈 첨부."""
     payload = part.get_payload()
     inner = payload[0] if isinstance(payload, list) and payload else None
     if inner is None:
-        data = part.get_payload(decode=True) or b""
-        return (part.get_filename() or "첨부메일.eml"), data
-    try:
-        data = inner.as_bytes()
-    except Exception:
         try:
-            data = bytes(inner)
-        except Exception:
-            data = str(inner).encode("utf-8", "replace")
+            data = part.get_payload(decode=True) or b""
+        except Exception as e:
+            return Attachment(part.get_filename() or "첨부메일.eml", b"", False,
+                              error=f"{type(e).__name__}: {e}")
+        return Attachment(part.get_filename() or "첨부메일.eml", data, False)
     try:
         subject = str(inner["Subject"] or "").strip()
     except Exception:
         subject = ""
     fname = part.get_filename()
-    if fname and fname.lower().endswith(".eml"):
-        return fname, data
-    return f"{subject or '첨부메일'}.eml", data
+    name = fname if fname and fname.lower().endswith(".eml") else f"{subject or '첨부메일'}.eml"
+    error = ""
+    for make in (lambda: inner.as_bytes(), lambda: bytes(inner),
+                 lambda: str(inner).encode("utf-8", "replace")):
+        try:
+            return Attachment(name, make(), False)
+        except Exception as e:
+            error = error or f"{type(e).__name__}: {e}"
+    return Attachment(name, b"", False, error=error)
 
 
 def _part_text(part) -> str:
@@ -245,8 +249,7 @@ def _read_eml(path: Path) -> Mail:
         if part is msg:
             continue
         if part.get_content_type() == "message/rfc822":
-            name, data = _inner_mail(part)
-            atts.append(Attachment(name=name, data=data, inline=False))
+            atts.append(_inner_mail(part))
             continue
         fname = part.get_filename()
         cid = part.get("Content-ID")
@@ -339,9 +342,19 @@ def _msg_attachment(a) -> Attachment | None:
             and str(getattr(a, "mimetype", "") or "").startswith("image/")
         return Attachment(name=name, data=bytes(data), inline=inline)
     if data is not None and hasattr(data, "exportBytes"):
-        raw = data.exportBytes()
-        subject = str(getattr(data, "subject", "") or "").strip()
-        return Attachment(name=f"{subject or '첨부메일'}.msg", data=bytes(raw), inline=False)
+        try:
+            subject = str(getattr(data, "subject", "") or "").strip()
+        except Exception:
+            subject = ""
+        name = f"{subject or '첨부메일'}.msg"
+        error = ""
+        for bad_ok in (False, True):  # 깨진 첨부 메일은 allowBadEmbed 로 한 번 더
+            try:
+                raw = data.exportBytes(allowBadEmbed=True) if bad_ok else data.exportBytes()
+                return Attachment(name=name, data=bytes(raw), inline=False)
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+        return Attachment(name=name, data=b"", inline=False, error=error)
     return None
 
 

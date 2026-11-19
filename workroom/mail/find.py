@@ -166,23 +166,26 @@ def find_in_store(data: Path, c: Criteria) -> tuple[list[str], int]:
     return [m["메일ID"] for m in hits[:max(c.limit, 0)]], len(hits)
 
 
-def _people(meta: dict) -> set[str]:
-    s = meta.get("보낸사람", {}) or {}
-    addrs = [s.get("주소", "")] + list(meta.get("받는사람", []) or []) + list(meta.get("참조", []) or [])
-    return {str(a).strip().lower() for a in addrs if a and "@" in str(a)}
+def _counterpart_addrs(meta: dict, mine: frozenset[str]) -> set[str]:
+    """상대 주소: 받은 메일은 보낸 사람, 보낸 메일은 받는 사람 · 참조. 내 주소는 뺀다."""
+    addrs = {str(p.get("주소", "") or "").strip().lower() for p in _counterparts(meta)}
+    return {a for a in addrs if "@" in a} - mine
 
 
 def same_conversation(a: dict, b: dict, mine: frozenset[str] = frozenset()) -> bool:
     """같은 대화인가. ① 대화 열쇠가 같다 ② 한쪽의 대화 뿌리가 다른 쪽의 Message-ID 다
-    ③ 앞머리를 뗀 제목이 같고 (내 주소를 뺀) 참가자가 한 명 이상 겹친다."""
+    ③ 앞머리를 뗀 제목이 같고 상대(받은 메일은 보낸 사람, 보낸 메일은 받는 사람 · 참조)가 겹친다.
+    ③ 은 메일설정에 내 주소가 있을 때만 쓴다(없으면 내 주소가 모든 메일에 겹쳐 엉뚱하게 묶인다)."""
     ka, kb = a.get("대화") or "", b.get("대화") or ""
     if ka and ka == kb:
         return True
     ida, idb = norm_id(a.get("message_id")), norm_id(b.get("message_id"))
     if (ida and kb == "id:" + ida) or (idb and ka == "id:" + idb):
         return True
+    if not mine:
+        return False
     sa, sb = normalize_subject(a.get("제목", "")), normalize_subject(b.get("제목", ""))
-    return bool(sa) and sa == sb and bool((_people(a) & _people(b)) - mine)
+    return bool(sa) and sa == sb and bool(_counterpart_addrs(a, mine) & _counterpart_addrs(b, mine))
 
 
 def related(data: Path, mail_ids: list[str], po_numbers: list[str]) -> list[str]:

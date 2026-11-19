@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -22,12 +23,17 @@ META = "meta.json"
 BODY = "body.txt"
 ATTACH = "첨부"
 NAME_MAX = 100  # 첨부 저장 이름 최대 글자 수(확장자 포함)
-_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
-             *(f"lpt{i}" for i in range(1, 10))}
+_RESERVED = {"con", "prn", "aux", "nul", "conin$", "conout$",
+             *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+_ID_RE = re.compile(r"\d{8}-\d{4}-[0-9a-f]{8}")
 
 
 class StoreError(Exception):
     """보관함에 쓸 수 없을 때. 메시지는 그대로 사용자에게 보여 준다."""
+
+
+class MetaError(StoreError, ValueError):
+    """보관함의 메일 정보(meta.json)가 없거나 깨졌을 때. ValueError 로도 잡힌다."""
 
 
 def _sha(text: str) -> str:
@@ -94,7 +100,8 @@ def _unique(folder: Path, name: str, used: set[str]) -> str:
     cand, n = base, 1
     while cand.lower() in used or (folder / cand).exists():
         n += 1
-        cand = f"{stem} ({n}){ext}"
+        tail = f" ({n}){ext}"
+        cand = stem[: max(NAME_MAX - len(tail), 1)].rstrip(" .") + tail
     used.add(cand.lower())
     return cand
 
@@ -148,18 +155,28 @@ def store_mail(data: Path, mail: Mail, now: datetime) -> tuple[str, bool]:
     if is_locked(mail_root(data) / RECORD):
         raise StoreError(_LOCKED_MSG)
     records = _records(data)
-    for row in records:
-        if row.get("지문") == print_:
-            return row["메일ID"], False
     sent = to_kst(mail.sent)
     mail_id = f"{sent:%Y%m%d-%H%M}-{print_[:8]}"
+    recorded = False
+    for row in records:
+        if row.get("지문") != print_:
+            continue
+        known = str(row.get("메일ID") or "")
+        meta = _read_meta(mail_root(data) / STORE / known / META) if _ID_RE.fullmatch(known) else None
+        if meta is not None and meta.get("지문") == print_:
+            return known, False
+        # 기록 줄은 있는데 meta 가 없거나 깨짐: 들어 있지 않은 것으로 보고 폴더를 다시 쓴다
+        recorded = True
+        if _ID_RE.fullmatch(known):
+            mail_id = known
+        break
     folder = mail_root(data) / STORE / mail_id
     meta_path = folder / META
     old = _read_meta(meta_path) if meta_path.is_file() else None
     if old is not None:
         if old.get("지문") != print_:
             raise StoreError(f"메일ID {mail_id} 가 다른 메일과 겹칩니다. 보관함을 확인하세요")
-        if not any(r.get("메일ID") == mail_id for r in records):
+        if not recorded and not any(r.get("메일ID") == mail_id for r in records):
             _safe_append(data, _row_from_meta(old))
         return mail_id, False
     if folder.exists():  # meta 를 쓰기 전에 멈췄거나 meta 가 깨진 찌꺼기: 비우고 다시 쓴다
@@ -172,6 +189,10 @@ def store_mail(data: Path, mail: Mail, now: datetime) -> tuple[str, bool]:
         saved = _unique(att_dir, a.name, used)
         entry = {"이름": a.name, "저장이름": saved, "inline": bool(a.inline),
                  "크기": len(a.data or b"")}
+        if getattr(a, "error", ""):  # 메일을 읽을 때 이미 꺼내지 못한 첨부
+            entry["저장못함"] = a.error
+            atts.append(entry)
+            continue
         try:
             _write_file(att_dir / saved, bytes(a.data or b""))
         except Exception as e:  # 한 첨부의 사정: 기록하고 나머지는 계속
@@ -191,13 +212,17 @@ def store_mail(data: Path, mail: Mail, now: datetime) -> tuple[str, bool]:
         "가져온시각": to_kst(now).isoformat(), "지문": print_,
     }
     _write_json_atomic(meta_path, meta)
-    _safe_append(data, _row_from_meta(meta))
+    if not recorded:
+        _safe_append(data, _row_from_meta(meta))
     return mail_id, True
 
 
 def load_meta(data: Path, mail_id: str) -> dict:
-    path = mail_root(data) / STORE / mail_id / META
-    return json.loads(path.read_text(encoding="utf-8"))
+    """메일 한 통의 meta. 없거나 깨졌으면 MetaError(StoreError 이자 ValueError)."""
+    meta = _read_meta(mail_root(data) / STORE / mail_id / META)
+    if meta is None:
+        raise MetaError(f"메일ID {mail_id} 의 메일 정보(meta.json)가 없거나 깨졌습니다")
+    return meta
 
 
 def all_meta(data: Path) -> list[dict]:

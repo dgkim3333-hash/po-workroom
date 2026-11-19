@@ -175,6 +175,7 @@ def test_match_reads_body_only_if_subject_or_attachment_did_not_answer(tmp_path)
 
 
 def test_related_follows_thread_root_and_same_subject_with_common_person(tmp_path):
+    _set_me(tmp_path, "me@beta.example")  # 제목 규칙은 내 주소를 알 때만 쓴다
     root = put(tmp_path, 1, message_id="<Root@acme.example>", subject="PO 77 납기",
                conversation="po 77 납기|buyer@acme.example,me@beta.example",
                sent=datetime(2026, 11, 1, tzinfo=KST))
@@ -190,3 +191,29 @@ def test_related_follows_thread_root_and_same_subject_with_common_person(tmp_pat
     got = related(tmp_path, [root], [])
     assert got == [later, reply] and stranger not in got
     assert related(tmp_path, [reply], []) == [root]
+
+
+# ---- 최종 고침 A2 ----
+
+def _set_me(tmp_path, *addrs):
+    from workroom.mail import mail_root
+    from workroom.mail.settings import MailSettings, render_settings
+    path = mail_root(tmp_path) / "메일설정.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_settings(MailSettings(my_addresses=list(addrs))), encoding="utf-8")
+
+
+def test_same_subject_from_different_customers_not_related(tmp_path):
+    a = put(tmp_path, 1, subject="RE: Quotation", sender_addr="a@acme.example",
+            to=["me@beta.example"], sent=datetime(2026, 11, 1, tzinfo=KST))
+    b = put(tmp_path, 2, subject="Quotation", sender_addr="b@zeta.example",
+            to=["me@beta.example"], sent=datetime(2026, 11, 2, tzinfo=KST))
+    assert related(tmp_path, [a], []) == []  # 내 주소 설정 없음: 제목 규칙을 쓰지 않음
+    _set_me(tmp_path, "me@beta.example")
+    assert related(tmp_path, [a], []) == [] and related(tmp_path, [b], []) == []
+    c = put(tmp_path, 3, subject="Quotation", sender_addr="other@zeta.example",
+            to=["a@acme.example"], cc=["me@beta.example"], sent=datetime(2026, 11, 3, tzinfo=KST))
+    assert related(tmp_path, [a], []) == []  # 받은 메일끼리는 보낸 사람만 상대로 본다
+    d = put(tmp_path, 4, subject="Quotation", sender_addr="me@beta.example",
+            to=["a@acme.example"], source="Outlook 보낸편지함", sent=datetime(2026, 11, 4, tzinfo=KST))
+    assert related(tmp_path, [a], []) == [d]  # 내가 a 에게 보낸 같은 제목 메일
