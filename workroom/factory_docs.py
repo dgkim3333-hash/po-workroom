@@ -13,7 +13,8 @@ from pathlib import Path
 
 from workroom.backup import backup_copy
 from workroom.cidn import (
-    MAX_LINES, SHIP_FILE, CidnError, CidnResult, _find_extraction, _round, _ship_rows, make_cidn, shipped_so_far, sync_hint,
+    MAX_LINES, SHIP_FILE, CidnError, CidnResult, _find_extraction, _round, _ship_rows, half_round_text, make_cidn, shipped_so_far,
+    sync_hint,
 )
 from workroom.config import CIDN_OUT, FACTORY_IN, data_folder
 from workroom.customer_pl import PL_NAME, PlError, make_pl
@@ -663,6 +664,10 @@ def _made_before(data: Path, journal: list[dict], plan: CustomerShipment, prints
         key = part_key(r.get("파트넘버", ""))
         done[key] = exact(lambda: done.get(key, Decimal(0)) + Decimal(r.get("수량", "0") or "0"))
     want = {part_key(part): qty for part, qty in plan.quantities.items()}
+    last = max((_round(r) for r in _ship_rows(data) if r.get("PO번호") == plan.po_no), default=0)
+    if set(core) <= tags and done != want and round_no == last and set(done.items()) <= set(want.items()):
+        raise CidnError(half_round_text(plan.po_no, round_no).replace("이번 출하 전체를 다시 말해 주세요",
+                                                                     "이 공장 서류를 다시 넣어 주세요"))
     if not set(core) <= tags or done != want:
         raise CidnError(f"이 공장 서류로 앞서 만들다 멈춘 {where} 가 이번 서류와 맞지 않습니다(서류나 수량이 다름). "
                         "다시 만들지 않았습니다. 대표에게 알려 주세요")

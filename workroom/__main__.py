@@ -663,8 +663,14 @@ def _run(args) -> int:
         print(cancel_last_cidn(repo, args.po_no, now))
         return 0
     if args.command == "customer-address":
-        from workroom.customers import CUSTOMER_FILE, find_address
+        from workroom.customers import CUSTOMER_FILE, find_address, similar_name
         data = data_folder(repo)
+        similar = similar_name(data / CUSTOMER_FILE, args.customer)
+        if similar is not None and not similar.line1:    # 주소 없는 「비슷한 이름」 줄도 그냥 「주소 없음」이라 하지 않는다(E3 남은 것)
+            print(f"비슷한 이름: 약칭 {similar.short}" + (f" · 영문 상호 {similar.name}" if similar.name else "")
+                  + f"(주소 없음) — 고객표의 글자 '{similar.keyword}'에 일부만 맞습니다(다른 회사일 수 있음). "
+                  f"같은 회사면 customer-link {similar.short} \"{args.customer}\", 아니면 새 고객(영어 이름을 정해 고객영문약칭 칸에)")
+            return 0
         found = find_address(data / CUSTOMER_FILE, args.customer)
         if found is not None and found.similar:     # 짧은 글자에만 맞은 다른 회사일 수 있다 — 쓰기 전에 사용자에게 확인
             print("비슷한 이름: " + " / ".join(part for part in (found.name, found.line1, found.line2) if part)
@@ -964,8 +970,13 @@ def _run(args) -> int:
         print("PO번호 | 키인 고객 칸 | T&C 고객 이름 | 상태")
         for r in rows:
             print(f"{r.po_no} | {r.keyin_name} | {r.tc_name} | {r.status}")
+        for r in rows:
+            if r.status == "읽기 전용":
+                print(f"{r.file}: 읽기 전용이라 고치지 못했습니다(파일 속성에서 읽기 전용을 끄세요)")
         if any(r.status == "엑셀에 열려 있음" for r in rows):
             print("엑셀에 열린 키인 파일은 고치지 않았습니다. 닫고 다시 하세요")
+        if args.write and any(r.status in ("읽기 전용", "엑셀에 열려 있음") for r in rows):
+            return 1
         return 0
     if args.command == "customers-list":
         from workroom.customers import CUSTOMER_FILE, list_customers

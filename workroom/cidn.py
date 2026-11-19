@@ -493,19 +493,30 @@ def _unfinished_plan(data: Path, ex: Extraction, shipped: dict[str, Decimal], la
     if want == last_qty:
         return again
     if last_qty.items() <= want.items():                 # 남은 줄이 이번 요청의 일부: 앞 실행이 회차를 기록하다 끊겼을 수 있다
-        raise CidnError(f"PO {ex.po_no} 의 {last}회차가 출하기록에 이번 요청의 일부 품목만 남아 있고 {ACCUM_FILE} 에는 아직 "
-                        f"들어가지 않았습니다(앞 실행이 기록하다 멈췄을 수 있음). 새로 만들면 같은 품목이 두 번 나갑니다. "
-                        f"그 회차가 맞으면 `ledger-sync {ex.po_no}` 로 맞춘 뒤 남은 품목만 다시 말해 주세요. 모르겠으면 대표에게 알려 주세요")
+        raise CidnError(half_round_text(ex.po_no, last))
     return None
+
+
+def half_round_text(po_no: str, round_no: int) -> str:
+    """서류는 만들었는데 출하기록에는 그 회차의 일부 품목만 남은 회차(기록하다 꺼짐) 안내. 남은 품목만 다시 내면 서류와 이중이 된다."""
+    return (f"PO {po_no} 의 {round_no}회차는 서류와 기록이 맞지 않습니다(CI · DN 을 만든 뒤 출하기록에 일부 품목만 남고 멈춤). "
+            f"새로 만들지 않았습니다. 「PO {po_no} CI DN 취소해 줘」(cidn-cancel {po_no})로 이 회차를 지운 뒤, "
+            "이번 출하 전체를 다시 말해 주세요")
 
 
 def _set_aside_orphans(data: Path, now: datetime, paths: list[Path]) -> list[str]:
     """출하기록에 없는 회차 이름의 파일(앞 실행이 엑셀 작업 뒤 기록 전에 꺼져 남은 것)을 백업 폴더로 옮긴다. 옮긴 이름들."""
-    taken = {Path(r.get("파일", "")).stem for r in _ship_rows(data) if r.get("파일")}
+    taken: dict[str, dict] = {}
+    for r in _ship_rows(data):
+        if r.get("파일"):
+            taken.setdefault(Path(r["파일"]).stem, r)
     moved = []
     for path in paths:
-        if path.exists() and path.stem in taken:     # 다른 PO(이름이 같게 바뀌는 PO번호)의 출하기록이 가리키는 파일이다
-            raise CidnError(f"같은 이름의 파일이 이미 있습니다: {path.name}(출하기록의 다른 회차 파일). 지우거나 옮긴 뒤 다시 하세요")
+        owner = taken.get(path.stem) if path.exists() else None
+        if owner is not None:     # 다른 PO(이름이 같게 바뀌는 PO번호)의 출하기록이 가리키는 파일이다
+            raise CidnError(f"같은 이름의 파일이 이미 있습니다: {path} — 출하기록의 PO {owner.get('PO번호', '')} "
+                            f"{owner.get('회차', '')}회차 파일({owner.get('파일', '')})입니다. 다른 PO 의 서류이므로 옮기지 않았습니다. "
+                            "PO번호를 확인하고, 이 PO 의 것이 아니면 대표에게 알려 주세요")
         if path.exists():
             if is_locked(path):
                 raise CidnError(f"{path.name} 가 열려 있습니다. 닫고 다시 하세요")

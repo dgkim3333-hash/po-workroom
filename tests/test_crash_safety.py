@@ -674,7 +674,7 @@ def test_half_written_multi_item_round_is_not_made_again(tmp_path, capsys, monke
     for suffix in (".xlsx", ".pdf"):
         (data / "CIDN출력" / f"CIDN_PO-1001_2{suffix}").write_bytes(b"x")
     code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1", "VTS-QD-DN25=2")
-    assert code == 1 and "2회차" in out and "ledger-sync" in out, out
+    assert code == 1 and "2회차" in out and "CI DN 취소해 줘" in out, out     # H1-3: 안내는 취소 뒤 전체 다시
     assert rounds_of(data, "PO-1001") == ["1", "2"]
 
 
@@ -697,3 +697,110 @@ def test_cancel_again_after_crash_logs_once(tmp_path, capsys, monkeypatch):
     assert code == 0, out
     log = (data / "실행기록.txt").read_text(encoding="utf-8-sig")
     assert log.count("CIDN취소 PO-1001 1회차") == 1, log
+
+
+# ==== 고침 H1-3(검토 결과) ====
+def _half_round(data):
+    """2회차(VTS-MFD-12 1 · VTS-QD-DN25 2)의 서류는 다 만들었는데 출하기록에는 앞 줄만 남고 꺼진 상태."""
+    append_record_csv(data / SHIP_FILE, ["일시", "PO번호", "회차", "파트넘버", "수량", "파일", "공장서류"],
+                      ["일시", "PO번호", "회차", "파트넘버", "수량"],
+                      [{"일시": "2026-11-16 10:30:00", "PO번호": "PO-1001", "회차": "2", "파트넘버": "VTS-MFD-12",
+                        "수량": "1", "파일": "CIDN_PO-1001_2.xlsx"}])
+    for suffix in (".xlsx", ".pdf"):
+        (data / "CIDN출력" / f"CIDN_PO-1001_2{suffix}").write_bytes(b"x")
+
+
+def test_half_round_guidance_is_cancel_then_whole_shipment(tmp_path, capsys, monkeypatch):
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    _half_round(data)
+    args = ["cidn", "PO-1001", "--qty", "VTS-MFD-12=1", "VTS-QD-DN25=2"]
+    code, out = run(capsys, "--repo", str(repo), *args)
+    assert code == 1 and "서류와 기록이 맞지 않습니다" in out and "CI DN 취소해 줘" in out and "전체" in out, out
+    assert "남은 품목만" not in out and "ledger-sync" not in out, out
+    code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")      # 안내대로: 반쪽 회차를 지운다
+    assert code == 0 and "2회차" in out, out
+    assert rounds_of(data, "PO-1001") == ["1"]
+    assert not (data / "CIDN출력" / "CIDN_PO-1001_2.xlsx").exists() and not (data / "CIDN출력" / "CIDN_PO-1001_2.pdf").exists()
+    assert_books_agree(data)
+    code, out = run(capsys, "--repo", str(repo), *args)                         # 이번 출하 전체를 다시
+    assert code == 0 and "(2회차)" in out, out
+    assert ship_sums(data)[("PO-1001", "vts-mfd-12")] == Decimal(1) and ship_sums(data)[("PO-1001", "vts-qd-dn25")] == Decimal(2)
+    assert_books_agree(data)
+
+
+def test_factory_half_round_guidance_is_cancel(tmp_path, capsys, monkeypatch):
+    """공장 서류로 만든 회차의 기록이 일부 품목만 남았으면 factory-apply 도 같은 안내(취소 뒤 다시 넣기)."""
+    fake_excel(monkeypatch)
+    repo, data = base(tmp_path)
+    assert process_one(repo, put_po(data)[1], NOW).status == "성공"
+    _, js = put_factory_ci(data, "ci_two.pdf", "DN-0400", [(F1, "5"), (F2, "2")])
+    pdf_print = fingerprint(data / "Factory CIDN" / "ci_two.pdf")
+    append_record_csv(data / SHIP_FILE, ["일시", "PO번호", "회차", "파트넘버", "수량", "파일", "공장서류"],
+                      ["일시", "PO번호", "회차", "파트넘버", "수량"],
+                      [{"일시": "2026-11-16 10:30:00", "PO번호": "PO-1001", "회차": "1", "파트넘버": "VTS-CDU-300",
+                        "수량": "5", "파일": "CIDN_PO-1001.xlsx", "공장서류": pdf_print}])
+    for suffix in (".xlsx", ".pdf"):
+        (data / "CIDN출력" / f"CIDN_PO-1001{suffix}").write_bytes(b"x")
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    assert out.splitlines()[0] == "결과: 확인필요" and "서류와 기록이 맞지 않습니다" in out and "CI DN 취소해 줘" in out, out
+    assert "공장 서류를 다시 넣어" in out, out
+    code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")
+    assert code == 0 and rounds_of(data, "PO-1001") == [], out
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
+    assert out.splitlines()[0] == "결과: 만듦", out
+    assert ship_sums(data) == {("PO-1001", "vts-cdu-300"): Decimal(5), ("PO-1001", "vts-mfd-12"): Decimal(2)}
+    assert_books_agree(data)
+
+
+def test_orphan_name_clash_says_which_po_and_file(tmp_path, capsys, monkeypatch):
+    from workroom.cidn import _set_aside_orphans
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    target = data / "CIDN출력" / "CIDN_PO-1001_2.xlsx"
+    target.write_bytes(b"other po")
+    append_record_csv(data / SHIP_FILE, ["일시", "PO번호", "회차", "파트넘버", "수량", "파일", "공장서류"],
+                      ["일시", "PO번호", "회차", "파트넘버", "수량"],
+                      [{"일시": "2026-11-16 09:00:00", "PO번호": "PO-1001.", "회차": "2", "파트넘버": "VTS-MFD-12",
+                        "수량": "1", "파일": "CIDN_PO-1001_2.xlsx"}])
+    with pytest.raises(CidnError) as e:
+        _set_aside_orphans(data, LATER, [target])
+    assert "PO-1001." in str(e.value) and str(target) in str(e.value) and "2회차" in str(e.value), str(e.value)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="윈도 읽기 전용 속성")
+def test_cli_keyin_customer_write_reports_read_only_and_exits_1(tmp_path, capsys):
+    repo, data = _tp_base(tmp_path)
+    path = data / "키인파일출력" / "키인_PO-1001.xlsx"
+    wb = openpyxl.load_workbook(path)
+    wb["키인"]["B3"].value = "다른 이름"
+    wb.save(path)
+    _read_only(path)
+    try:
+        code, out = run(capsys, "--repo", str(repo), "keyin-customer", "--write")
+    finally:
+        _writable(path)
+    assert code == 1 and "키인_PO-1001.xlsx" in out and "읽기 전용이라 고치지 못했습니다" in out, out
+
+
+def test_tp_apply_skips_po_held_by_another_applying_tp(tmp_path, capsys):
+    """다른 TP 가 「넣는 중」으로 잡은 PO(PO누적에 Q번호는 아직 없음)는 이 TP 의 후보가 아니다."""
+    from workroom.tp import record
+    repo, data = _tp_base(tmp_path)
+    pdf, _ = put_tp(data, name="tp_A.pdf", Q번호="Q000009")
+    record(data, NOW, "tp_A.pdf", fingerprint(pdf), APPLYING, "PO-1001", "넣는 중")
+    assert {r.tp for r in read_ledger(data)} == {""}
+    _, js = put_tp(data, name="tp_B.pdf", Q번호="Q000010")
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(js))
+    assert out.splitlines()[0] != "결과: 넣음" and "넣는 중" in out, out
+    assert {r.tp for r in read_ledger(data)} == {""}
+    assert _keyin_rows(data)[4][1] is None                                   # B5 그대로
+
+
+def test_cli_customer_address_similar_row_without_address(tmp_path, capsys, monkeypatch):
+    import workroom.__main__ as cli
+    from tests.test_customer_similar import table
+    from workroom.customers import CUSTOMER_FILE
+    table(tmp_path / CUSTOMER_FILE, [["ACME", "ACME", "ACME COOLING CO., LTD", None, None, "영어 이름만 입력, 주소 확인 필요"]])
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    code, out = run(capsys, "--repo", str(tmp_path), "customer-address", "ACME Labs Inc.")
+    assert code == 0 and out.startswith("비슷한 이름") and "다른 회사일 수 있음" in out and "customer-link" in out, out
+    assert "새 고객" in out and "주소 없음" in out, out
