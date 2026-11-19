@@ -240,3 +240,18 @@ def test_cli_note_deeply_nested_json(tmp_path, monkeypatch, capsys):
     f.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
     code, out = run(monkeypatch, capsys, tmp_path, "mail-note", str(f))
     assert code == 1 and "저장하지 않음" in out
+
+
+def test_find_issue_skips_deeply_nested_json(tmp_path):
+    setup(tmp_path)
+    folder = mail_root(tmp_path) / ISSUES
+    (folder / "deep.json").write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    save_issue(tmp_path, good(), NOW)
+    assert find_issue(tmp_path, ["m1"], [])["이슈ID"] == "PO4500001234-ACME"
+
+
+def test_unicode_digit_date_rejected(tmp_path):
+    setup(tmp_path)
+    note = good()
+    note["다음 할 일"][0]["언제"] = "２０２６-11-19"  # 전각 숫자
+    assert any("언제" in p for p in check_issue(tmp_path, note))

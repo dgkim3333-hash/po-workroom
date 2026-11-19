@@ -18,7 +18,7 @@ ALL_PO = "이슈 전체"
 PARTNERS = ("고객", "공장", "사내", "기타")
 STATUS_VALUES = ("✔", "?", "-")
 ID_RE = re.compile(r"^[0-9A-Za-z가-힣_-]+$")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
 def _blank(v) -> bool:
@@ -236,7 +236,7 @@ def find_issue(data: Path, mail_ids: list[str], po_numbers: list[str]) -> dict |
     for p in sorted(folder.glob("*.json")):
         try:
             note = json.loads(p.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(note, dict):
             continue
