@@ -1,5 +1,6 @@
 """PO 한 건 처리와 다시처리. 계산 · 쓰기 · 판정은 모두 여기서 한다(Claude 는 추출 JSON 만 쓴다)."""
 import json
+import os
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -7,7 +8,7 @@ from pathlib import Path
 
 from workroom.backup import backup_copy
 from workroom.cidn import english_short, has_shipments, planned_short, remember_address
-from workroom.compute import check, compute, digit_problems, settle_vat
+from workroom.compute import TOO_MANY_DIGITS, check, compute, digit_problems, settle_vat
 from workroom.config import KEYIN_OUT, PO_IN, TC_OUT, ConfigError, Settings, data_folder, load_settings, with_old_copy
 from workroom.customers import CUSTOMER_FILE, CustomerError, load_customers, short_name, short_owner, similar_name, similar_note
 from workroom.factory_codes import FACTORY_FILE, FactoryError, load_factory
@@ -20,16 +21,18 @@ from workroom.juso import has_hangul
 from workroom.markup import MARKUP_FILE, MarkupError, load_categories, load_markup, part_key
 from workroom.numbers import show_money
 from workroom.records import (
-    CANCEL, CHECK, HOLD, RECORD_FILE, SUCCESS, append_record, release_set_aside, context_prints, drop_reading, fingerprint, latest_by_fingerprint,
-    safe_name, success_by_po, success_like_po,
+    CANCEL, CHECK, EXTRACT_FOLDER, HOLD, RECORD_FILE, SHORT_PRINT, SUCCESS, append_record, release_set_aside, context_prints, drop_reading,
+    fingerprint, latest_by_fingerprint, po_key, safe_name, success_by_po, success_like_po,
 )
 from workroom.keyin import KEYIN_NAME, write_keyin
-from workroom.po_ledger import ACCUM_FILE, LedgerError as AccumError, ledger_path, rows_for_po, update_ledger
+from workroom.po_ledger import ACCUM_FILE, LedgerError as AccumError, ledger_path, read_ledger, rows_for_po, update_ledger
 from workroom.tc_block import write_tc_block
 from workroom.tp import TP_RECORD, USED, record as record_tp, reset_used_tps, use_waiting_tp
 
 RUN_LOG = "실행기록.txt"
+WORKING_FOLDER = "처리중"   # 추출 폴더 안. PO 정리가 결과를 쓰기 시작했다는 표시(처리기록에 남긴 뒤 지운다, 검증2 F2)
 SKIPPED = "건너뜀"
+LOCKED_PREFIX = "엑셀에 열려 있어 다음에 다시 합니다:"
 SHIPPED_REFUSAL = ("이 PO 는 이미 출하 서류(CI · DN)가 있습니다. 먼저 「CI DN 취소해 줘」(cidn-cancel)로 회차를 모두 취소한 뒤 "
                    "다시 처리하세요")
 
@@ -65,6 +68,120 @@ def output_paths(data: Path, settings: Settings, po_no: str) -> tuple[Path, Path
 
 def keyin_path(data: Path, po_no: str) -> Path:
     return data / KEYIN_OUT / KEYIN_NAME.format(PO번호=safe_name(po_no))
+
+
+# ---- 중간에 멈춘 PO 정리 이어 하기(검증2 F2) ----
+# 결과(T&C · 키인 · PO누적)를 쓰기 전에 「처리중」 표시를 남기고, 처리기록에 남긴 뒤 지운다. 표시가 남아 있으면 지난 정리가
+# 중간에 꺼진 것이므로, 다음 실행이 그 PO 의 반쯤 만든 결과를 백업 폴더로 옮기고 PO누적 줄을 뺀 뒤 처음부터 다시 만든다.
+def _working_dir(data: Path) -> Path:
+    return Path(data) / EXTRACT_FOLDER / WORKING_FOLDER
+
+
+def _mark_working(data: Path, print_: str, po_no: str, source: str, files: list[Path], now: datetime) -> Path:
+    folder = _working_dir(data)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{print_[:SHORT_PRINT]}.json"
+    body = {"원본지문": print_, "PO번호": po_no, "원본파일": source, "시작": _stamp(now),
+            "파일": [str(Path(f).relative_to(data)) for f in files]}
+    tmp = path.with_name("~" + path.name + ".tmp")
+    tmp.write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def _working_marks(data: Path) -> list[tuple[Path, dict]]:
+    folder = _working_dir(data)
+    if not folder.is_dir():
+        return []
+    marks = []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            body = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            body = None
+        if isinstance(body, dict) and body.get("원본지문") and body.get("PO번호"):
+            marks.append((path, body))
+        else:      # 표시를 쓰다 꺼진 것(임시 파일에 쓰고 바꾸므로 드묾): 아직 아무 결과도 쓰지 않았다
+            path.unlink(missing_ok=True)
+    return marks
+
+
+def _drop_marks(data: Path, print_: str = "", po_no: str = "") -> None:
+    for path, body in _working_marks(data):
+        if (print_ and body["원본지문"] == print_) or (po_no and po_key(body["PO번호"]) == po_key(po_no)):
+            path.unlink(missing_ok=True)
+
+
+def _clean_po_leftovers(data: Path, settings: Settings, po_no: str, print_: str, names: list[str],
+                        now: datetime) -> tuple[list[str], str | None]:
+    """성공 기록 없이 남은 그 PO 의 결과 파일(백업 폴더로 옮김) · PO누적 줄 · 장부 줄 · TP 「넣음」을 치운다.
+
+    (치운 것 목록, 못 치운 까닭). 출하 서류가 있는 PO 는 손대지 않는다. 몇 번 해도 같다.
+    """
+    if has_shipments(data, po_no):
+        return [], SHIPPED_REFUSAL
+    file1, file2, ledger_po, ledger_markup, tc_file = output_paths(data, settings, po_no)
+    files = [data / n for n in names] + [tc_file, keyin_path(data, po_no)] + ([file1, file2] if settings.extras else [])
+    files = list(dict.fromkeys(f for f in files if f.is_file()))
+    accum = ledger_path(data)
+    locked = [p.name for p in files + [accum, ledger_po, ledger_markup, data / TP_RECORD] if is_locked(p)]
+    if locked:
+        return [], f"{LOCKED_PREFIX} {', '.join(locked)}"
+    accum_rows = 0
+    if accum.exists():
+        def drop(rows):
+            nonlocal accum_rows
+            kept = [r for r in rows if r.po_no != po_no]
+            accum_rows = len(rows) - len(kept)
+            return kept
+        try:
+            if any(r.po_no == po_no for r in read_ledger(data)):
+                update_ledger(data, now, drop)
+        except AccumError as e:
+            return [], str(e)
+    ledger_rows = 0
+    if print_:
+        for ledger, sheet in ((ledger_po, settings.ledger_po.sheet), (ledger_markup, settings.ledger_markup.sheet)):
+            try:
+                if ledger.exists():
+                    check_removable(ledger, sheet)
+                    backup_copy(ledger, data / "백업", now)
+                    ledger_rows += remove_ledger_rows(ledger, sheet, print_)
+            except LedgerError as e:
+                return [], str(e)
+    done = []
+    for path in files:
+        backup_copy(path, data / "백업", now)
+        path.unlink()
+        done.append(path.name)
+    if accum_rows:
+        done.append(f"{ACCUM_FILE} {accum_rows}줄")
+    if ledger_rows:
+        done.append(f"장부 {ledger_rows}줄")
+    tp_back = reset_used_tps(data, now, po_no)
+    if tp_back:
+        done.append(f"TP {tp_back}건(「아직 쓰지 않음」으로)")
+    return done, None
+
+
+def _resume_unfinished(data: Path, settings: Settings, print_: str, po_no: str, now: datetime) -> tuple[list[str], str | None]:
+    """이 PDF(또는 같은 PO번호)의 「처리중」 표시가 남아 있으면 반쯤 만든 결과를 치운다. (알림, 못 치운 까닭)."""
+    notes = []
+    for path, body in _working_marks(data):
+        mark_po, mark_print = body["PO번호"], body["원본지문"]
+        if mark_print != print_ and po_key(mark_po) != po_key(po_no):
+            continue
+        if success_like_po(data, mark_po):   # 끝난 정리의 표시만 남았다(처리기록 뒤에 꺼짐). 결과는 그대로 둔다
+            path.unlink(missing_ok=True)
+            continue
+        done, problem = _clean_po_leftovers(data, settings, mark_po, mark_print, list(body.get("파일") or []), now)
+        if problem:
+            return notes, problem
+        path.unlink(missing_ok=True)
+        if done:
+            notes.append(f"지난번 PO {mark_po} 정리가 중간에 멈춰 남은 것을 치우고 처음부터 다시 만들었습니다"
+                         f"({', '.join(done)} — 파일은 백업 폴더에 사본)")
+    return notes, None
 
 
 def _finish(data: Path, now: datetime, outcome: Outcome, source: str, print_: str, customer: str) -> Outcome:
@@ -148,6 +265,7 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
                        ex.source, ex.fingerprint, ex.customer)
     previous = latest_by_fingerprint(data).get(ex.fingerprint)
     if previous and previous.get("상태") == SUCCESS:
+        _drop_marks(data, print_=ex.fingerprint)   # 처리기록을 남긴 뒤 꺼져 남은 표시
         return Outcome(SKIPPED, ex.po_no, ["이미 처리한 PDF 입니다"])
 
     try:
@@ -158,9 +276,16 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
     except (ConfigError, MarkupError, CustomerError, FactoryError) as e:
         return _finish(data, now, Outcome(HOLD, ex.po_no, [str(e)]), ex.source, ex.fingerprint, ex.customer)
 
-    vat = settle_vat(ex, settings.cidn.vat)   # 부가세 하나뿐이고 맞으면 공급가액으로(설계 24.1)
-    ex = vat.ex
-    reasons = check(ex)
+    resumed, problem = _resume_unfinished(data, settings, ex.fingerprint, ex.po_no, now)
+    if problem:
+        return _finish(data, now, Outcome(HOLD if problem.startswith(LOCKED_PREFIX) else CHECK, ex.po_no, [problem]),
+                       ex.source, ex.fingerprint, ex.customer)
+    try:
+        vat = settle_vat(ex, settings.cidn.vat)   # 부가세 하나뿐이고 맞으면 공급가액으로(설계 24.1)
+        ex = vat.ex
+        reasons = check(ex)
+    except ArithmeticError:        # 자리가 너무 많아 정확히 계산할 수 없다(검증2 D6). 반올림하지 않고 멈춘다
+        return _finish(data, now, Outcome(CHECK, ex.po_no, [TOO_MANY_DIGITS]), ex.source, ex.fingerprint, ex.customer)
     if vat.problem:
         reasons.insert(0, vat.problem)
     freight_code = ex.extra.get(FREIGHT_KEY, "")
@@ -174,7 +299,12 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
             reasons.append(f"같은 PO번호 {done} 가 이미 처리됐습니다(원본 {row.get('원본파일')}). "
                            f"다시 만들려면 「PO번호 {done} 다시 처리해 줘」라고 하세요")
             break
-    result = compute(ex, table)
+    if any(TOO_MANY_DIGITS in r for r in reasons):
+        return _finish(data, now, Outcome(CHECK, ex.po_no, reasons), ex.source, ex.fingerprint, ex.customer)
+    try:
+        result = compute(ex, table)
+    except ArithmeticError:
+        return _finish(data, now, Outcome(CHECK, ex.po_no, reasons + [TOO_MANY_DIGITS]), ex.source, ex.fingerprint, ex.customer)
     if result.zero_parts:   # 마크업표에 없는 품목을 0% 로 계산한 서류가 나가지 않게 여기서 멈춘다
         missing = result.zero_parts
         text = (f"마크업표에 없는 품목이 있습니다: {', '.join(missing)} ({len(missing)}개). "
@@ -216,8 +346,12 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
     keyin_file = keyin_path(data, ex.po_no)
     existing = [p.name for p in ((file1, file2, tc_file) if extras else (tc_file,)) + (keyin_file,) if p.exists()]
     if existing:
-        return _finish(data, now, Outcome(CHECK, ex.po_no, [f"같은 이름의 결과 파일이 이미 있습니다: {', '.join(existing)}"]),
+        return _finish(data, now, Outcome(CHECK, ex.po_no, [f"같은 이름의 결과 파일이 이미 있습니다: {', '.join(existing)}. "
+                                                         f"지난 정리가 중간에 멈춰 남은 파일이면 「PO번호 {ex.po_no} 다시 처리해 줘」라고 "
+                                                         "하세요(남은 파일을 백업 폴더로 옮기고 다시 만듭니다)"]),
                        ex.source, ex.fingerprint, ex.customer)
+    if has_shipments(data, ex.po_no):   # 성공 기록 없이 출하 기록만 있는 PO 는 PO누적 줄을 바꾸지 않는다
+        return _finish(data, now, Outcome(CHECK, ex.po_no, [SHIPPED_REFUSAL]), ex.source, ex.fingerprint, ex.customer)
     if extras:
         locked = [p.name for p in (ledger_po, ledger_markup) if is_locked(p)]
         if locked:
@@ -231,13 +365,15 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
 
     written: list[Path] = []
     appended: list[tuple[Path, str]] = []
-    notes: list[str] = [vat.note] if vat.note else []
+    notes: list[str] = resumed + ([vat.note] if vat.note else [])
     if freight_lines:
         amounts = " · ".join(show_money(line.amount) for line in freight_lines)
         notes.append(f"PO 아래쪽에 금액만 적힌 운임 {amounts} 을 품목 {freight_code} 한 줄로 넣었습니다(고른 운임 코드). "
                      "코드가 틀렸으면 「운임 코드 바꿔 줘」라고 한 뒤 「PO번호 다시 처리해 줘」라고 하세요")
     (data / KEYIN_OUT).mkdir(exist_ok=True)
     (data / TC_OUT).mkdir(exist_ok=True)   # 새 폴더 이름이 생기기 전에 만든 데이터 폴더에도 쓸 수 있게
+    _mark_working(data, ex.fingerprint, ex.po_no, ex.source,
+                  [file1, file2, tc_file, keyin_file] if extras else [tc_file, keyin_file], now)
     try:
         if extras:
             write_table(file1, settings.file1.sheet, headers(settings.file1, False), file1_rows(result, settings.file1, now),
@@ -281,8 +417,17 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
             append_ledger(ledger_markup, settings.ledger_markup.sheet, headers(settings.ledger_markup, True),
                           ledger_markup_rows(result, settings.ledger_markup, now), money_headers(settings.ledger_markup))
             appended.append((ledger_markup, settings.ledger_markup.sheet))
-        update_ledger(data, now, lambda old: old + new_rows)   # PO누적은 맨 마지막 쓰기: 앞에서 실패하면 쓰지 않는다
+        stale = 0
+
+        def add(old):   # 성공 기록 없는 같은 PO번호 줄(멈춘 정리가 남긴 것)은 새 줄로 바꾼다 — 같은 품목이 두 벌이 되지 않게
+            nonlocal stale
+            kept = [r for r in old if r.po_no != ex.po_no]
+            stale = len(old) - len(kept)
+            return kept + new_rows
+        update_ledger(data, now, add)   # PO누적은 맨 마지막 쓰기: 앞에서 실패하면 쓰지 않는다
         notes.append(f"{ACCUM_FILE} 에 이 PO 의 품목 {len(new_rows)}줄을 더했습니다")
+        if stale:
+            notes.append(f"{ACCUM_FILE} 에 남아 있던 이 PO 의 옛 줄 {stale}줄은 빼고 넣었습니다(백업: 백업 폴더)")
     except Exception as e:  # 어떤 실패든 반쯤 쓴 것을 되돌린다
         for path in written:
             path.unlink(missing_ok=True)
@@ -298,6 +443,8 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
         if left:
             reasons.append(f"장부 {', '.join(left)} 에 이 PO 줄이 남았을 수 있습니다. 대표에게 알려 주세요")
         status = CHECK if left or isinstance(e, LedgerError) else HOLD
+        if not left:
+            _drop_marks(data, print_=ex.fingerprint)   # 되돌리기를 마쳤다
         return _finish(data, now, Outcome(status, ex.po_no, reasons), ex.source, ex.fingerprint, ex.customer)
 
     if tp_use:   # PO 의 쓰기가 모두 끝난 뒤에만 TP기록에 남긴다(PO 가 실패하면 TP 는 그대로 「아직 쓰지 않음」)
@@ -313,7 +460,47 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
         notes.append(f"고객표에 주소를 저장하지 못했습니다: {e}")
     made = [file1, file2, tc_file, keyin_file, ledger_po, ledger_markup] if extras else [tc_file, keyin_file]
     outcome = Outcome(SUCCESS, ex.po_no, [], result.zero_parts, made, notes)
-    return _finish(data, now, outcome, ex.source, ex.fingerprint, ex.customer)
+    _finish(data, now, outcome, ex.source, ex.fingerprint, ex.customer)
+    if not any(RECORD_FILE in r for r in outcome.reasons):
+        _drop_marks(data, print_=ex.fingerprint)   # 처리기록에 「성공」을 남긴 뒤에만 지운다
+    return outcome
+
+
+def _clean_unfinished_po(data: Path, po_no: str, now: datetime) -> str | None:
+    """성공 기록이 없는데 결과 파일 · PO누적 줄이 남은 PO(정리가 중간에 멈춤)를 치운다. 치울 것이 없으면 None."""
+    try:
+        settings = load_settings(data)
+    except ConfigError as e:
+        return f"{e}. 아무것도 바꾸지 않았습니다"
+    file1, file2, _, _, tc_file = output_paths(data, settings, po_no)
+    files = [q for p in ((file1, file2, tc_file) if settings.extras else (tc_file,)) for q in with_old_copy(p, data)]
+    files = [p for p in files + [keyin_path(data, po_no)] if p.is_file()]
+    marks = [body for _, body in _working_marks(data) if po_key(body["PO번호"]) == po_key(po_no)]
+    try:
+        rows = [r for r in read_ledger(data) if r.po_no == po_no]
+    except AccumError as e:
+        return f"{e}. 아무것도 바꾸지 않았습니다"
+    if not files and not rows and not marks:
+        return None
+    if is_locked(data / RECORD_FILE):
+        return f"{RECORD_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 말해 주세요"
+    done: list[str] = []
+    for body in marks or [{"원본지문": "", "파일": []}]:
+        part, problem = _clean_po_leftovers(data, settings, po_no, body["원본지문"],
+                                            list(body.get("파일") or []) + [str(p.relative_to(data)) for p in files], now)
+        if problem:
+            return f"{problem}. 다 치우지 못했습니다" if done else f"{problem}. 아무것도 바꾸지 않았습니다"
+        done += [d for d in part if d not in done]
+    _drop_marks(data, po_no=po_no)
+    for other in latest_by_fingerprint(data).values():   # 「같은 이름의 결과 파일」 확인필요는 바로 다시 읽히게 취소로
+        if other.get("상태") == CHECK and other.get("PO번호") == po_no:
+            new = {"처리일시": _stamp(now), "원본파일": other.get("원본파일", ""), "원본지문": other.get("원본지문", ""),
+                   "상태": CANCEL, "PO번호": po_no, "고객명": other.get("고객명", ""), "사유": "다시 처리 요청(멈춘 정리 치움)"}
+            new.update(context_prints(data, other.get("고객명", "")))
+            append_record(data, new)
+    _append_text(data / RUN_LOG, f"{_stamp(now)} 다시처리 {po_no} 멈춘 정리 치움 {', '.join(done)}")
+    return (f"PO번호 {po_no} 는 처리된 기록이 없지만 중간에 멈춘 정리가 남긴 것이 있어 치웠습니다({', '.join(done) or '없음'} — "
+            "파일은 백업 폴더에 사본). 이제 PO 정리를 하면 다시 만듭니다")
 
 
 def reprocess(repo: Path, po_no: str, now: datetime) -> str:
@@ -326,6 +513,9 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
         back = release_set_aside(data, po_no, now)   # 따로 둔(po-hold) PO 는 대기목록에 되돌린다
         if back:
             return (f"따로 둔 PO {po_no} 를 대기목록에 되돌렸습니다({', '.join(back)}). 이제 PO 정리를 하면 다시 읽습니다")
+        left = _clean_unfinished_po(data, po_no, now)   # 중간에 멈춘 정리가 남긴 파일 · PO누적 줄(검증2 F2)
+        if left is not None:
+            return left
         return f"PO번호 {po_no} 로 처리된 기록이 없습니다"
     if has_shipments(data, po_no):   # 출하 서류가 있는 PO 는 막는다(설계 23.8). 고객에게 나간 서류를 몰래 지우지 않는다
         return SHIPPED_REFUSAL
@@ -378,6 +568,7 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
         new.update(context_prints(data, old.get("고객명", "")))
         append_record(data, new)
     tp_back = reset_used_tps(data, now, po_no)   # 그 PO 에 넣었던 TP 는 다시 쓸 수 있게 되돌린다
+    _drop_marks(data, po_no=po_no)
     _append_text(data / RUN_LOG, f"{_stamp(now)} 다시처리 {po_no} 장부 {removed}줄 지움")
     done = [f"PO번호 {po_no} 를 다시 처리할 준비를 했습니다. 그 PO 의 결과 파일(T&C 묶음 등)을 지웠습니다"]
     if accum_removed:

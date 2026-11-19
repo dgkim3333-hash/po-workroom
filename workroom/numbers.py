@@ -15,10 +15,13 @@ MONEY_FORMAT = "#,##0.00"
 # 떼어 내도 되는 통화 표시(앞이나 뒤). 긴 것부터 본다
 _CURRENCY = ("US$", "USD", "EUR", "KRW", "$", "€", "₩")
 US, EU = "us", "eu"  # us = 1,234.56 (콤마 천 단위 · 점 소수), eu = 1.234,56 (점 천 단위 · 콤마 소수)
+# 천 단위 묶음이 있으면 첫 묶음은 1~999(0 으로 시작하지 않음). 0,500 · 00.123 같은 모양은 천 단위가 아니라
+# 다른 표기의 소수(0.5)일 수 있어 받지 않는다(검증2 D1: 0,500 을 500 으로 읽으면 금액이 1000배가 된다)
 _PLAIN = {
-    US: re.compile(r"^(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$"),
-    EU: re.compile(r"^(\d{1,3}(\.\d{3})+|\d+)(,\d+)?$"),
+    US: re.compile(r"^([1-9]\d{0,2}(,\d{3})+|\d+)(\.\d+)?$"),
+    EU: re.compile(r"^([1-9]\d{0,2}(\.\d{3})+|\d+)(,\d+)?$"),
 }
+_ZERO_GROUP = {US: re.compile(r"^0+(,\d{3})+(\.\d+)?$"), EU: re.compile(r"^0+(\.\d{3})+(,\d+)?$")}
 
 
 class AmountError(ValueError):
@@ -48,6 +51,10 @@ def parse_amount(text, style: str = US) -> Decimal:
     if not isinstance(text, str):
         raise AmountError(f"금액 '{text}' 가 글자가 아닙니다(원본에 적힌 글자 그대로 적어야 합니다)")
     body = strip_currency(text)
+    if _ZERO_GROUP[style].match(body):
+        mark = "," if style == US else "."
+        raise AmountError(f"금액 '{text}' 는 0 뒤에 '{mark}' 가 있어 천 단위 표시인지 소수점인지 알 수 없습니다. "
+                          "원본 PO 의 숫자 표기를 확인하세요(짐작해서 읽지 않습니다)")
     if not _PLAIN[style].match(body):
         raise AmountError(f"금액 '{text}' 를 정확히 읽을 수 없습니다")
     if style == EU:

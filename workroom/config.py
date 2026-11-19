@@ -158,9 +158,17 @@ def data_folder(repo: Path) -> Path:
     """작업실위치.txt 에 적힌 데이터 폴더."""
     location = Path(repo) / LOCATION_FILE
     try:
-        text = location.read_text(encoding="utf-8-sig").strip()
+        raw = location.read_bytes()
     except FileNotFoundError:
         raise ConfigError("데이터 폴더가 정해지지 않았습니다. 먼저 설치(uv run python -m workroom init)를 하세요") from None
+    try:
+        text = raw.decode("utf-8-sig").strip()
+    except UnicodeDecodeError:   # 메모장에서 「ANSI」로 저장한 파일(검증2 M2)
+        try:
+            text = raw.decode("cp949").strip()
+        except UnicodeDecodeError:
+            raise ConfigError(f"{LOCATION_FILE} 의 글자를 읽지 못했습니다. 메모장에서 열어 「UTF-8」로 저장하거나 "
+                              "설치(init)를 다시 하세요") from None
     if not text:
         raise ConfigError(f"{LOCATION_FILE} 가 비어 있습니다. 설치(init)를 다시 하세요")
     return Path(text)

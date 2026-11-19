@@ -52,3 +52,32 @@ def test_install_script_update_keeps_data_and_skips_first_time_steps():
     assert text.index("「Claude 지침」 칸") > update_end                     # 처음 설치 안내는 업데이트 때 보이지 않는다
     # 자료 폴더는 init 말고는 건드리지 않는다
     assert "Remove-Item -LiteralPath $Data" not in text and "Join-Path $Data" not in text
+
+
+@pytest.mark.skipif(shutil.which("powershell") is None, reason="Windows PowerShell 없음")
+def test_program_print_reads_utf8_output_on_windows_powershell(tmp_path):
+    """업데이트 때 「프로그램: 이전 → 새」 줄: PowerShell 5.1(코드 페이지 949)이 파이썬의 UTF-8 출력을 깨뜨리지 않고 읽는다(검증2 I1)."""
+    import re
+    import sys
+    text = SCRIPT.read_text(encoding="utf-8")
+    function = re.search(r"^function Get-ProgramPrint.*?^}\n", text, re.S | re.M).group(0)
+    folder = tmp_path / "설치 폴더"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(folder / ".venv")], check=True)
+    (folder / "workroom").mkdir()
+    (folder / "workroom" / "__init__.py").write_text("", encoding="utf-8")
+    (folder / "workroom" / "__main__.py").write_text(
+        "import sys\nsys.stdout.reconfigure(encoding='utf-8')\nprint('프로그램 지문: 125368512fbe')\nprint('엑셀: 있음')\n",
+        encoding="utf-8")
+    out = tmp_path / "out.txt"
+    script = tmp_path / "t.ps1"
+    script.write_bytes(("﻿" + function + f"\n$r = Get-ProgramPrint '{folder}'\n"
+                        f"[IO.File]::WriteAllText('{out}', \"[$r]\" + [Console]::OutputEncoding.CodePage, "
+                        "[Text.Encoding]::UTF8)\n").encode("utf-8"))
+    before = subprocess.run(["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding.CodePage"],
+                            capture_output=True, text=True).stdout.strip()
+    result = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    got = out.read_text(encoding="utf-8-sig")
+    assert got.startswith("[125368512fbe]"), got
+    assert got.endswith(before)       # 콘솔 출력 인코딩은 원래대로 되돌린다

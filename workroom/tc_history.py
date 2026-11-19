@@ -31,7 +31,7 @@ NEED = ("Customer Name", "Customer PO Num", "ITEM CODE", "q'ty")
 AMOUNT_HEAD = re.compile(r"^Revenue Base Amt\(\s*([A-Za-z]{3})\s*\)$")   # 묶음마다 PO 의 통화(KRW · USD …)가 들어간다
 ZERO_NOTE = "품목코드 칸이 숫자라 앞자리 0 이 빠졌을 수 있음"
 # 글자 칸의 숫자: 콤마 없이 쓰거나, 콤마를 세 자리마다 쓰고 소수점은 점(1,234.56). 그 밖(1.234,56 · 12,34 · 1e5)은 애매하다
-_PLAIN_NUMBER = re.compile(r"-?(\d+|\d{1,3}(,\d{3})+)(\.\d+)?")
+_PLAIN_NUMBER = re.compile(r"-?(\d+|[1-9]\d{0,2}(,\d{3})+)(\.\d+)?")   # 0,500 은 천 단위가 아님(소수 콤마일 수 있다)
 _NUMBER_LIKE = re.compile(r"-?[\d.,\s]*\d[\d.,\s]*")
 _THOUSANDS_LOOKALIKE = re.compile(r"-?[1-9]\d{0,2}\.\d{3}")   # 1.234 : 천 단위 점(1234)인지 소수(1.234)인지 알 수 없다
 

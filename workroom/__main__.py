@@ -52,7 +52,9 @@
 """
 import argparse
 import json
+import re
 import sys
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -72,12 +74,56 @@ from workroom.factory_docs import FactoryDocError
 from workroom.po_ledger import LedgerError
 from workroom.tp import TpError
 from workroom.tc_block import TcFillError
+from openpyxl.utils.exceptions import InvalidFileException
 
 REPO = Path(__file__).resolve().parent.parent
 
+# argparse 의 영어 오류 문구 → 쉬운 한국어(검증2 M7). 모르는 문구는 원문을 그대로 붙인다
+_ARG_MESSAGES = [
+    (re.compile(r"the following arguments are required: (.+)"), "꼭 적어야 할 값이 빠졌습니다: {0}"),
+    (re.compile(r"unrecognized arguments: (.+)"), "모르는 값이 있습니다: {0}"),
+    (re.compile(r"argument (\S+): invalid choice: '?([^'(]*)'? \(choose from .*\)"), "없는 명령(또는 고를 수 없는 값)입니다: {1}"),
+    (re.compile(r"invalid choice: '?([^'(]*)'? \(choose from .*\)"), "없는 명령(또는 고를 수 없는 값)입니다: {0}"),
+    (re.compile(r"argument (\S+): invalid int value: '?([^']*)'?"), "{0} 에는 숫자를 적어야 합니다: '{1}'"),
+    (re.compile(r"argument (\S+): expected one argument"), "{0} 다음에 값을 하나 적어야 합니다"),
+    (re.compile(r"argument (\S+): expected at least one argument"), "{0} 다음에 값을 하나 이상 적어야 합니다"),
+    (re.compile(r"argument (\S+): not allowed with argument (\S+)"), "{0} 와 {1} 는 함께 쓸 수 없습니다"),
+    (re.compile(r"argument (\S+): ignored explicit argument '?([^']*)'?"), "{0} 에는 값을 붙이지 않습니다: '{1}'"),
+]
+
+
+def _korean_arg_message(message: str) -> str:
+    for pattern, text in _ARG_MESSAGES:
+        found = pattern.search(message)
+        if found:
+            return text.format(*found.groups())
+    return f"명령을 읽지 못했습니다({message})"
+
+
+class _KoreanParser(argparse.ArgumentParser):
+    """명령 줄이 틀렸을 때 영어 대신 쉬운 한국어 한 줄과 그 명령의 사용법을 보인다(코드 2)."""
+
+    def error(self, message):   # noqa: D401
+        usage = self.format_usage().strip()
+        usage = re.sub(r"^usage:\s*", "", usage)
+        self.exit(2, f"명령 오류: {_korean_arg_message(message)}\n사용법: {usage}\n")
+
+
+def _broken_excel_name(error: BaseException) -> str:
+    """잘리거나 망가진 엑셀을 열다 난 오류에서 그 파일 이름을 찾는다(가장 안쪽에서 연 .xlsx)."""
+    name = ""
+    tb = error.__traceback__
+    while tb is not None:
+        for key in ("filename", "file", "path", "xlsx"):
+            value = tb.tb_frame.f_locals.get(key)
+            if isinstance(value, (str, Path)) and str(value).lower().endswith((".xlsx", ".xlsm")):
+                name = Path(value).name
+        tb = tb.tb_next
+    return name
+
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="workroom", description="PO 작업실")
+    parser = _KoreanParser(prog="workroom", description="PO 작업실")
     parser.add_argument("--repo", default=str(REPO), help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init")
@@ -561,9 +607,13 @@ def _run(args) -> int:
         tc_file = output_paths(data, settings, args.po_no)[4]
         if not tc_file.exists() and len(with_old_copy(tc_file, data)) > 1:
             tc_file = with_old_copy(tc_file, data)[1]   # 옛 출력 폴더에 만든 T&C 묶음
-        report = fill_refs(tc_file, settings.tc.sheet, args.eopf, args.osc, args.sales, args.replace)
+        report = fill_refs(tc_file, settings.tc.sheet, args.eopf, args.osc, args.sales, args.replace,
+                           backup_dir=data / "백업", now=now)
         if report.written:
             print(f"{tc_file.name} 에 넣었습니다: " + ", ".join(f"{k}={v}" for k, v in report.written.items()))
+            if report.replaced:
+                print("바꾸기 전 값: " + ", ".join(f"{k}={v}" for k, v in report.replaced.items())
+                      + (f" (바꾸기 전 사본: 백업\\{report.backup.name})" if report.backup else ""))
             _append_text(data / RUN_LOG, f"{_stamp(now)} T&C칸 {args.po_no} " + " ".join(report.written))
         else:
             print(f"{tc_file.name}: 새로 넣은 칸이 없습니다")
@@ -1070,6 +1120,11 @@ def main(argv: list[str] | None = None) -> int:
             ExtractionError,        # 추출 파일 오류
             BookLedgerError) as e:  # 장부(파일 1 · 2 쪽) 오류
         print(str(e))
+        return 1
+    except (zipfile.BadZipFile, InvalidFileException) as e:   # 잘리거나 망가진 엑셀(키인 · T&C 등, 검증2 M13)
+        name = _broken_excel_name(e)
+        print(f"{'엑셀 파일 ' + name + ' 를' if name else '엑셀 파일을'} 열지 못했습니다(파일이 잘렸거나 망가졌습니다). 백업 폴더의 사본으로 "
+              "바꾸거나 대표에게 알려 주세요. 이 명령은 아무것도 바꾸지 않고 멈췄습니다")
         return 1
 
 

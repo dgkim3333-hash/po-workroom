@@ -27,6 +27,7 @@ class Result:
     conflicts: list[str] = field(default_factory=list)   # 같은 품목이 마크업표에 다른 율로 여러 줄(사람에게 보일 글)
 
 
+TOO_MANY_DIGITS = "숫자 자리가 너무 많아(유효 60자리 넘음) 정확히 계산할 수 없습니다. PO 를 다시 읽거나 원본을 확인하세요"
 VAT_NAME = re.compile(r"부가\s*(가치)?\s*세|^\s*v\s*\.?\s*a\s*\.?\s*t(?![a-z])", re.IGNORECASE)
 
 
@@ -73,9 +74,17 @@ def check(ex: Extraction) -> list[str]:
     """검산 사유 목록. 빈 목록이면 통과. 사유에는 이 PO 를 만들지 않는 까닭을 쉬운 말로 적는다."""
     reasons = []
     for line in ex.lines:
-        if exact(lambda: line.qty * line.price) != line.amount:
+        try:
+            product = exact(lambda: line.qty * line.price)
+        except ArithmeticError:   # 유효 60자리를 넘어 정확히 계산할 수 없다(검증2 D6). 반올림하지 않고 멈춘다
+            reasons.append(f"{line.no}번째 품목({line.part}): {TOO_MANY_DIGITS}")
+            continue
+        if product != line.amount:
             reasons.append(f"{line.no}번째 품목({line.part}): 수량 × 단가가 금액과 다릅니다. PO 를 다시 읽거나 원본을 확인하세요")
-    item_sum = exact(lambda: sum((line.amount for line in ex.lines), Decimal(0)))
+    try:
+        item_sum = exact(lambda: sum((line.amount for line in ex.lines), Decimal(0)))
+    except ArithmeticError:
+        return reasons + [f"품목 금액 합: {TOO_MANY_DIGITS}"]
     if item_sum != ex.total:
         reasons.append("품목 금액 합과 PO 합계가 다릅니다. 빠진 품목이 있거나 PO 에 다른 금액이 있을 수 있습니다")
     if ex.others:

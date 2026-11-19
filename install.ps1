@@ -22,12 +22,18 @@ function Get-ProgramPrint($folder) {
     $python = Join-Path $folder '.venv\Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $python) -or -not (Test-Path -LiteralPath (Join-Path $folder 'workroom'))) { return '' }
     $ErrorActionPreference = 'Continue'   # 안내 글(stderr)이 오류로 바뀌어 중간에 끊기지 않게
+    # Windows PowerShell 5.1 은 프로그램 출력을 콘솔 코드 페이지(949)로 읽어 파이썬의 UTF-8 한글이 깨진다(검증2 I1). 잠깐 UTF-8 로 읽고 되돌린다
+    $oldEncoding = $null
+    try { $oldEncoding = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
     Push-Location -LiteralPath $folder
     try {
         $line = & $python -m workroom about 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -like '프로그램 지문:*' } | Select-Object -First 1
         if ($line) { return ($line -replace '^프로그램 지문:\s*', '') }
         return ''
-    } catch { return '' } finally { Pop-Location }
+    } catch { return '' } finally {
+        Pop-Location
+        if ($oldEncoding) { try { [Console]::OutputEncoding = $oldEncoding } catch { } }
+    }
 }
 
 # 0. 처음 설치인지 업데이트인지: 프로그램 폴더에 작업실위치.txt 가 있으면 업데이트

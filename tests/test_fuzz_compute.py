@@ -1,6 +1,6 @@
 """퍼징(속성 시험): 검산 · 마크업 차감 · 부가세. 모든 값이 분수(Fraction)로 계산한 정답과 똑같아야 한다."""
 import random
-from decimal import Decimal, Inexact
+from decimal import Decimal
 from fractions import Fraction
 
 import pytest
@@ -123,13 +123,10 @@ def test_too_many_digits_is_refused_loudly(ndigits, nlines):
     assert digit_problems(result)
 
 
-@pytest.mark.xfail(strict=True, raises=Inexact,
-                   reason="BUG: 유효 60자리를 넘는 곱(수량 × 단가)은 check() 가 decimal.Inexact 로 터진다. "
-                          "process.process_one 이 잡지 않아 확인필요 대신 오류 화면(추정: 실제 PO 에선 거의 없음)")
 @settings(max_examples=50, deadline=None, derandomize=True)
 @given(st.integers(min_value=31, max_value=40))
 def test_huge_amount_check_returns_reason_instead_of_raising(ndigits):
     big = Decimal("7" * ndigits)
     ex = _ex([("ACME-1", big, big)])
-    reasons = check(ex)       # 지금은 Inexact 예외
-    assert isinstance(reasons, list)
+    reasons = check(ex)
+    assert isinstance(reasons, list) and any("60자리" in r for r in reasons)

@@ -230,8 +230,6 @@ _LEADING_ZERO_GROUP = st.builds(lambda z, rest: z + "".join("," + g for g in res
                                 st.lists(st.from_regex(r"\A[0-9]{3}\Z"), min_size=1, max_size=2))
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: US 표기에서 '0,500' 을 500 으로 읽는다(EU 소수 콤마 0.5 일 수 있음). "
-                                       "numbers.py:19 의 천 단위 정규식이 첫 묶음 0 을 허용")
 @FUZZ
 @given(_LEADING_ZERO_GROUP)
 def test_leading_zero_thousands_group_refused_us(text):
@@ -239,7 +237,6 @@ def test_leading_zero_thousands_group_refused_us(text):
         parse_amount(text, US)
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: EU 표기에서 '0.500' 을 500 으로 읽는다(numbers.py:20)")
 @FUZZ
 @given(_LEADING_ZERO_GROUP.map(lambda t: t.replace(",", ".")))
 def test_leading_zero_thousands_group_refused_eu(text):
@@ -247,18 +244,14 @@ def test_leading_zero_thousands_group_refused_eu(text):
         parse_amount(text, EU)
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: tc_history._number 가 '0,500' 을 500 으로 읽는다(tc_history.py:34)")
 @FUZZ
 @given(_LEADING_ZERO_GROUP)
 def test_tc_history_leading_zero_group_not_number(text):
     assert not isinstance(_number(text), Decimal)
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: 숫자표기를 1,234.56 으로 잘못 적은 EU PO(0,500 · 0,250 …)를 "
-                                       "_check_ambiguous 가 막지 못해 모든 값이 1000배로 통과")
 def test_extraction_misdeclared_style_with_leading_zero_comma(tmp_path):
     lines = [{"파트넘버": "ACME-1", "품명": "x", "수량": "1", "단가": "0,500", "금액": "0,500"}]
     path = _write(tmp_path, _base(lines, "0,500", "1,234.56"))
-    with pytest.raises(ExtractionError):
-        ex = load_extraction(path)
-        assert ex.total == Decimal("500")   # 지금은 이렇게 통과(0.5 가 500)
+    with pytest.raises(ExtractionError, match="천 단위 표시인지 소수점인지"):   # 0.5 를 500 으로 읽지 않고 멈춘다
+        load_extraction(path)

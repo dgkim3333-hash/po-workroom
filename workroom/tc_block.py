@@ -6,15 +6,18 @@ K · L · N · TOTAL 은 T&C 이력처럼 수식으로 쓴다. 다만 3% 를 숫
 표시 서식은 프로그램이 계산한 정확한 값의 소수 자리를 전부 보이게 정한다(반올림해 보이지 않게).
 eOPF · OSC · SALES 는 PO 에 없으므로 비워 둔다.
 """
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
 import openpyxl
+from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from workroom.backup import backup_copy
 from workroom.compute import Result
 from workroom.excel_out import _save, is_locked
 from workroom.extraction import SITE_KEY
@@ -42,11 +45,16 @@ class TcFillError(Exception):
 class FillReport:
     written: dict[str, str] = field(default_factory=dict)   # 이번에 적은 칸
     kept: dict[str, str] = field(default_factory=dict)      # 이미 다른 값이 있어 바꾸지 않은 칸(지금 값)
+    replaced: dict[str, str] = field(default_factory=dict)  # --replace 로 바꾼 칸(바꾸기 전 값)
+    backup: Path | None = None                              # 바꾸기 전 사본
 
 
 def fill_refs(path: Path, sheet: str, eopf: str | None = None, osc: str | None = None, sales: str | None = None,
-              replace: bool = False) -> FillReport:
-    """T&C 묶음 파일의 eOPF · OSC · SALES 칸을 채운다. 이미 다른 값이 있으면 replace 일 때만 바꾼다."""
+              replace: bool = False, backup_dir: Path | None = None, now: datetime | None = None) -> FillReport:
+    """T&C 묶음 파일의 eOPF · OSC · SALES 칸을 채운다. 이미 다른 값이 있으면 replace 일 때만 바꾼다.
+
+    이미 있던 값을 바꿀 때는 backup_dir 에 바꾸기 전 사본을 남긴다(report.backup).
+    """
     path = Path(path)
     given = {name: str(value).strip() for name, value in (("eOPF", eopf), ("OSC", osc), ("SALES", sales))
              if value is not None and str(value).strip()}
@@ -56,7 +64,11 @@ def fill_refs(path: Path, sheet: str, eopf: str | None = None, osc: str | None =
         raise TcFillError(f"T&C 묶음 파일이 없습니다: {path.name}. 먼저 PO 정리를 하세요")
     if is_locked(path):
         raise TcFillError(f"{path.name} 가 엑셀에 열려 있습니다. 닫고 다시 하세요")
-    wb = openpyxl.load_workbook(path)
+    try:
+        wb = openpyxl.load_workbook(path)
+    except (zipfile.BadZipFile, InvalidFileException, KeyError, OSError, ValueError):
+        raise TcFillError(f"{path.name} 를 열지 못했습니다(파일이 잘렸거나 망가졌습니다). 백업 폴더의 사본으로 바꾸거나 "
+                          "PO 를 다시 처리하세요. 아무것도 바꾸지 않았습니다") from None
     try:
         if sheet not in wb.sheetnames:
             raise TcFillError(f"{path.name} 에 '{sheet}' 시트가 없습니다")
@@ -70,10 +82,14 @@ def fill_refs(path: Path, sheet: str, eopf: str | None = None, osc: str | None =
             if now_value and not replace:
                 report.kept[name] = now_value
                 continue
+            if now_value:
+                report.replaced[name] = now_value
             cell.value = value
             cell.number_format = "@"            # 번호처럼 보여도 글자로 둔다(앞자리 0 보존)
             report.written[name] = value
         if report.written:
+            if report.replaced and backup_dir is not None:   # 있던 값을 덮어쓰기 전 사본(검증2 V1)
+                report.backup = backup_copy(path, backup_dir, now or datetime.now().replace(microsecond=0))
             _save(wb, path)
         return report
     finally:
