@@ -371,3 +371,29 @@ def test_cli_show_attachment_not_saved_is_unreadable_not_crash(tmp_path, capsys,
     assert cli.main(["mail-show", mid]) == 0
     out = capsys.readouterr().out
     assert "- TP.pdf · 읽지 못함: PermissionError 잠김" in out and "FileNotFoundError" not in out
+
+
+# ---- 검증2 고침 F: 다른 상대에게 보낸 내 메일은 답이 아님 · 내 주소 안내 문구(4-persona M15) ----
+
+def _to(m, *addrs):
+    m["받는사람"] = list(addrs)
+    return m
+
+
+def test_my_mail_to_another_party_is_not_a_reply():
+    cust = meta("m1", "2026-11-16T09:00:00+09:00", "b@beta.example")
+    to_factory = _to(meta("m2", "2026-11-17T09:00:00+09:00", "me@acme.example"), "john@factory.example")
+    w = waiting([cust, to_factory], settings(), date(2026, 11, 18))
+    assert w["우리차례"] is True
+    # 고객에게(참조로라도) 보냈으면 답
+    to_both = _to(meta("m3", "2026-11-17T10:00:00+09:00", "me@acme.example"), "john@factory.example")
+    to_both["참조"] = ["Lee@Beta.example"]
+    assert waiting([cust, to_factory, to_both], settings(), date(2026, 11, 18))["우리차례"] is False
+    # 받는 사람을 모르는 내 메일은 예전처럼 답으로 본다
+    unknown = meta("m4", "2026-11-17T11:00:00+09:00", "me@acme.example")
+    assert waiting([cust, unknown], settings(), date(2026, 11, 18))["우리차례"] is False
+
+
+def test_no_my_address_message_points_to_saying_it():
+    w = waiting([meta("m1", "2026-11-20T09:00:00+09:00", "b@beta.example")], MailSettings(), date(2026, 11, 20))
+    assert w["우리차례"] == "내 주소 설정 없음(「내 메일 주소는 ○○ 야」라고 알려 주세요)"

@@ -260,3 +260,46 @@ def test_cli_folder_warning_classified_by_tag_not_word(tmp_path, capsys, monkeyp
     assert cli.main(["mail-find", "--po", "X", "--outlook"]) == 0
     data = json.loads(capsys.readouterr().out.splitlines()[1])
     assert data["건너뜀"] == 1 and data["폴더경고"] == ["Outlook 받은편지함/보관: 폴더를 읽지 못함"]
+
+
+# ---- 검증2 고침 F: 고객표 약칭 · 영문 상호로 회사 찾기(설계 M5 ④) ----
+
+def _customers(tmp_path, rows):
+    import openpyxl
+    from workroom.customers import ALL_COLUMNS, CUSTOMER_FILE
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(ALL_COLUMNS)
+    for r in rows:
+        ws.append(r)
+    wb.save(tmp_path / CUSTOMER_FILE)
+
+
+def test_company_short_name_finds_mail_by_english_name_words(tmp_path):
+    _customers(tmp_path, [["AC", "Acme Cooling", "Acme Cooling Co., Ltd.", "1, Test-ro,", "Seoul", None]])
+    a = put(tmp_path, 1, sender_addr="sales@acmecooling.example", sender_name="Acme Cooling Sales")
+    b = put(tmp_path, 2, sender_addr="sales@acmecooling.example", sender_name="Sales Team")   # 도메인만
+    c = put(tmp_path, 3, sender_addr="kim@mail.example", sender_name="Acme Cooling Kim")      # 표시 이름만
+    put(tmp_path, 4, sender_addr="x@coolingworld.example", sender_name="Cooling World")     # 다른 회사
+    put(tmp_path, 5, sender_addr="x@acmeco.example", sender_name="Acme")                    # 낱말 하나만
+    put(tmp_path, 6, sender_addr="x@co.example", sender_name="Ltd Co")                      # 꼬리 낱말만
+    ids, total = find_in_store(tmp_path, Criteria(company=["AC"]))
+    assert set(ids) == {a, b, c} and total == 3
+    ids, _ = find_in_store(tmp_path, Criteria(company=["acme cooling"]))
+    assert set(ids) == {a, b, c}
+
+
+def test_company_english_first_word_equal_to_domain_token(tmp_path):
+    _customers(tmp_path, [["GNC", "Ganada", "GANADA COOLING CO., LTD", "1, Test-ro,", "Seoul", None]])
+    a = put(tmp_path, 1, sender_addr="kim@ganada.example", sender_name="김")
+    put(tmp_path, 2, sender_addr="kim@ganadakorea.example", sender_name="박")   # 첫 낱말로 시작만 하는 다른 도메인
+    ids, total = find_in_store(tmp_path, Criteria(company=["GNC"]))
+    assert ids == [a] and total == 1
+    ids, _ = find_in_store(tmp_path, Criteria(company=["ganada cooling"]))
+    assert ids == [a]
+
+
+def test_short_query_without_customer_row_still_needs_settings(tmp_path):
+    _customers(tmp_path, [["AC", "Acme Cooling", "Acme Cooling Co., Ltd.", "1, Test-ro,", "Seoul", None]])
+    put(tmp_path, 1, sender_addr="x@ab.example", sender_name="AB Lab")
+    assert find_in_store(tmp_path, Criteria(company=["AB"])) == ([], 0)

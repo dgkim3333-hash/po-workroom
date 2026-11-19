@@ -34,7 +34,7 @@
   site-wait               회사 사이트에서 품목 하나를 조회한 뒤 10~15초 무작위로 쉬기
   mail-take               메일입력 폴더의 .eml · .msg 를 보관함에 가져오고 원본은 가져온메일 폴더로 옮김. 첫 줄 「결과: 가져옴 n통(새 a · 이미 있던 b)」 + JSON 한 줄(메일 · 관련 · 읽지못함 · 못옮김)
   mail-find [--po 번호 ...] [--word 낱말 ...] [--from 이름·주소 ...] [--company 회사 ...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 30] [--outlook]
-                          보관함(--outlook 이면 클래식 Outlook 읽기만)에서 조건으로 메일 찾기(항목끼리 AND · 한 항목 안 여러 값 OR). 첫 줄 「결과: 찾음 n통(맞은 것 m통 중 최근 n통)」 + JSON 한 줄
+                          보관함(--outlook 이면 클래식 Outlook 읽기만)에서 조건으로 메일 찾기(항목끼리 AND · 한 항목 안 여러 값 OR). 첫 줄 「결과: 찾음 n통(맞은 것 m통 중 최근 n통)」 + JSON 한 줄. --outlook 은 날짜가 없으면 같은 조건의 「지난번 이후」(지난번에 다 보관했을 때) 아니면 90일 전부터 읽고, JSON 「조건」에 「시작 기준」 · 「시작」을 적음
   mail-show <메일ID ...> [--full]   보관함 메일의 머리 · 본문 · 첨부 글을 Claude 가 읽을 글로 보여 줌. 맨 앞과 맨 끝에 「## 프로그램이 센 것」 JSON 한 줄(기다림 · follow-up · PO번호 · 빠진 첨부 후보).
                           본문은 「----- 본문 시작 -----」 · 「----- 본문 끝 -----」 사이, 이전 메일 인용은 한 줄로 접음(--full 이면 다 보임)
   mail-note <이슈JSON파일>  Claude 가 쓴 이슈 메모의 모양을 검사해 이슈 폴더에 저장(이전 판은 지난판으로). 첫 줄 「결과: 저장함 이슈\\<ID>.json」 또는 「결과: 저장하지 않음」 + 문제 줄들
@@ -744,8 +744,10 @@ def _run(args) -> int:
                         since=since, until=until, limit=args.limit)
         errors: list[str] = []
         skipped: list[str] = []
+        basis = None
         if args.outlook:
             from workroom.mail import outlook
+            basis = outlook.start_basis(data, crit, now)   # 찾기 전에 정한다(찾은 뒤에는 기록이 바뀜)
             try:
                 ids, total = outlook.find_in_outlook(data, outlook.connect(), crit, now, errors, skipped)
             except outlook.OutlookError as e:
@@ -760,6 +762,9 @@ def _run(args) -> int:
         echo = {"po": crit.po, "word": crit.words, "from": crit.sender, "company": crit.company,
                 "since": since.isoformat() if since else None,
                 "until": until.isoformat() if until else None, "limit": crit.limit}
+        if basis is not None:   # Outlook 을 어디부터 읽었나: 「지난번 이후」 · 「90일」 · 「날짜 지정」
+            echo["시작 기준"] = basis[1]
+            echo["시작"] = basis[0].strftime("%Y-%m-%d %H:%M")
         from workroom.mail.store import load_meta
         guessed = [i for i in ids if load_meta(data, i).get("보낸시각추정")]
         out = {"조건": echo, "메일": ids, "추정": guessed,

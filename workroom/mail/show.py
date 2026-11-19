@@ -5,6 +5,7 @@ import html
 import re
 import zipfile
 from datetime import date, datetime, timedelta
+from email.utils import getaddresses
 from pathlib import Path
 
 from workroom.mail.parse import KST, read_mail_file, to_kst
@@ -310,6 +311,21 @@ def fold_quoted(body: str, mail_id: str) -> tuple[str, int]:
 _LAST = datetime(9999, 12, 31, tzinfo=KST)
 
 
+def _recipient_addrs(meta: dict) -> set[str]:
+    """내 메일의 받는 사람 · 참조 주소(소문자). 주소를 모르면 빈 집합."""
+    values = [str(v) for v in list(meta.get("받는사람", []) or []) + list(meta.get("참조", []) or [])]
+    values += [str(d.get("주소", "")) for d in meta.get("받는사람상세", []) or [] if isinstance(d, dict)]
+    return {a.strip().lower() for _, a in getaddresses(values) if "@" in a}
+
+
+def _answers(mine_meta: dict, other: str) -> bool:
+    """내 메일이 그 상대(주소 other)에게 간 것인가. 받는 사람을 모르면 답으로 본다(예전과 같음)."""
+    addrs = _recipient_addrs(mine_meta)
+    if not addrs:
+        return True
+    return other in addrs or _domain(other) in {_domain(a) for a in addrs}
+
+
 def waiting(metas: list[dict], settings: MailSettings, today: date) -> dict:
     """누구 차례인지 · 기다린 날(달력 날) · 기본 follow-up 날짜.
 
@@ -340,10 +356,11 @@ def waiting(metas: list[dict], settings: MailSettings, today: date) -> dict:
     days = settings.factory_days if _is_factory(_domain(_addr(last)), settings) else settings.customer_days
     res["기본followup"] = add_business_days(today, days).isoformat()
     if not mine:
-        res["우리차례"] = "내 주소 설정 없음(메일설정.yaml 의 내 주소를 적어야 우리 차례를 셉니다)"
+        res["우리차례"] = "내 주소 설정 없음(「내 메일 주소는 ○○ 야」라고 알려 주세요)"
     elif not sent:
         res["우리차례"] = "회신 여부 모름(보낸 메일 없음)"
     else:
+        sent = [m for m in sent if _answers(m, _addr(last))]   # 다른 상대(예: 공장)에게 보낸 메일은 이 상대에 대한 답이 아니다
         if broken:
             res["우리차례"] = "판단 불가: 보낸 시각 모름"  # 마지막 바깥 메일의 시각을 모른다
             res["기다린날추정"] = True

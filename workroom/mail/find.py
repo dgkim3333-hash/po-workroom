@@ -101,20 +101,42 @@ def _person_company_hit(q: str, sender: dict, settings: MailSettings,
         if q in _low(comp):
             if any(domain == _low(d) or domain.endswith("." + _low(d)) for d in domains):
                 return True
-    if len(q) < 3:  # 짧은 이름은 오탐이 많아 설정의 회사 짝만 쓴다
-        return False
-    # ② 보낸 주소 도메인에 회사 이름 ③ 표시 이름
-    if _domain_hit(q, domain) or q in name:
+    # ② 보낸 주소 도메인에 회사 이름 ③ 표시 이름 — 짧은 이름(3글자 미만)은 오탐이 많아 쓰지 않는다
+    if len(q) >= 3 and (_domain_hit(q, domain) or q in name):
         return True
-    # ④ 고객표 약칭 ↔ 영문 상호
-    for short, eng in customer_names.items():
-        s, e = _low(short), _low(eng)
-        if not (q in s or (e and q in e)):
-            continue
-        for key in (s, e):
-            if len(key) >= 3 and (_domain_hit(key, domain) or key in name):
-                return True
-    return False
+    # ④ 고객표 약칭 ↔ 영문 상호. 짧은 이름은 고객표 약칭과 똑같을 때만
+    return any(_customer_hit(_low(short).strip(), eng, domain, name)
+               for short, eng in customer_names.items()
+               if q == _low(short).strip() or (len(q) >= 3 and (q in _low(short) or q in _low(eng))))
+
+
+# 영문 상호에서 회사를 가리키지 않는 낱말(법인 꼬리 등)
+_GENERIC_WORDS = {"co", "ltd", "inc", "corp", "corporation", "company", "limited", "llc", "plc", "pte",
+                  "gmbh", "the", "and", "주식회사", "유한회사"}
+
+
+def english_words(eng: str) -> list[str]:
+    """영문 상호의 뜻 있는 낱말(3글자 이상, Co · Ltd · Inc 같은 법인 꼬리 뺌), 소문자."""
+    return [w for w in re.findall(r"[0-9a-z가-힣]+", _low(eng)) if len(w) >= 3 and w not in _GENERIC_WORDS]
+
+
+def _customer_hit(short: str, eng: str, domain: str, name: str) -> bool:
+    """고객표 한 줄(약칭 · 영문 상호)이 이 상대(도메인 · 표시 이름)인가.
+
+    약칭(3글자 이상)이 도메인 낱말 · 표시 이름에 있거나, 영문 상호의 뜻 있는 낱말 중 첫 낱말이 도메인 낱말과 같거나,
+    그 낱말들을 붙인 글자로 도메인 낱말이 시작하거나(acmecooling.example), 표시 이름에 그 낱말이 모두 있으면 맞다.
+    """
+    if len(short) >= 3 and (_domain_hit(short, domain) or short in name):
+        return True
+    words = english_words(eng)
+    if not words:
+        return False
+    tokens = [t for t in re.split(r"[.\-]", domain) if t]
+    joined = "".join(words)
+    if any(t == words[0] or (len(words) > 1 and t.startswith(joined)) for t in tokens):
+        return True
+    shown = set(re.findall(r"[0-9a-z가-힣]+", name))
+    return all(w in shown for w in words)
 
 
 def match(meta: dict, body, c: Criteria, settings: MailSettings,

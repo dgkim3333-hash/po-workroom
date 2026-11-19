@@ -123,7 +123,7 @@ def test_po_not_in_ledger_marked(data):
     save_issue(data, note(), NOW)
     rows = sheet(build_today(data, TODAY_D, NOW), "② PO 진행")
     r = dict(zip(rows[0], rows[1]))
-    assert r["비고"] == "PO누적에 없음" and not r["PO 받음"] and r["시스템 입력"] == "✔"
+    assert r["비고"] == "PO누적에 없음(확인 필요)" and not r["PO 받음"] and r["시스템 입력"] == "✔"
 
 
 def test_reply_factory_missing_and_list_sheets(data):

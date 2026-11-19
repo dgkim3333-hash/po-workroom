@@ -403,3 +403,102 @@ def test_outlook_until_only_looks_back_from_until(tmp_path):
     ns = FakeNS([old, older], [])
     ids, total = outlook.find_in_outlook(tmp_path, ns, Criteria(until=date(2026, 5, 31)), NOW)
     assert total == 1 and old.saved and not older.saved
+
+
+# ---- 검증2 고침 F: 「지난번 이후」(설계 M6 · M11.8, 메일가져오기.json) ----
+
+def _registry_reader(monkeypatch, items):
+    """SaveAs 가 쓴 번호로 그 가짜 메일의 시각 · 제목을 돌려준다."""
+    by_n = {it.n: it for it in items}
+
+    def read(path):
+        it = by_n[json.loads(Path(path).read_text(encoding="utf-8"))["n"]]
+        return Mail(message_id=f"<m{it.n}@x>", sent=it.when.replace(tzinfo=KST), sender_name="A",
+                    sender_addr=f"b{it.n}@acme.example", to=[], cc=[], subject=it.Subject, body="b",
+                    source=Path(path).name)
+    monkeypatch.setattr(outlook, "read_mail_file", read)
+
+
+def _ns(items):
+    ns = FakeNS([], [])
+    ns.folders = {6: FakeFolder(items), 5: FakeFolder([])}
+    return ns
+
+
+def _day(d, h=9):
+    return datetime(2026, 11, d, h, 0)
+
+
+def test_since_last_uses_saved_time_for_same_criteria(tmp_path, monkeypatch):
+    old = FakeItem(1, datetime(2026, 10, 20, 9, 0), subject="PO 77 처음")
+    other = FakeItem(2, _day(18), subject="다른 건")
+    items = [old, other] + [FakeItem(10 + i, _day(10, 9 + i), subject="잡담") for i in range(5)]
+    later = FakeItem(3, _day(23), subject="PO 77 늦음")
+    _registry_reader(monkeypatch, items + [later])
+    c = Criteria(po=["77"])
+    assert outlook.start_basis(tmp_path, c, NOW)[1] == "90일"
+    ids1, total1 = outlook.find_in_outlook(tmp_path, _ns(items), c, NOW)
+    assert total1 == 1 and len(ids1) == 1
+    state = json.loads((mail_root(tmp_path) / OUTLOOK_STATE).read_text(encoding="utf-8"))
+    assert state["마지막"].startswith("2026-11-18T09")          # 예전 칸은 그대로
+    # 닷새 뒤 같은 조건: 지난번(11-18 09:00) 하루 전부터만 Outlook 을 읽고, 그 앞은 보관함에서 가져온다
+    later_now = NOW + timedelta(days=5)
+    start, basis = outlook.start_basis(tmp_path, c, later_now)
+    assert basis == "지난번 이후" and start == datetime(2026, 11, 17, 9, 0, tzinfo=KST)
+    ns = _ns(items + [later])
+    ids2, total2 = outlook.find_in_outlook(tmp_path, ns, c, later_now)
+    assert total2 == 2 and ids2[1] == ids1[0] and len(ids2) == 2
+    assert ns.folders[6].Items.visited == 3                     # 11-23 · 11-18 · (11-10 에서 멈춤)
+    assert old.saved == [old.saved[0]]                          # 오래된 메일은 Outlook 에서 다시 꺼내지 않음
+
+
+def test_since_last_not_used_for_other_criteria_or_incomplete_runs(tmp_path, monkeypatch):
+    a = FakeItem(1, datetime(2026, 10, 20, 9, 0), subject="PO 88 예전")
+    b = FakeItem(2, _day(18), subject="PO 77")
+    items = [a, b] + [FakeItem(10 + i, _day(17, 9 + i), subject="PO 77 또") for i in range(3)]
+    _registry_reader(monkeypatch, items)
+    outlook.find_in_outlook(tmp_path, _ns(items), Criteria(po=["77"]), NOW)
+    later = NOW + timedelta(days=2)
+    # 다른 조건(PO 88)은 지난번에 보관하지 않은 예전 메일이 있을 수 있어 90일을 다 본다
+    assert outlook.start_basis(tmp_path, Criteria(po=["88"]), later)[1] == "90일"
+    ids, total = outlook.find_in_outlook(tmp_path, _ns(items), Criteria(po=["88"]), later)
+    assert total == 1 and len(ids) == 1
+    # 조건 글자의 대소문자 · 순서가 달라도 같은 조건
+    assert outlook.start_basis(tmp_path, Criteria(po=["77 "]), later)[1] == "지난번 이후"
+    # 맞은 것이 limit 보다 많아 다 보관하지 못했으면 다음에도 90일
+    outlook.find_in_outlook(tmp_path, _ns(items), Criteria(words=["또"], limit=2), NOW)
+    assert outlook.start_basis(tmp_path, Criteria(words=["또"]), later)[1] == "90일"
+    # 날짜를 주면 날짜 지정
+    assert outlook.start_basis(tmp_path, Criteria(po=["77"], since=date(2026, 11, 1)), later)[1] == "날짜 지정"
+    assert outlook.start_basis(tmp_path, Criteria(po=["77"], until=date(2026, 11, 30)), later)[1] == "90일"
+
+
+def test_since_last_ignores_broken_or_future_state(tmp_path):
+    path = mail_root(tmp_path) / OUTLOOK_STATE
+    path.parent.mkdir(parents=True)
+    path.write_text("{깨짐", encoding="utf-8")
+    assert outlook.start_basis(tmp_path, Criteria(po=["77"]), NOW)[1] == "90일"
+    key = outlook._state_key(Criteria(po=["77"]))
+    path.write_text(json.dumps({"조건별": {key: {"마지막": "2027-01-01T00:00:00+09:00", "완전": True}}}),
+                    encoding="utf-8")
+    assert outlook.start_basis(tmp_path, Criteria(po=["77"]), NOW)[1] == "90일"
+    path.write_text(json.dumps({"조건별": {key: {"마지막": "2026-05-01T00:00:00+09:00", "완전": True}}}),
+                    encoding="utf-8")   # 90일보다 오래됨
+    assert outlook.start_basis(tmp_path, Criteria(po=["77"]), NOW)[1] == "90일"
+
+
+def test_cli_mail_find_outlook_reports_start_basis(tmp_path, monkeypatch, capsys):
+    from workroom import __main__ as cli
+    ns = FakeNS(_items(2, start=datetime.now() - timedelta(hours=1)), [])
+    monkeypatch.setattr(cli, "data_folder", lambda repo: tmp_path)
+    monkeypatch.setattr(outlook, "connect", lambda factory=None: ns)
+    assert cli.main(["mail-find", "--outlook"]) == 0
+    echo = json.loads(capsys.readouterr().out.splitlines()[1])["조건"]
+    assert echo["시작 기준"] == "90일" and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", echo["시작"])
+    assert cli.main(["mail-find", "--outlook"]) == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[1])["조건"]["시작 기준"] == "지난번 이후"
+    assert cli.main(["mail-find", "--outlook", "--since", "2026-11-01"]) == 0
+    echo = json.loads(capsys.readouterr().out.splitlines()[1])["조건"]
+    assert echo["시작 기준"] == "날짜 지정" and echo["시작"] == "2026-11-01 00:00"
+    assert cli.main(["mail-find"]) == 0                       # 보관함 찾기에는 시작 기준이 없다
+    assert "시작 기준" not in json.loads(capsys.readouterr().out.splitlines()[1])["조건"]

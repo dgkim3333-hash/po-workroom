@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import os
 import shutil
 import tempfile
 from dataclasses import replace
@@ -15,16 +16,20 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from workroom.mail import OUTLOOK_STATE, mail_root
-from workroom.mail.find import Criteria, _customer_names, match
+from workroom.mail.find import Criteria, _body, _customer_names, _sent, match
 from workroom.mail.parse import KST, Mail, mail_conversation, read_mail_file
 from workroom.mail.settings import load_mail_settings
-from workroom.mail.store import StoreError, store_mail
+from workroom.mail.store import StoreError, all_meta, store_mail
 
 INBOX, SENT = 6, 5  # olFolderInbox · olFolderSentMail
 MSG_FORMAT = 3  # olMSG
 MAIL_CLASS = 43  # olMail (알림 · 회의 요청 같은 다른 종류는 건너뛴다)
 LABELS = {INBOX: "Outlook 받은편지함", SENT: "Outlook 보낸편지함"}
 DEFAULT_DAYS = 90
+# 「시작 기준」 이름. 지난번 이후 = 같은 조건으로 지난번에 다 보관했으면 그때 본 가장 최근 메일 하루 전부터만 읽는다
+SINCE_LAST, DEFAULT_LABEL, GIVEN_LABEL = "지난번 이후", f"{DEFAULT_DAYS}일", "날짜 지정"
+OVERLAP = timedelta(days=1)  # 늦게 도착한 메일을 놓치지 않게 겹쳐 읽는 폭
+KEEP_KEYS = 200  # 메일가져오기.json 에 기억할 조건 수
 MAX_DEPTH = 4  # 받은편지함 아래 몇 단계까지 볼까
 MAX_FOLDERS = 60  # 하위 폴더를 몇 개까지 볼까
 FOLDER_TAG = "[폴더] "  # skipped 중 폴더 단위 알림(열지 못한 폴더 · 개수 상한)의 머리표. 명령이 이것으로 가른다
@@ -195,12 +200,80 @@ def _meta_of(item, when: datetime, c: Criteria, sent: bool = False) -> dict:
     return meta
 
 
-def _write_state(data: Path, newest: datetime | None) -> None:
+def _state_key(c: Criteria) -> str:
+    """조건의 열쇠(대소문자 · 앞뒤 빈칸 · 순서 무시). 날짜 · limit 은 넣지 않는다."""
+    parts = {name: sorted({str(v).strip().lower() for v in values if str(v or "").strip()})
+             for name, values in (("po", c.po), ("word", c.words), ("from", c.sender), ("company", c.company))}
+    return json.dumps(parts, ensure_ascii=False, sort_keys=True)
+
+
+def _read_state(data: Path) -> dict:
+    try:
+        state = json.loads((mail_root(data) / OUTLOOK_STATE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _write_state(data: Path, newest: datetime | None, key: str | None, complete: bool) -> None:
+    """「마지막」 = 이번에 본 가장 최근 메일 시각. key 를 주면 그 조건의 「지난번 이후」 기록도 남긴다."""
     if newest is None:
         return
+    state = _read_state(data)
+    state["마지막"] = newest.isoformat()
+    if key is not None:
+        by_key = state.get("조건별")
+        by_key = by_key if isinstance(by_key, dict) else {}
+        by_key[key] = {"마지막": newest.isoformat(), "완전": bool(complete)}
+        if len(by_key) > KEEP_KEYS:
+            keep = sorted(by_key, key=lambda k: str((by_key[k] or {}).get("마지막", "")), reverse=True)[:KEEP_KEYS]
+            by_key = {k: by_key[k] for k in keep}
+        state["조건별"] = by_key
     path = mail_root(data) / OUTLOOK_STATE
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"마지막": newest.isoformat()}, ensure_ascii=False), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def start_basis(data: Path, c: Criteria, now: datetime) -> tuple[datetime, str]:
+    """Outlook 을 어디부터 읽을지와 그 기준 이름(「지난번 이후」 · 「90일」 · 「날짜 지정」).
+
+    날짜를 주지 않았고, 같은 조건으로 지난번에 맞은 메일을 모두 보관했으면(완전) 그때 본 가장 최근 메일 하루 전부터
+    읽는다(90일 전보다 뒤일 때만). 그 앞의 맞는 메일은 보관함에 이미 있다. 아니면 90일 전부터.
+    """
+    end = datetime.combine(c.until + timedelta(days=1), datetime.min.time(), KST) if c.until else None
+    if c.since:
+        return _start_bound(c, now, end), GIVEN_LABEL
+    default = _start_bound(c, now, end)
+    if end is not None:
+        return default, DEFAULT_LABEL
+    entry = _read_state(data).get("조건별")
+    entry = entry.get(_state_key(c)) if isinstance(entry, dict) else None
+    if isinstance(entry, dict) and entry.get("완전") is True:
+        try:
+            last = datetime.fromisoformat(str(entry.get("마지막", "")))
+        except ValueError:
+            last = None
+        if last is not None:
+            last = last if last.tzinfo else last.replace(tzinfo=KST)
+            start = (last - OVERLAP).astimezone(KST)
+            if default < start < _now_kst(now):
+                return start, SINCE_LAST
+    return default, DEFAULT_LABEL
+
+
+def _older_in_store(data: Path, c: Criteria, settings, names, lo: datetime, hi: datetime) -> list[str]:
+    """보관함에서 lo 이상 hi 전에 보낸, 조건에 맞는 메일(최근순 메일ID)."""
+    hits = []
+    for m in all_meta(data):
+        sent = _sent(m)
+        if sent is None or not (lo <= sent < hi):
+            continue
+        if match(m, lambda m=m: _body(data, m["메일ID"]), c, settings, names):
+            hits.append(m)
+    hits.sort(key=lambda m: (m.get("보낸시각", ""), m["메일ID"]), reverse=True)
+    return [m["메일ID"] for m in hits]
 
 
 def _subfolders(folder, label: str, depth: int, budget: list[int], skipped: list[str] | None):
@@ -246,13 +319,18 @@ def find_in_outlook(data: Path, ns, c: Criteria, now: datetime,
 
     (메일ID 목록, 전체 맞은 수). 메일이 아니거나 읽지 못한 항목 · 열지 못한 하위 폴더는 skipped 에,
     보관하지 못한 메일은 errors 에 이유를 적고 건너뛴다. 받은편지함 · 보낸편지함 자체를 못 열 때만 OutlookError.
+    시작은 start_basis 를 따른다. 「지난번 이후」면 그 앞의 맞는 메일은 보관함에서 더해 돌려준다.
     """
     data = Path(data)
     settings = load_mail_settings(data)
     names = _customer_names(data) if c.company else {}
     limit = max(c.limit, 0)
     end = datetime.combine(c.until + timedelta(days=1), datetime.min.time(), KST) if c.until else None
-    start = _start_bound(c, now, end)
+    start, basis = start_basis(data, c, now)
+    errors = errors if errors is not None else []
+    skipped = skipped if skipped is not None else []
+    errors_before = len(errors)
+    folder_notes_before = sum(1 for s in skipped if s.startswith(FOLDER_TAG))
     heap: list = []  # 가장 최근 limit 통만 쥔다: (시각, 순번, 메일, 이름표)
     seq, total, newest = 0, 0, None
     for folder_id, prop in ((INBOX, "ReceivedTime"), (SENT, "SentOn")):
@@ -316,7 +394,14 @@ def find_in_outlook(data: Path, ns, c: Criteria, now: datetime,
             tmp_root.rmdir()
         except OSError:
             pass
-    _write_state(data, newest)
+    complete = (total <= limit and len(errors) == errors_before
+                and sum(1 for s in skipped if s.startswith(FOLDER_TAG)) == folder_notes_before)
+    if basis == SINCE_LAST:   # 그 앞(90일 안)은 지난번에 다 보관해 두었다
+        older = [i for i in _older_in_store(data, c, settings, names, _start_bound(c, now, None), start)
+                 if i not in ids]
+        total += len(older)
+        ids = (ids + older)[:limit]
+    _write_state(data, newest, _state_key(c) if c.since is None and c.until is None else None, complete)
     return ids, total
 
 

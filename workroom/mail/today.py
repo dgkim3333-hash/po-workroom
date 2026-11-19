@@ -246,7 +246,7 @@ def _po_rows(notes: list[dict], ledger, stage_names: list[str], head: list[str])
         cells = {"PO번호": po, "고객": customer, "PO 받음": "✔" if lines else "", "TP": " · ".join(tps),
                  "출하": " · ".join(f"{r.shipped} / {r.ordered}" for r in lines),
                  "다음 할 일": f"{acts[0]['날짜'].isoformat()} {acts[0]['무엇을']}" if acts else "",
-                 "근거 메일": ", ".join(evid), "비고": "" if lines else "PO누적에 없음"}
+                 "근거 메일": ", ".join(evid), "비고": "" if lines else "PO누적에 없음(확인 필요)"}
         for name in stage_names:
             cells[name] = stage(name)
         rows.append([cells.get(h, "") for h in head])
