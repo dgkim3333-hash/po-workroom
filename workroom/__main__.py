@@ -33,8 +33,9 @@
   site-method-record <방식> <됨|안 됨> [--reason 이유]   사용자가 말한 대로 방식의 결과를 기록(「안 됨」은 이유 필수 · 다시 권하지 않음)
   site-wait               회사 사이트에서 품목 하나를 조회한 뒤 10~15초 무작위로 쉬기
   mail-take               메일입력 폴더의 .eml · .msg 를 보관함에 가져오고 원본은 가져온메일 폴더로 옮김. 첫 줄 「결과: 가져옴 n통(새 a · 이미 있던 b)」 + JSON 한 줄
-  mail-find [--po 번호 ...] [--word 낱말 ...] [--from 이름·주소 ...] [--company 회사 ...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 30]
-                          보관함에서 조건으로 메일 찾기(항목끼리 AND · 한 항목 안 여러 값 OR). 첫 줄 「결과: 찾음 n통(맞은 것 m통 중 최근 n통)」 + JSON 한 줄
+  mail-find [--po 번호 ...] [--word 낱말 ...] [--from 이름·주소 ...] [--company 회사 ...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 30] [--outlook]
+                          보관함(--outlook 이면 클래식 Outlook 읽기만)에서 조건으로 메일 찾기(항목끼리 AND · 한 항목 안 여러 값 OR). 첫 줄 「결과: 찾음 n통(맞은 것 m통 중 최근 n통)」 + JSON 한 줄
+  mail-check              클래식 Outlook 에 읽기만 연결해 계정 수 · 받은편지함 · 보낸편지함 개수와 가장 최근 시각을 보여 줌
   mail-company <회사 이름> <도메인>   그 회사의 메일 도메인을 메일설정.yaml 에 기억(기억했습니다 / 이미 있습니다)
   pc-setup                PC 준비(기본 MCP 서버 · 전역 지침 · 붙여 넣을 Claude 지침)
   samples --out <폴더>     가짜 ACME PO PDF 만들기(개발용)
@@ -98,6 +99,8 @@ def _parser() -> argparse.ArgumentParser:
     mf.add_argument("--since")
     mf.add_argument("--until")
     mf.add_argument("--limit", type=int, default=30)
+    mf.add_argument("--outlook", action="store_true")
+    sub.add_parser("mail-check")
     mc = sub.add_parser("mail-company")
     mc.add_argument("name")
     mc.add_argument("domain")
@@ -527,6 +530,15 @@ def _run(args) -> int:
         ensure_mail_folders(data)
         print("기억했습니다" if add_company(data, args.name, args.domain) else "이미 있습니다")
         return 0
+    if args.command == "mail-check":
+        from workroom.mail import outlook
+        try:
+            for line in outlook.check(outlook.connect()):
+                print(line)
+        except outlook.OutlookError as e:
+            print(str(e))
+            return 1
+        return 0
     if args.command == "mail-find":
         from workroom.mail.find import Criteria, find_in_store, related
         from workroom.mail.settings import ensure_mail_folders
@@ -540,7 +552,16 @@ def _run(args) -> int:
             return 1
         crit = Criteria(po=args.po, words=args.word, sender=args.sender, company=args.company,
                         since=since, until=until, limit=args.limit)
-        ids, total = find_in_store(data, crit)
+        errors: list[str] = []
+        if args.outlook:
+            from workroom.mail import outlook
+            try:
+                ids, total = outlook.find_in_outlook(data, outlook.connect(), crit, now, errors)
+            except outlook.OutlookError as e:
+                print(str(e))
+                return 1
+        else:
+            ids, total = find_in_store(data, crit)
         if ids:
             print(f"결과: 찾음 {len(ids)}통(맞은 것 {total}통 중 최근 {len(ids)}통)")
         else:
@@ -550,8 +571,11 @@ def _run(args) -> int:
                 "until": until.isoformat() if until else None, "limit": crit.limit}
         from workroom.mail.store import load_meta
         guessed = [i for i in ids if load_meta(data, i).get("보낸시각추정")]
-        print(json.dumps({"조건": echo, "메일": ids, "추정": guessed,
-                          "관련": related(data, ids, crit.po) if ids else []}, ensure_ascii=False))
+        out = {"조건": echo, "메일": ids, "추정": guessed,
+               "관련": related(data, ids, crit.po) if ids else []}
+        if errors:
+            out["읽지못함"] = errors
+        print(json.dumps(out, ensure_ascii=False))
         return 0
     if args.command in ("site-method", "site-method-record", "site-wait"):
         from workroom import site_method as sm
