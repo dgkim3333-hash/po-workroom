@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from datetime import date, datetime
@@ -13,6 +14,7 @@ from workroom.mail.settings import load_mail_settings
 from workroom.mail.store import load_meta
 
 OLD_DIR = "지난판"
+ALL_PO = "이슈 전체"
 PARTNERS = ("고객", "공장", "사내", "기타")
 STATUS_VALUES = ("✔", "?", "-")
 ID_RE = re.compile(r"^[0-9A-Za-z가-힣_-]+$")
@@ -24,7 +26,7 @@ def _blank(v) -> bool:
 
 
 def _is_date(v) -> bool:
-    if not isinstance(v, str) or not DATE_RE.match(v):
+    if not isinstance(v, str) or not DATE_RE.fullmatch(v):
         return False
     try:
         date.fromisoformat(v)
@@ -44,7 +46,7 @@ def situation_lines(value) -> list[str]:
 
 def _mail_exists(data: Path, mail_id) -> bool:
     # 메일ID 가 파일 경로로 쓰이므로 안전한 글자만 허용한 뒤 보관함에서 찾는다.
-    if not isinstance(mail_id, str) or not ID_RE.match(mail_id):
+    if not isinstance(mail_id, str) or not ID_RE.fullmatch(mail_id):
         return False
     try:
         load_meta(data, mail_id)
@@ -54,11 +56,16 @@ def _mail_exists(data: Path, mail_id) -> bool:
 
 
 def _check_status(data: Path, note: dict, stages: list[str], out: list[str]) -> None:
+    pos = note.get("PO번호들")
+    allowed = {ALL_PO} | {p for p in pos if isinstance(p, str)} if isinstance(pos, list) else {ALL_PO}
     status = note.get("상태")
     if not isinstance(status, dict) or not status:
         out.append("상태: PO번호(또는 「이슈 전체」)마다 단계 값을 적어야 합니다")
         return
     for po, stage_map in status.items():
+        if po not in allowed:
+            out.append(f"상태[{po}]: PO번호들에 없는 키입니다(쓸 수 있는 키: {' · '.join(sorted(allowed))})")
+            continue
         if not isinstance(stage_map, dict) or not stage_map:
             out.append(f"상태[{po}]: 단계 값이 비어 있습니다")
             continue
@@ -121,7 +128,7 @@ def check_issue(data: Path, note: dict) -> list[str]:
     iid = note.get("이슈ID")
     if _blank(iid) or not isinstance(iid, str):
         out.append("이슈ID: 비어 있습니다")
-    elif not ID_RE.match(iid.strip()):
+    elif not ID_RE.fullmatch(iid):
         out.append("이슈ID: 글자 · 숫자 · 한글 · - · _ 만 쓸 수 있습니다(파일 이름이 됩니다)")
     for key in ("제목", "고객", "찾은 조건", "핵심"):
         if _blank(note.get(key)) or not isinstance(note.get(key), str):
@@ -183,9 +190,27 @@ def save_issue(data: Path, note: dict, now: datetime) -> Path:
     """이슈\\<이슈ID>.json 으로 저장. 이미 있으면 이슈\\지난판\\ 으로 옮긴 뒤 쓴다."""
     folder = mail_root(Path(data)) / ISSUES
     folder.mkdir(parents=True, exist_ok=True)
-    iid = note["이슈ID"].strip()
+    iid = note["이슈ID"]
     path = folder / f"{iid}.json"
     stamp = to_kst(now)
+    saved = dict(note)
+    saved["이슈ID"] = iid
+    saved["정리일시"] = stamp.isoformat()
+    for key in ("follow-up", "초안", "빠진 첨부"):
+        saved.setdefault(key, [])
+    # 먼저 임시 파일에 다 쓴다. 쓰다 실패해도 지금 판은 그대로 남는다.
+    tmp = folder / f".{iid}.tmp"
+    try:
+        tmp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+        _keep_old(folder, path, iid, stamp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _keep_old(folder: Path, path: Path, iid: str, stamp: datetime) -> None:
     if path.exists():
         old = folder / OLD_DIR
         old.mkdir(parents=True, exist_ok=True)
@@ -194,12 +219,11 @@ def save_issue(data: Path, note: dict, now: datetime) -> Path:
         while target.exists():  # 같은 분에 또 저장해도 앞 판을 덮지 않는다
             target = old / f"{iid}_{stamp:%Y%m%d-%H%M}_{n}.json"
             n += 1
-        shutil.move(str(path), str(target))
-    saved = dict(note)
-    saved["이슈ID"] = iid
-    saved["정리일시"] = stamp.isoformat()
-    path.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
+        shutil.copy2(path, target)  # 지금 판은 새 판이 자리 잡을 때까지 그대로 둔다
+
+
+def _strs(value) -> set:
+    return {x for x in value if isinstance(x, str)} if isinstance(value, list) else set()
 
 
 def find_issue(data: Path, mail_ids: list[str], po_numbers: list[str]) -> dict | None:
@@ -216,7 +240,7 @@ def find_issue(data: Path, mail_ids: list[str], po_numbers: list[str]) -> dict |
             continue
         if not isinstance(note, dict):
             continue
-        if not (mids & set(note.get("읽은 메일") or []) or pos & set(note.get("PO번호들") or [])):
+        if not (mids & _strs(note.get("읽은 메일")) or pos & _strs(note.get("PO번호들"))):
             continue
         if best is None or str(note.get("정리일시", "")) > str(best.get("정리일시", "")):
             best = dict(note)

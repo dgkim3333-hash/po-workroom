@@ -178,3 +178,65 @@ def test_cli_issue_of(tmp_path, monkeypatch, capsys):
     assert out.strip().endswith("PO4500001234-ACME.json")
     code, out = run(monkeypatch, capsys, tmp_path, "mail-issue-of", "--po", "4500001234")
     assert out.strip().endswith("PO4500001234-ACME.json")
+
+
+def test_save_fills_missing_optional_keys(tmp_path):
+    setup(tmp_path)
+    note = good()
+    for k in ("follow-up", "초안", "빠진 첨부"):
+        del note[k]
+    note["다음 할 일"][0].pop("초안 번호")
+    saved = json.loads(save_issue(tmp_path, note, NOW).read_text(encoding="utf-8"))
+    assert saved["follow-up"] == [] and saved["초안"] == [] and saved["빠진 첨부"] == []
+
+
+def test_status_keys_must_be_po_or_whole_issue(tmp_path):
+    setup(tmp_path)
+    note = good()
+    note["상태"]["9999"] = note["상태"].pop("4500001234")
+    assert any("9999" in p for p in check_issue(tmp_path, note))
+    ok = good(**{"PO번호들": [], "상태": {"이슈 전체": good()["상태"]["4500001234"]}})
+    assert check_issue(tmp_path, ok) == []
+    bad = good(**{"PO번호들": []})  # PO 가 없으면 「이슈 전체」 만
+    assert any("4500001234" in p for p in check_issue(tmp_path, bad))
+
+
+def test_id_with_trailing_newline_rejected(tmp_path):
+    setup(tmp_path)
+    assert any("이슈ID" in p for p in check_issue(tmp_path, good(이슈ID="abc\n")))
+    assert any("m1" in p for p in check_issue(tmp_path, good(**{"읽은 메일": ["m1\n"]})))
+
+
+def test_find_issue_ignores_unhashable_items(tmp_path):
+    setup(tmp_path)
+    folder = mail_root(tmp_path) / ISSUES
+    (folder / "bad.json").write_text(
+        json.dumps({"이슈ID": "bad", "읽은 메일": [["x"], {"a": 1}], "PO번호들": [[1]]}), encoding="utf-8")
+    save_issue(tmp_path, good(), NOW)
+    assert find_issue(tmp_path, ["m1"], ["4500001234"])["이슈ID"] == "PO4500001234-ACME"
+    assert find_issue(tmp_path, ["x"], []) is None
+
+
+def test_failed_write_keeps_current_version(tmp_path, monkeypatch):
+    setup(tmp_path)
+    save_issue(tmp_path, good(핵심="처음"), NOW)
+    import workroom.mail.issue as issue_mod
+
+    def boom(*a, **k):
+        raise OSError("disk")
+    monkeypatch.setattr(issue_mod.os, "replace", boom)
+    try:
+        save_issue(tmp_path, good(핵심="둘째"), NOW)
+    except OSError:
+        pass
+    cur = mail_root(tmp_path) / ISSUES / "PO4500001234-ACME.json"
+    assert json.loads(cur.read_text(encoding="utf-8"))["핵심"] == "처음"
+    assert not list((mail_root(tmp_path) / ISSUES).glob("*.tmp"))
+
+
+def test_cli_note_deeply_nested_json(tmp_path, monkeypatch, capsys):
+    setup(tmp_path)
+    f = tmp_path / "deep.json"
+    f.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    code, out = run(monkeypatch, capsys, tmp_path, "mail-note", str(f))
+    assert code == 1 and "저장하지 않음" in out

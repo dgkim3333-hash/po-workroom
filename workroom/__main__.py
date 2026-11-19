@@ -551,6 +551,9 @@ def _run(args) -> int:
         except OSError as e:
             print(f"결과: 저장하지 않음\n파일을 읽지 못했습니다: {e}")
             return 1
+        except RecursionError:
+            print("결과: 저장하지 않음\nJSON 이 너무 깊게 겹쳐 있어 읽지 못했습니다")
+            return 1
         except ValueError as e:
             print(f"결과: 저장하지 않음\nJSON 모양이 아닙니다: {e}")
             return 1
