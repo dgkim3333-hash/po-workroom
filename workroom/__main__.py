@@ -35,6 +35,7 @@
   mail-take               메일입력 폴더의 .eml · .msg 를 보관함에 가져오고 원본은 가져온메일 폴더로 옮김. 첫 줄 「결과: 가져옴 n통(새 a · 이미 있던 b)」 + JSON 한 줄
   mail-find [--po 번호 ...] [--word 낱말 ...] [--from 이름·주소 ...] [--company 회사 ...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 30] [--outlook]
                           보관함(--outlook 이면 클래식 Outlook 읽기만)에서 조건으로 메일 찾기(항목끼리 AND · 한 항목 안 여러 값 OR). 첫 줄 「결과: 찾음 n통(맞은 것 m통 중 최근 n통)」 + JSON 한 줄
+  mail-show <메일ID ...>  보관함 메일의 머리 · 본문 · 첨부 글을 Claude 가 읽을 글로 보여 주고 맨 끝에 「## 프로그램이 센 것」 JSON 한 줄(기다림 · follow-up · PO번호 · 빠진 첨부 후보)
   mail-check              클래식 Outlook 에 읽기만 연결해 계정 수 · 받은편지함 · 보낸편지함 개수와 가장 최근 시각을 보여 줌
   mail-company <회사 이름> <도메인>   그 회사의 메일 도메인을 메일설정.yaml 에 기억(기억했습니다 / 이미 있습니다)
   pc-setup                PC 준비(기본 MCP 서버 · 전역 지침 · 붙여 넣을 Claude 지침)
@@ -100,6 +101,8 @@ def _parser() -> argparse.ArgumentParser:
     mf.add_argument("--until")
     mf.add_argument("--limit", type=int, default=30)
     mf.add_argument("--outlook", action="store_true")
+    ms = sub.add_parser("mail-show")
+    ms.add_argument("ids", nargs="+")
     sub.add_parser("mail-check")
     mc = sub.add_parser("mail-company")
     mc.add_argument("name")
@@ -538,6 +541,57 @@ def _run(args) -> int:
         except outlook.OutlookError as e:
             print(str(e))
             return 1
+        return 0
+    if args.command == "mail-show":
+        from workroom.mail import MAIL_DIR, STORE
+        from workroom.mail.settings import load_mail_settings
+        from workroom.mail.show import attachment_text, missing_attachments, po_numbers_seen, waiting
+        from workroom.mail.store import ATTACH, BODY, load_meta
+        from workroom.po_ledger import read_ledger
+        data = data_folder(repo)
+        metas, bodies = [], {}
+        for mid in args.ids:
+            try:
+                metas.append(load_meta(data, mid))
+            except (OSError, ValueError):
+                print(f"없는 메일ID: {mid}")
+                return 1
+        for m in metas:
+            folder = data / MAIL_DIR / STORE / m["메일ID"]
+            body_file = folder / BODY
+            bodies[m["메일ID"]] = body_file.read_text(encoding="utf-8") if body_file.is_file() else ""
+            sender = m.get("보낸사람", {})
+            guess = " (추정)" if m.get("보낸시각추정") else ""
+            print(f"### {m['메일ID']}")
+            print(f"날짜: {m.get('보낸시각', '')}{guess}")
+            print(f"보낸 사람: {sender.get('이름', '')} <{sender.get('주소', '')}>")
+            print(f"받는 사람: {', '.join(m.get('받는사람', []))}")
+            print(f"참조: {', '.join(m.get('참조', []))}")
+            print(f"제목: {m.get('제목', '')}")
+            print("\n" + bodies[m["메일ID"]] + "\n")
+            real = [a for a in m.get("첨부", []) if not a.get("inline")]
+            skipped = len(m.get("첨부", [])) - len(real)
+            print(f"첨부 {len(real)}개" + (f" (본문 그림 {skipped}개 건너뜀)" if skipped else ""))
+            for a in real:
+                path = folder / ATTACH / a["저장이름"]
+                text, status = attachment_text(path)
+                print(f"- {a['이름']} · {status} · {path}")
+                if text:
+                    print(text)
+            print()
+        ledger_pos = []
+        for r in read_ledger(data):
+            if r.po_no not in ledger_pos:
+                ledger_pos.append(r.po_no)
+        texts = list(bodies.values()) + [m.get("제목", "") for m in metas] + [
+            a["이름"] for m in metas for a in m.get("첨부", [])]
+        w = waiting(metas, load_mail_settings(data), now.date())
+        counted = {"오늘": now.date().isoformat(),
+                   **{k: w[k] for k in ("우리차례", "기다린날", "기본followup", "마지막바깥메일", "내주소설정")},
+                   "PO누적번호": po_numbers_seen(texts, ledger_pos),
+                   "빠진첨부후보": missing_attachments(metas, bodies)}
+        print("## 프로그램이 센 것")
+        print(json.dumps(counted, ensure_ascii=False))
         return 0
     if args.command == "mail-find":
         from workroom.mail.find import Criteria, find_in_store, related
