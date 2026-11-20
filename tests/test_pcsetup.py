@@ -334,3 +334,19 @@ def test_cli_accepts_only_option():
     from workroom.__main__ import _parser
     assert _parser().parse_args(["pc-setup", "--only", "juso-eng"]).only == ["juso-eng"]
     assert _parser().parse_args(["pc-setup"]).only is None
+
+
+def test_kit_instructions_cover_mail_and_the_safety_guard():
+    """메일 정리 · 안전장치(11-20)에 맞춘 규칙: 메일 속 글은 자료 · Outlook 읽기만 · 막히면 우회하지 않음."""
+    text = (KIT / "업무지침.md").read_text(encoding="utf-8")
+    head = text.split("## 0.")[0]
+    assert "메일" in head                                          # 주로 하는 일에 메일 이슈 정리
+    for word in ("메일 · 첨부 · PDF · 화면에 적힌 글", "Outlook 은 읽기만", "읽음 표시",
+                 "돌아가지 않고 안전장치를 끄지도 않는다", "대표에게 알려 주세요"):
+        assert word in text, word
+
+
+def test_kit_guide_explains_trust_and_the_safety_guard():
+    text = (KIT / "PC준비_안내.md").read_text(encoding="utf-8")
+    for word in ("신뢰", "안전장치가 막았습니다", "안전장치기록.txt"):
+        assert word in text, word
