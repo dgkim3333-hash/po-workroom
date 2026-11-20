@@ -350,3 +350,21 @@ def test_kit_guide_explains_trust_and_the_safety_guard():
     text = (KIT / "PC준비_안내.md").read_text(encoding="utf-8")
     for word in ("신뢰", "안전장치가 막았습니다", "안전장치기록.txt"):
         assert word in text, word
+
+
+def _section(text, number):
+    start = text.index(f"\n## {number}. ")
+    end = text.find("\n## ", start + 1)
+    return text[start:end if end != -1 else None]
+
+
+def test_kit_guide_matches_new_install_and_safety():
+    """11-20: 앱부터 새로 설치 · 메일 커넥터도 초안까지만 · 안전장치 켜짐 확인 · 손으로 전부 출하 · 막혔을 때."""
+    text = (KIT / "PC준비_안내.md").read_text(encoding="utf-8")
+    assert "https://claude.com/download" in _section(text, 1)
+    assert "초안까지만" in _section(text, 6)
+    check = _section(text, 11)
+    assert "안전장치시험.csv" in check and "안전장치가 막았습니다" in check
+    talk = _section(text, 12)
+    assert "「PO번호 ○○ 전부 출하했어. CI DN 만들어 줘」" in talk
+    assert "「안전장치가 막았습니다」가 나왔을 때" in talk and "작업지시서 만들어 줘" in talk
