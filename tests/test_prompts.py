@@ -70,3 +70,20 @@ def test_markup_by_words_and_hand_cidn_and_safety_prompts():
     assert "신뢰" in text.split("1. 매일 쓰는 것")[0]                  # 쓰는 법에 폴더 신뢰 창
     blocked = text.split("■ 「안전장치가 막았습니다」가 나왔을 때")[1].split("■")[0]
     assert "안전장치기록.txt" in blocked and "작업지시서 만들어 줘" in blocked
+
+
+def test_readme_has_the_new_prompts_and_safety_notes():
+    """11-20: README 도 프롬프트 모음과 같은 말 · 폴더 신뢰 · 안전장치(막혔을 때 · 개발 PC 표시)."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    text = _text()
+    for title in ("■ 마크업표에 없는 품목의 마크업 % 를 알고 있어 말로 넣을 때",
+                  "■ 공장 서류를 읽을 수 없거나 공장 서류 없이 출하해서 전체를 손으로 만들 때"):
+        box = _box_after(text, title).replace("<PO번호>", "○○")
+        assert box in readme, box
+    install = readme.split("## 설치")[1].split("## 자료 폴더")[0]
+    assert "신뢰" in install
+    safety = next(line for line in readme.splitlines() if line.startswith("- **안전장치:**"))
+    assert "작업지시서 만들어 줘" in safety and "안전장치기록.txt" in safety
+    assert ".dev-pc" in readme.split("## 개발")[1]
+    marks = readme.split("## 이럴 때는 만들지 않습니다")[1].split("## 고객 주소")[0]
+    assert "마크업 넣어 줘" in marks and "캡처" in marks

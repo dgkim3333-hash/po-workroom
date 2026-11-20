@@ -337,7 +337,7 @@ def test_friend_rules_say_not_to_go_around_the_guard():
     claude = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
     assert "안전장치(훅)가 막으면 우회하지 않습니다" in claude and "안전장치기록.txt" in claude
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "「안전장치가 막았습니다」" in readme and "대표에게 알려 주세요" in readme
+    assert "「안전장치가 막았습니다」" in readme and "대표에게 보내 주세요" in readme
     handover = HANDOVER.read_text(encoding="utf-8")
     assert "## 11. 안전장치(훅)" in handover and ".dev-pc" in handover
 
