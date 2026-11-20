@@ -495,7 +495,7 @@ def mark_by_hand(repo: Path, paths: list[Path], now: datetime, note: str = "") -
             skipped.append(f"{source}: 이미 「{state}」로 기록된 서류입니다")
             continue
         append_record(data, {"처리일시": _stamp(now), "원본파일": source, "원본지문": print_, "종류": kind if kind in KINDS else "",
-                             "번호": number, "상태": HAND, "사유": note or "고객 CI · DN 을 손으로(cidn) 만들었습니다"})
+                             "번호": number, "상태": HAND, "사유": note or "고객 CI · DN 을 손으로 만들었습니다"})
         latest[print_] = {"상태": HAND}
         done.append(f"{kind} {number} ({source})".strip())
         drop_reading(data, print_)

@@ -325,3 +325,16 @@ def test_no_control_characters_in_repo_text():
     """정규식 \b 가 백스페이스 글자(0x08)로 들어가 검사가 아무것도 못 잡은 일이 있었다(검증2). 탭 · 줄바꿈 말고 제어 글자는 없다."""
     bad = [(p.name, sorted({b for b in p.read_bytes() if b < 32 and b not in (9, 10, 13)})) for p in text_files()]
     assert [item for item in bad if item[1]] == []
+
+
+def test_claude_md_keeps_in_between_notes_in_korean():
+    """11-20 실제 서류 시험: 도구 사이 한 줄 안내가 영어로 두 번 나왔다(「Re-read matches…」 · 「A new mail just arrived…」)."""
+    text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+    assert "중간 안내" in text and "영어 문장을 쓰지 않습니다" in text
+
+
+def test_skill_notes_do_not_show_command_names():
+    """11-20 실제 서류 시험: 「손으로 처리함」 기록 메모에 「cidn 으로 손으로 만듦」이 그대로 나왔다."""
+    notes = [m.group(1) for p in SKILLS.glob("*/SKILL.md")
+             for m in re.finditer(r'--note "([^"]*)"', p.read_text(encoding="utf-8"))]
+    assert notes and [n for n in notes if re.search(r"[a-z]{3,}", n)] == []

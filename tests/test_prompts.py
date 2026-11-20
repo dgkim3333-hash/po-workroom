@@ -87,3 +87,10 @@ def test_readme_has_the_new_prompts_and_safety_notes():
     assert ".dev-pc" in readme.split("## 개발")[1]
     marks = readme.split("## 이럴 때는 만들지 않습니다")[1].split("## 고객 주소")[0]
     assert "마크업 넣어 줘" in marks and "캡처" in marks
+
+
+def test_prompt_to_record_factory_docs_done_by_hand():
+    """11-20 실제 서류 시험: 「손으로 처리함」 기록 상자를 놓치면 다시 말할 문구가 없었다."""
+    box = _box_after(_text(), "■ 공장 서류 몫을 손으로 만든 뒤, 그 공장 서류가 다시 나오지 않게 기록할 때")
+    assert "<공장 서류 번호>" in box and "손으로 처리함으로 기록해 줘" in box
+    assert "손으로 처리함으로 기록해 줘" in _triggers(SKILLS / "cidn-make" / "SKILL.md")

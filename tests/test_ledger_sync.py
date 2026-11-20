@@ -185,6 +185,7 @@ def test_factory_done_accepts_pdf_path(work, capsys, monkeypatch):
     assert code == 0 and out.splitlines()[0] == "결과: 손으로 처리함 1건", out
     rec = records(data)[-1]
     assert (rec["원본파일"], rec["종류"], rec["번호"], rec["상태"]) == ("ci.pdf", "CI", "DN-0001", "손으로 처리함")
+    assert "cidn" not in rec["사유"] and "손으로" in rec["사유"]       # 11-20 시험: 친구가 보는 메모에 명령 이름을 쓰지 않는다
 
 
 def test_cancel_of_factory_round_reopens_its_docs_and_refeeding_remakes(work, capsys, monkeypatch):
