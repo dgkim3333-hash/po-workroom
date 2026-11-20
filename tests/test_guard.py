@@ -350,3 +350,20 @@ def test_guard_tables_match_the_handover_table():
     shown = {name.casefold() for name in re.findall(r"`([^`]+)`", section)}
     missing = sorted(f for f in folders if f not in shown)
     assert missing == []                                  # 막는 폴더를 늘리면 문서 표에도 적는다
+
+
+def test_handover_records_the_safety_work():
+    """11-20 안전장치 · 문서 맞춤이 인수인계 머리 · 1절 · 3절 · 4절 · 5절 · 7절 · 10절에 이어져 있다."""
+    text = HANDOVER.read_text(encoding="utf-8")
+    part = lambda n: text[text.index(f"\n## {n}. "):text.index("\n## ", text.index(f"\n## {n}. ") + 1)]
+    assert "마지막으로 고친 날: 2026-11-20" in text.split("## 1.")[0]
+    assert "안전장치" in part(1)
+    rules = part(3)
+    assert "「안전장치 1~5」" in rules and "test_guard.py" in rules and ".dev-pc" in rules
+    assert re.search(r"^\| 11-20 \| \*\*안전장치", part(4), re.M)
+    checks = part(5)
+    assert "안전장치시험.csv" in checks and "| 안전장치(11-20" in checks
+    todo = part(7)
+    assert "안전장치" in todo.split("\n1. ")[1].split("\n2. ")[0]          # 올리기 항목에 안전장치 커밋
+    assert "실제 고객 약칭" in todo
+    assert "2026-11-20" in text[text.index("\n## 10. "):text.index("\n## 11. ")]
