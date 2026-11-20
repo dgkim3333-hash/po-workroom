@@ -367,3 +367,29 @@ def test_handover_records_the_safety_work():
     assert "안전장치" in todo.split("\n1. ")[1].split("\n2. ")[0]          # 올리기 항목에 안전장치 커밋
     assert "실제 고객 약칭" in todo
     assert "2026-11-20" in text[text.index("\n## 10. "):text.index("\n## 11. ")]
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit"])
+@pytest.mark.parametrize("marker_there", [False, True])
+def test_claude_cannot_make_or_change_the_developer_marker(guard, place, tool, marker_there):
+    """친구 PC 에서 Claude 가 .dev-pc 를 만들면 코드 막기가 풀린다 — 표시 파일은 개발 PC 에서도 Claude 가 쓰지 못한다."""
+    repo, _ = place
+    if marker_there:
+        (repo / guard.DEV_MARKER).write_text("", encoding="utf-8")
+    block = ask(guard, repo, tool, repo / guard.DEV_MARKER)
+    assert block is not None and block.kind == guard.CODE
+    assert ask(guard, repo, tool, str(repo / guard.DEV_MARKER).upper()) is not None
+
+
+def test_claude_md_covers_the_safety_rules():
+    text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+    split = text.split("## ")
+    part = lambda title: next(s for s in split if s.startswith(title))
+    work = part("일을 나누는 방법")
+    assert r".claude\hooks\guard.py" in work and "추출 JSON" in work and "작업지시서" in work
+    assert "마크업 넣어 줘" in work                          # 마크업 없는 품목을 넣는 세 길
+    skills = part("스킬")
+    assert "「PO번호 ○○ 전부 출하했어. CI DN 만들어 줘」" in skills and "마크업 넣어 줘" in skills
+    assert ".dev-pc" in part("개발을 이어 갈 때")
+    never = part("하지 않는 것")
+    assert "disableAllHooks" in never and ".dev-pc" in never

@@ -130,9 +130,11 @@ def decide(payload, repo: Path):
         rel = _under(target, _key(data))
         if rel:
             kind = _data_kind(rel, reading)
-    if kind is None and not reading and not (Path(repo) / DEV_MARKER).exists():
+    if kind is None and not reading:
         rel = _under(target, _key(_resolve(str(repo), None)))
-        if rel and (rel[0] in REPO_FOLDERS or (len(rel) == 1 and rel[0] in REPO_FILES)):
+        if rel == (DEV_MARKER,):                 # 표시 파일은 개발 PC 에서도 Claude 가 만들거나 고치지 못한다(만들면 막기가 풀림)
+            kind = CODE
+        elif rel and not (Path(repo) / DEV_MARKER).exists() and (rel[0] in REPO_FOLDERS or (len(rel) == 1 and rel[0] in REPO_FILES)):
             kind = CODE
     if kind is None:
         return None
