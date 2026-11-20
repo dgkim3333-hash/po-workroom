@@ -52,3 +52,21 @@ def test_installer_makes_desktop_shortcut():
 def test_docs_point_to_prompts():
     for path in (ROOT / "README.md", ROOT / "pc-setup" / "PC준비_안내.md", ROOT / "CLAUDE.md"):
         assert "프롬프트_모음.txt" in path.read_text(encoding="utf-8"), path.name
+
+
+def _box_after(text, title):
+    """■ 제목 줄 뒤 첫 ┌ … └ 상자 안의 글."""
+    start = text.index(title)
+    return text[text.index("┌", start) + 1:text.index("└", start)].strip()
+
+
+def test_markup_by_words_and_hand_cidn_and_safety_prompts():
+    """11-20: 마크업 % 를 말로 넣기 · 공장 서류 없이 손으로 CI DN · 폴더 신뢰 · 안전장치가 막았을 때."""
+    text = _text()
+    spoken = _box_after(text, "■ 마크업표에 없는 품목의 마크업 % 를 알고 있어 말로 넣을 때")
+    assert "<품목코드>" in spoken and "%" in spoken and "마크업 넣어 줘" in spoken
+    hand = _box_after(text, "■ 공장 서류를 읽을 수 없거나 공장 서류 없이 출하해서 전체를 손으로 만들 때")
+    assert hand == "PO번호 <PO번호> 전부 출하했어. CI DN 만들어 줘"
+    assert "신뢰" in text.split("1. 매일 쓰는 것")[0]                  # 쓰는 법에 폴더 신뢰 창
+    blocked = text.split("■ 「안전장치가 막았습니다」가 나왔을 때")[1].split("■")[0]
+    assert "안전장치기록.txt" in blocked and "작업지시서 만들어 줘" in blocked
