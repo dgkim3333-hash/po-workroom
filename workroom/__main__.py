@@ -17,6 +17,8 @@
   markup-add 코드=율[:분류] ... [--source 출처]   마크업표에 없는 품목을 새 줄로 넣기(있는 값은 바꾸지 않음, 넣기 전 백업)
   factory-add 고객코드=공장코드[:사양코드] ... [--source 출처]   공장코드표에 없는 품목을 넣고 키인 파일 · PO누적의 빈 칸도 채우기(있는 값은 바꾸지 않음, 백업 후)
   factory-missing         키인 파일 · PO누적에서 「공장코드 없음」인 고객 품목코드 목록(품목마다 한 줄 · 어느 PO 인지)
+  factory-history [--count 10] [--odd]   T&C이력 파일의 고객 품목코드 중 공장코드표에 없는 것(최근 PO 순 · 이번 묶음). --odd 면 모양이 애매해 뺀 것
+  factory-notfound <고객품목코드> ... --reason 이유   회사 시스템에 없다고 사용자가 말한 코드를 공장코드못찾음.csv 에 기록(factory-history 에서 뺌)
   cidn-cancel <PO번호>     마지막 회차 CI · DN 취소(주소 등을 고쳐 다시 만들 때)
   tc-fill <PO번호> [--eopf 값] [--osc 값] [--sales 값] [--replace]   T&C 묶음의 빈칸 채우기(주문을 등록한 뒤)
   about                   프로그램 정보(어느 판인지 · 자료 폴더 · 설정). 작업지시서에 붙인다
@@ -163,6 +165,12 @@ def _parser() -> argparse.ArgumentParser:
     add.add_argument("entries", nargs="+", metavar="코드=율[:분류]")
     add.add_argument("--source", default="직접 입력")
     sub.add_parser("factory-missing")
+    fh = sub.add_parser("factory-history")
+    fh.add_argument("--count", type=int, default=10)
+    fh.add_argument("--odd", action="store_true")
+    fnf = sub.add_parser("factory-notfound")
+    fnf.add_argument("codes", nargs="+", metavar="고객품목코드")
+    fnf.add_argument("--reason", required=True)
     sub.add_parser("mail-take")
     mf = sub.add_parser("mail-find")
     mf.add_argument("--po", action="append", default=[])
@@ -278,6 +286,40 @@ def _factory_missing(repo: Path) -> int:
     print(f"공장코드 없음 {len(found)}개")
     for shown, pos in found.values():
         print(f"{shown} | PO {', '.join(pos)}")
+    return 0
+
+
+def _factory_history(repo: Path, args) -> int:
+    from workroom.factory_codes import FactoryError
+    from workroom.factory_history import BATCH, history_codes, read_notfound
+    from workroom.tc_history import HISTORY_DIR, HistoryError, latest_history_file, read_history
+    data = data_folder(repo)
+    path = latest_history_file(data)
+    if path is None:
+        print(f"결과: T&C 이력 파일이 없습니다. 회사 공용 폴더의 T&C 이력 파일을 {data / HISTORY_DIR} 에 복사해 넣으세요")
+        return 0
+    try:
+        todo, odd, known, skipped = history_codes(read_history(path), load_factory(data / FACTORY_FILE), read_notfound(data))
+    except (HistoryError, FactoryError) as e:
+        print(f"결과: 읽지 못했습니다: {e}")
+        return 1
+
+    def show(item) -> str:
+        parts = [item.code] + ([item.reason] if item.reason else [])
+        parts += [f"마지막 {item.last or '-'}", item.customer, f"PO {item.po_count}건"]
+        return " | ".join(parts)
+    if args.odd:
+        print(f"결과: 모양이 애매한 품목 {len(odd)}개 (T&C이력 파일: {path.name})")
+        for item in odd:
+            print(show(item))
+        return 0
+    count = args.count if args.count and args.count > 0 else BATCH
+    batch = todo[:count]
+    print(f"결과: 공장코드를 찾을 품목 {len(todo)}개 · 이번 {len(batch)}개 (T&C이력 파일: {path.name})")
+    print(f"빠진 것: 공장코드표에 있음 {known}개 · 못 찾음으로 기록 {skipped}개 · "
+          f"모양이 애매함 {len(odd)}개(factory-history --odd 로 봄)")
+    for item in batch:
+        print(show(item))
     return 0
 
 
@@ -684,6 +726,19 @@ def _run(args) -> int:
         return 0
     if args.command == "factory-missing":
         return _factory_missing(repo)
+    if args.command == "factory-history":
+        return _factory_history(repo, args)
+    if args.command == "factory-notfound":
+        from workroom.factory_history import NotFoundError, add_notfound
+        try:
+            lines = add_notfound(data_folder(repo), args.codes, args.reason, now)
+        except NotFoundError as e:
+            print(f"결과: 기록하지 않았습니다. {e}")
+            return 1
+        print("결과: 기록함")
+        for text in lines:
+            print(text)
+        return 0
     if args.command == "mail-take":
         from workroom.mail.parse import KST
         from workroom.mail.settings import MailSettingsError, ensure_mail_folders, load_mail_settings
