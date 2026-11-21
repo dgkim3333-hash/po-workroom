@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / ".claude" / "skills"
 NAMES = ["po-process", "po-reprocess", "markup-check", "customer-po-learn", "cidn-make",
          "screen-update", "site-check", "work-order", "customer-import", "tp-update", "factory-cidn", "factory-lookup",
-         "mail-check", "mail-issue", "mail-today"]
+         "mail-check", "mail-issue", "mail-today", "factory-capture"]
 SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", ".superpowers", ".hypothesis"}
 
 
@@ -80,10 +80,29 @@ def test_site_check_tries_chrome_then_playwright():
 def test_factory_lookup_searches_slowly_and_asks_once():
     _, body = frontmatter(SKILLS / "factory-lookup" / "SKILL.md")
     for word in ("factory-missing", "site-method", "site-wait", "factory-add", "사이트시험_결과.md",
-                 "먼저 사이트 시험을 해 주세요", "CAPTCHA", "한 번", "screen-update", "비밀번호", "20개"):
+                 "먼저 사이트 시험을 해 주세요", "CAPTCHA", "한 번", "factory-capture", "비밀번호", "20개"):
         assert word in body, word
     for word in ("저장", "등록", "승인"):
         assert word in body                     # 누르지 않는 단추로 적혀 있어야 한다
+
+
+def test_factory_capture_shows_copy_boxes_and_asks_once():
+    _, body = frontmatter(SKILLS / "factory-capture" / "SKILL.md")
+    for word in ("factory-history", "--odd", "factory-missing", "factory-notfound", "factory-add", "--source 캡처",
+                 "```text", "10개", "한 번", "검색한 고객 품목코드", "짐작하지 않는다", "키인 파일",
+                 "공장코드못찾음.csv"):
+        assert word in body, word
+
+
+def test_factory_capture_is_the_fallback_for_lookup_and_po_process():
+    for name in ("factory-lookup", "po-process", "screen-update"):
+        _, body = frontmatter(SKILLS / name / "SKILL.md")
+        assert "factory-capture" in body, name
+
+
+def test_claude_md_names_notfound_record():
+    text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+    assert "공장코드못찾음.csv" in text and "factory-capture" in text
 
 
 def test_claude_md_names_site_record():
