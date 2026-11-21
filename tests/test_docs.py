@@ -94,6 +94,9 @@ def test_factory_capture_shows_copy_boxes_and_asks_once():
         assert word in body, word
     for word in ("한 장씩", "캡처 번호", "같은 캡처", "한글"):     # 캡처 경계가 섞인 실수(2026-11-21 시험)
         assert word in body, word
+    # 새 PO 경우에 T&C 이력 코드를 섞어 보여 준 일(2026-11-21 시험): 말에 따라 한 경우만 하고 섞지 않는다
+    for word in ("「공장코드 캡처로 찾을게」", "② 만", "「T&C 이력 공장코드 정리해 줘」", "① 만", "섞지 않는다", "모두 채웠습니다"):
+        assert word in body, word
 
 
 def test_factory_capture_is_the_fallback_for_lookup_and_po_process():
