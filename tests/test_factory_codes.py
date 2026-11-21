@@ -113,6 +113,24 @@ def test_parse_factory_entry_rejects(text):
         parse_factory_entry(text)
 
 
+
+@pytest.mark.parametrize("text", ["01234567=ACMEMODEL1-00000001:ACMEMODEL1/A공장", "01234567=공장ACMEMODEL1-00000001",
+                                  "01234567=ACMEMODEL1-0000000１"])
+def test_parse_factory_entry_rejects_korean_or_wide_letters(text):
+    """캡처 여러 장을 읽다 옆 캡처의 한글이 붙는 실수(2026-11-21 시험): 공장 · 사양 코드에 한글 · 전각 글자면 넣지 않는다."""
+    with pytest.raises(FactoryError, match="글자 확인"):
+        parse_factory_entry(text)
+
+
+def test_factory_add_with_korean_spec_changes_nothing(tmp_path, capsys):
+    from tests.test_cli import run, setup
+    from workroom.factory_codes import FACTORY_FILE
+    repo, data = setup(tmp_path, capsys)
+    before = (data / FACTORY_FILE).read_bytes()
+    code, out = run(capsys, "--repo", str(repo), "factory-add", "02345678=ACMEMODEL9-00000009:ACMEMODEL9/A공장",
+                    "--source", "캡처")
+    assert code == 1 and "글자 확인" in out and (data / FACTORY_FILE).read_bytes() == before
+
 def test_add_codes_adds_new_and_keeps_existing(tmp_path):
     path = make(tmp_path, [("01234567", "ACMEMODEL1-00000001", "ACMEMODEL1/A")])
     report = add_codes(path, [("MODEL-01234567", "ACMEMODEL1-00000001", ""),

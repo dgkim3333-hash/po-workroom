@@ -92,6 +92,8 @@ def test_factory_capture_shows_copy_boxes_and_asks_once():
                  "```text", "10개", "한 번", "검색한 고객 품목코드", "짐작하지 않는다", "키인 파일",
                  "공장코드못찾음.csv"):
         assert word in body, word
+    for word in ("한 장씩", "캡처 번호", "같은 캡처", "한글"):     # 캡처 경계가 섞인 실수(2026-11-21 시험)
+        assert word in body, word
 
 
 def test_factory_capture_is_the_fallback_for_lookup_and_po_process():

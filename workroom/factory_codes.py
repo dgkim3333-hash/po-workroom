@@ -148,6 +148,11 @@ def parse_factory_entry(text: str) -> tuple[str, str, str]:
     code, factory, spec = code.strip(), factory.strip(), spec.strip()
     if not sep or not code or not factory:
         raise FactoryError(f"'{text}' 는 고객코드=공장코드 모양이 아닙니다(예: 01234567=ACMEMODEL1-00000001:ACMEMODEL1/A)")
+    # 공장 품목코드 · 사양 코드는 영문 · 숫자 · 기호뿐이다. 한글 · 전각 글자는 캡처를 잘못 읽은 것(옆 캡처 글이 붙음 등)
+    odd = [ch for ch in factory + spec if not 32 <= ord(ch) < 127]
+    if odd:
+        raise FactoryError(f"'{text}' 의 공장 품목코드 · 사양 코드에 영문 · 숫자 · 기호가 아닌 글자('{''.join(odd)}')가 있습니다. "
+                           "캡처를 다시 보고 글자 확인 뒤 넣으세요(아무것도 넣지 않았습니다)")
     return code, factory, spec
 
 
