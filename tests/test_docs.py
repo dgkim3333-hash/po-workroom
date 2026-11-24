@@ -362,3 +362,11 @@ def test_skill_notes_do_not_show_command_names():
     notes = [m.group(1) for p in SKILLS.glob("*/SKILL.md")
              for m in re.finditer(r'--note "([^"]*)"', p.read_text(encoding="utf-8"))]
     assert notes and [n for n in notes if re.search(r"[a-z]{3,}", n)] == []
+
+
+def test_instructions_box_is_under_my_claude():
+    """2026-11-24 앱이 바뀌어 지침 칸이 「설정 → 계정 → 프로필」에서 「설정 → 내 Claude → 지침」으로 옮겨졌다."""
+    for path in (ROOT / "install.ps1", ROOT / "workroom" / "pcsetup.py", ROOT / "pc-setup" / "PC준비_안내.md"):
+        text = path.read_text(encoding="utf-8")
+        assert "내 Claude" in text, path.name
+        assert "계정 → 프로필" not in text and "**`계정`**" not in text, path.name

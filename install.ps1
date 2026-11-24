@@ -122,7 +122,7 @@ if ($isUpdate) {
 Write-Host '설치가 끝났습니다.' -ForegroundColor Green
 Write-Host '이제 할 일(자세한 것은 안내서):'
 Write-Host "  안내서: $Target\pc-setup\PC준비_안내.md"
-Write-Host '  1. Claude 앱을 켜고 「설정 → 계정 → 프로필」의 「Claude 지침」 칸에 Ctrl+V 로 붙여 넣고 저장합니다.'
+Write-Host '  1. Claude 앱을 켜고 「설정 → 내 Claude」의 「지침」 칸에 Ctrl+V 로 붙여 넣고 저장합니다.'
 Write-Host "  2. $Data\마크업표.xlsx 를 회사 마크업표로 바꾸고, 회사 CI · DN 양식을 $Data\CIDN양식.xlsx 로 넣습니다."
 Write-Host "  3. Code 탭에서 폴더 $Target 을 엽니다."
 Write-Host '  4. 「PO 정리해 줘」라고 말하면 됩니다. 허용 창이 뜨면 「항상 허용」(안내서 8번).'

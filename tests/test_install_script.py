@@ -49,7 +49,7 @@ def test_install_script_update_keeps_data_and_skips_first_time_steps():
     assert text.rfind("if (-not $isUpdate) {", 0, first_pc_setup) != -1   # pc-setup 은 처음 설치 때만
     assert "업데이트가 끝났습니다" in text and "그대로입니다" in text
     update_end = text.index("    return\n}", text.index("업데이트가 끝났습니다"))
-    assert text.index("「Claude 지침」 칸") > update_end                     # 처음 설치 안내는 업데이트 때 보이지 않는다
+    assert text.index("「지침」 칸") > update_end                     # 처음 설치 안내는 업데이트 때 보이지 않는다
     # 자료 폴더는 init 말고는 건드리지 않는다
     assert "Remove-Item -LiteralPath $Data" not in text and "Join-Path $Data" not in text
 

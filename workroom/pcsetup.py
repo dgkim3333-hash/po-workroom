@@ -310,7 +310,7 @@ def run(repo: Path, env: dict, home: Path, now: datetime, probe: Probe | None = 
 
     lines += ["", "4. Claude 지침(채팅 · Cowork 용)"]
     if probe.clipboard(instructions):
-        lines.append("   [함] 붙여 넣을 글을 복사해 두었습니다. Claude 앱 「설정 → 계정 → 프로필」 맨 아래 「Claude 지침」 칸에서 "
+        lines.append("   [함] 붙여 넣을 글을 복사해 두었습니다. Claude 앱 「설정 → 내 Claude」 맨 위 「지침」 칸에서 "
                      "Ctrl+V 를 누르고 저장하세요.")
     else:
         lines.append(f"   [안 함] 복사하지 못했습니다. {kit / INSTRUCTIONS_FILE} 를 열어 전체를 복사해 붙여 넣으세요.")
