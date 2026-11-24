@@ -356,7 +356,8 @@ def test_handover_records_the_safety_work():
     """11-20 안전장치 · 문서 맞춤이 인수인계 머리 · 1절 · 3절 · 4절 · 5절 · 7절 · 10절에 이어져 있다."""
     text = HANDOVER.read_text(encoding="utf-8")
     part = lambda n: text[text.index(f"\n## {n}. "):text.index("\n## ", text.index(f"\n## {n}. ") + 1)]
-    assert "마지막으로 고친 날: 2026-11-20" in text.split("## 1.")[0]
+    last = re.search(r"마지막으로 고친 날: (\d{4}-\d{2}-\d{2})", text.split("## 1.")[0])
+    assert last and last.group(1) >= "2026-11-20"           # 안전장치 뒤에 고친 날이어야 한다
     assert "안전장치" in part(1)
     rules = part(3)
     assert "「안전장치 1~5」" in rules and "test_guard.py" in rules and ".dev-pc" in rules
