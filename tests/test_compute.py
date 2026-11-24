@@ -68,3 +68,12 @@ def test_digit_problems_flags_over_fifteen():
 
 def test_digit_problems_none_for_normal():
     assert digit_problems(compute(ex_four_lines(), table_four())) == []
+
+
+def test_freight_po_whose_items_plus_freight_make_the_total_gives_only_the_freight_reason():
+    """품목 합 + 운임 = PO 합계면 「합계가 다릅니다」는 틀린 안내다 — 운임 사유 하나만(11-24 친구 흉내 시험)."""
+    good = ex_good()
+    reasons = check(ex_good(total=good.total + D("120"), others=[("운임", D("120"))]))
+    assert len(reasons) == 1 and "운임" in reasons[0] and "PO 합계" not in reasons[0]
+    reasons = check(ex_good(total=good.total + D("125"), others=[("운임", D("120"))]))
+    assert any("PO 합계" in r for r in reasons)

@@ -85,7 +85,13 @@ def check(ex: Extraction) -> list[str]:
         item_sum = exact(lambda: sum((line.amount for line in ex.lines), Decimal(0)))
     except ArithmeticError:
         return reasons + [f"품목 금액 합: {TOO_MANY_DIGITS}"]
-    if item_sum != ex.total:
+    with_others = None
+    if ex.others:                     # 품목 합 + 운임 같은 다른 금액 = PO 합계면 합계는 맞다(그 금액 사유만 아래에)
+        try:
+            with_others = exact(lambda: item_sum + sum((amount for _, amount in ex.others), Decimal(0)))
+        except ArithmeticError:
+            with_others = None
+    if item_sum != ex.total and with_others != ex.total:
         reasons.append("품목 금액 합과 PO 합계가 다릅니다. 빠진 품목이 있거나 PO 에 다른 금액이 있을 수 있습니다")
     if ex.others:
         names = ", ".join(name for name, _ in ex.others)

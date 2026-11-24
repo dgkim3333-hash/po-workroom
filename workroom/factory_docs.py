@@ -342,8 +342,11 @@ class _Hit:
     qty: Decimal
 
 
-def _resolve(shipment: Shipment, factory: dict[str, FactoryCode], ledger: list[LedgerRow]) -> list[_Hit]:
-    """출하 하나의 줄마다 PO누적의 줄 하나를 찾는다(못 찾거나 둘 이상이면 FactoryDocError)."""
+def _resolve(shipment: Shipment, factory: dict[str, FactoryCode], ledger: list[LedgerRow], chosen: str = "") -> list[_Hit]:
+    """출하 하나의 줄마다 PO누적의 줄 하나를 찾는다(못 찾거나 둘 이상이면 FactoryDocError).
+
+    chosen: PO 가 둘 이상인 줄에서 사용자가 고른 PO. 그 줄의 후보 가운데 있을 때만 쓴다(후보가 아닌 PO 로 돌리지 않는다).
+    """
     order = _key(shipment.factory_order)
     order_pos = {row.po_no for row in ledger if order and _key(row.factory_order) == order}
     hits: list[_Hit] = []
@@ -363,9 +366,17 @@ def _resolve(shipment: Shipment, factory: dict[str, FactoryCode], ledger: list[L
         pos = list(dict.fromkeys(row.po_no for row in rows))
         if not pos:
             raise FactoryDocError(f"공장 품목코드 {code} 에 맞는 PO 가 없습니다(PO누적에 남은 수량이 있는 줄이 없음)")
+        if len(pos) > 1 and chosen:
+            from workroom.records import po_key
+            picked = [p for p in pos if po_key(p) == po_key(chosen)]
+            if not picked:
+                raise FactoryDocError(f"고른 PO {chosen} 는 공장 품목코드 {code} 의 후보({', '.join(pos)})가 아닙니다. "
+                                      "다른 PO 로 돌리지 않고 만들지 않았습니다")
+            rows = [row for row in rows if row.po_no == picked[0]]
+            pos = picked
         if len(pos) > 1:
             raise FactoryDocError(f"공장 품목코드 {code} 에 맞는 PO 가 둘 이상입니다: {', '.join(pos)}. "
-                                  "어느 PO 인지 알 수 없어 만들지 않았습니다")
+                                  "어느 PO 인지 알 수 없어 만들지 않았습니다(사용자가 PO 를 정하면 같은 서류로 --po <PO번호> 를 붙여 다시)")
         if len(rows) > 1:
             raise FactoryDocError(f"PO {pos[0]} 에 공장 품목코드 {code} 에 맞는 줄이 둘 이상입니다. 대표에게 알려 주세요")
         hits.append(_Hit(rows[0], qty))
@@ -398,9 +409,10 @@ def _combine(items: list[tuple[Shipment, list[_Hit]]]) -> tuple[list[CustomerShi
     return list(by_po.values()), errors
 
 
-def plan_customer_docs(shipments: list[Shipment], factory: dict[str, FactoryCode], ledger: list[LedgerRow]) -> list[CustomerShipment]:
+def plan_customer_docs(shipments: list[Shipment], factory: dict[str, FactoryCode], ledger: list[LedgerRow],
+                       chosen: str = "") -> list[CustomerShipment]:
     """공장 품목코드 → 고객 품목코드(공장코드표를 거꾸로) → PO. 같은 PO 끼리 합친다. 만들 수 없으면 FactoryDocError(이유)."""
-    plans, errors = _combine([(s, _resolve(s, factory, ledger)) for s in shipments])
+    plans, errors = _combine([(s, _resolve(s, factory, ledger, chosen)) for s in shipments])
     if errors:
         raise FactoryDocError(next(iter(errors.values())))
     return plans
@@ -687,8 +699,11 @@ def _made_before(data: Path, journal: list[dict], plan: CustomerShipment, prints
     return CidnResult(xlsx, pdf, None, round_no, [note])
 
 
-def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> FactoryResult:
-    """이번에 들어온 공장 서류 추출 JSON 모두로 고객 CI · DN 을 만들고 PO누적을 고친다."""
+def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chosen: str = "") -> FactoryResult:
+    """이번에 들어온 공장 서류 추출 JSON 모두로 고객 CI · DN 을 만들고 PO누적을 고친다.
+
+    chosen: 품목이 열린 PO 둘 이상에 있어 멈췄을 때 사용자가 고른 PO(그 품목의 후보일 때만 쓴다).
+    """
     data = data_folder(repo)
     locked = [name for name, path in ((ACCUM_FILE, ledger_path(data)), (SHIP_FILE, data / SHIP_FILE),
                                       (FACTORY_RECORD, data / FACTORY_RECORD)) if is_locked(path)]
@@ -845,7 +860,7 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime) -> Fa
     for group in docs_by_number(docs).values():
         try:
             shipment = group_number(group)
-            work.append((shipment, group, _resolve(shipment, factory, ledger)))
+            work.append((shipment, group, _resolve(shipment, factory, ledger, chosen)))
         except FactoryDocError as e:
             check(group, str(e))
     while work:                                       # 합쳐 보면 남은 수량 · 10줄을 넘는 PO 는 그 PO 에 걸친 출하를 모두 뺀다

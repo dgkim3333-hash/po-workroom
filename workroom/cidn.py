@@ -429,7 +429,9 @@ def load_po_extraction(data: Path, po_no: str, extraction: Path | None = None) -
     """처리한 PO 의 추출 JSON 을 읽는다(처리기록 → 추출 파일). extraction 을 알고 있으면 그것을 쓴다."""
     rows = success_by_po(data, po_no)
     if not rows:
-        raise CidnError(f"PO번호 {po_no} 로 처리된 기록이 없습니다. 먼저 PO 정리를 하세요")
+        from workroom.records import similar_po_hint
+        hint = similar_po_hint(data, po_no)
+        raise CidnError(f"PO번호 {po_no} 로 처리된 기록이 없습니다. " + (hint or "먼저 PO 정리를 하세요"))
     if extraction is None or not Path(extraction).is_file():
         extraction = _find_extraction(data, rows[-1].get("원본파일", ""), rows[-1].get("원본지문", ""))
     if extraction is None:

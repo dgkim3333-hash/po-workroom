@@ -8,7 +8,7 @@ import pytest
 
 from tests.helpers import D, ex_four_lines, ex_good
 from workroom.cidn import (
-    MAX_LINES, SHIP_FILE, SCRIPT, CidnError, build_plan, excel_available, fill_operations, make_cidn,
+    MAX_LINES, SHIP_FILE, SCRIPT, CidnError, build_plan, excel_available, fill_operations, load_po_extraction, make_cidn,
     shipped_so_far,
 )
 from workroom.extraction import Line
@@ -324,3 +324,17 @@ def test_build_plan_qty_code_matching_two_lines_is_refused():
                         Line(2, "OTHERMOD-01234567", "B", D("1"), D("1"), D("1"))])
     with pytest.raises(CidnError, match="두 줄"):
         build_plan(ex, {}, {"01234567": D("1")}, VAT)
+
+
+def test_cidn_points_to_a_similar_po_number_instead_of_saying_process_first(tmp_path):
+    """PO번호를 - 로 말했는데 처리기록에는 / 로 있으면 「먼저 PO 정리」가 아니라 비슷한 번호를 알려 준다(고르지는 않음)."""
+    from workroom.init_data import init_workroom
+    from workroom.records import append_record
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    init_workroom(repo, data)
+    append_record(data, {"처리일시": "2026-11-24 10:00:00", "원본파일": "lab.pdf", "원본지문": "f" * 64, "PO번호": "LAB/2026/015",
+                         "고객명": "ACME Labs", "상태": "성공", "사유": ""})
+    with pytest.raises(CidnError) as e:
+        load_po_extraction(data, "LAB-2026-015")
+    assert "비슷한 PO번호: LAB/2026/015" in str(e.value) and "먼저 PO 정리" not in str(e.value)

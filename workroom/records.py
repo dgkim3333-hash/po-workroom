@@ -186,6 +186,14 @@ def po_key(po_no: str) -> str:
     return re.sub(r"[\s\-#_/]", "", po_no).casefold()
 
 
+def similar_po_hint(data: Path, po_no: str) -> str:
+    """그 PO번호로는 없지만 표기만 다른(- / _ 공백 대소문자) 처리된 PO 가 있으면 알려 줄 글. 없으면 빈 글자. 대신 고르지는 않는다."""
+    near = list(dict.fromkeys(row.get("PO번호", "") for row in success_like_po(data, po_no) if row.get("PO번호", "") != po_no))
+    if not near:
+        return ""
+    return f"비슷한 PO번호: {', '.join(near)}. 그 번호가 맞으면 그 번호 그대로 다시 말씀해 주세요"
+
+
 def success_like_po(data: Path, po_no: str) -> list[dict]:
     """지금 성공 상태인 기록 중 PO번호 열쇠가 같은 것(표기가 조금 달라도)."""
     key = po_key(po_no)

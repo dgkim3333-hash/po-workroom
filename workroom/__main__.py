@@ -9,7 +9,7 @@
   tp-pending              읽을 Approved TP PDF 목록(JSON: 읽을파일 · 추출파일 경로 포함) + 「대기 n건」
   tp-apply <TP추출JSON> [--allow-expired]   TP 한 건을 키인 파일 · PO누적에 넣기(유효기간 지난 TP 는 사용자 확인 뒤 --allow-expired). 첫 줄 「결과: 넣음|아직 쓰지 않음|확인필요|건너뜀」
   factory-pending         읽을 공장 CI · DN · PL PDF 목록(JSON: 읽을파일 · 추출파일 경로 포함) + 「대기 n건」
-  factory-apply <공장서류추출JSON> ...   이번에 들어온 공장 서류 모두로 고객 CI · DN 을 만들고 PO누적을 고침. 첫 줄 「결과: 만듦|일부만 만듦|확인필요|건너뜀」
+  factory-apply <공장서류추출JSON> ... [--po PO번호]   이번에 들어온 공장 서류 모두로 고객 CI · DN 을 만들고 PO누적을 고침. 첫 줄 「결과: 만듦|일부만 만듦|확인필요|건너뜀」(--po: PO 가 둘 이상이라 멈췄을 때 사용자가 고른 PO)
   factory-done <공장서류추출JSON 또는 PDF> ... [--note 글]   공장 서류로 못 만들어 cidn 으로 손으로 만든 서류를 「손으로 처리함」으로 기록(다시 쓰지 않음)
   ledger-sync <PO번호>     PO누적의 출하 · 남은 수량 · 상태를 출하기록대로 다시 맞춤
   check-markup            마크업표 점검
@@ -155,6 +155,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("factory-pending")
     fa = sub.add_parser("factory-apply")
     fa.add_argument("extractions", nargs="+")
+    fa.add_argument("--po", default="")     # PO 가 둘 이상이라 멈춘 서류를 사용자가 고른 PO 로 다시
     fd = sub.add_parser("factory-done")
     fd.add_argument("paths", nargs="+")
     fd.add_argument("--note", default="")
@@ -559,7 +560,7 @@ def _run(args) -> int:
         return 0
     if args.command == "factory-apply":
         from workroom.factory_docs import apply_factory
-        result = apply_factory(repo, [Path(p) for p in args.extractions], now)
+        result = apply_factory(repo, [Path(p) for p in args.extractions], now, chosen=args.po.strip())
         print(f"결과: {result.state}")
         for made in result.made:
             print(f"PO번호: {made.po_no}")

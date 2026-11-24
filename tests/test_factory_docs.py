@@ -552,3 +552,30 @@ def test_main_prints_extraction_and_excel_ledger_errors_without_traceback(work, 
     monkeypatch.setattr("workroom.factory_docs.apply_factory", boom)
     code, out = run(capsys, "--repo", str(repo), "factory-apply", "x.json")
     assert code == 1 and str(error) in out
+
+
+# ---- 11-24 친구 흉내 시험: PO 가 둘 이상이면 사용자가 고른 PO 로 다시(손으로 만들지 않아 고객 PL 도 나옴) ----
+
+def test_plan_uses_the_po_the_user_chose_when_an_item_is_in_two_open_pos():
+    ledger = [lrow("PO-1", left="5"), lrow("PO-2", left="5")]
+    shipment = [Shipment("A", "", {F1: Decimal("3")}, [], None)]
+    with pytest.raises(FactoryDocError, match="둘 이상"):
+        plan_customer_docs(shipment, FACTORY, ledger)
+    assert [p.po_no for p in plan_customer_docs(shipment, FACTORY, ledger, chosen="po 1")] == ["PO-1"]
+    with pytest.raises(FactoryDocError, match="PO-9"):
+        plan_customer_docs(shipment, FACTORY, ledger, chosen="PO-9")      # 후보가 아닌 PO 로 돌리지 않는다
+
+
+def test_factory_apply_with_po_makes_the_ambiguous_shipment(work, capsys, monkeypatch):
+    repo, data = work
+    put_codes(data)
+    from workroom.po_ledger import update_ledger
+    update_ledger(data, NOW, lambda old: old + [lrow("PO-A", part="VTS-MFD-12", left="4"), lrow("PO-B", part="VTS-MFD-12", left="4")])
+    calls = []
+    fake_cidn(monkeypatch, calls)
+    js = str(ci_json(data, "4", code=F2)[1])
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", js)
+    assert out.splitlines()[0] == "결과: 확인필요" and "--po" in out
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", js, "--po", "PO-B")
+    assert out.splitlines()[0] == "결과: 만듦", out
+    assert [c[0] for c in calls] == ["PO-B"]

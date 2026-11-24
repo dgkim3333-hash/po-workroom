@@ -557,7 +557,9 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
         left = _clean_unfinished_po(data, po_no, now)   # 중간에 멈춘 정리가 남긴 파일 · PO누적 줄(검증2 F2)
         if left is not None:
             return left
-        return f"PO번호 {po_no} 로 처리된 기록이 없습니다"
+        from workroom.records import similar_po_hint
+        hint = similar_po_hint(data, po_no)
+        return f"PO번호 {po_no} 로 처리된 기록이 없습니다" + (f". {hint}" if hint else "")
     if has_shipments(data, po_no):   # 출하 서류가 있는 PO 는 막는다(설계 23.8). 고객에게 나간 서류를 몰래 지우지 않는다
         return SHIPPED_REFUSAL
     row = rows[-1]

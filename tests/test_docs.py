@@ -443,3 +443,14 @@ def test_install_step_2_checks_package_sites_first_and_hides_the_fix():
     box = step2[step2.index("<summary>▶ 주소가 안 열리거나"):]
     box = box[:box.index("</details>")]
     assert "$env:UV_SYSTEM_CERTS = '1'" in box and "UV_NATIVE_TLS" in box and "그대로 진행" in box
+
+
+def test_skills_cover_what_the_friend_role_play_test_found():
+    """11-24 새 Claude 가 친구처럼 문서대로 일해 본 시험에서 빈 곳: PO 가 둘 이상 · 비슷한 PO번호 · 합계 다름."""
+    cidn = _read(".claude/skills/factory-cidn/SKILL.md")
+    assert "--po \\\"<PO번호>\\\"" in cidn or '--po "<PO번호>"' in cidn
+    assert "고객 PL 이 만들어지지 않으니" in cidn
+    assert "비슷한 PO번호: …" in _read(".claude/skills/cidn-make/SKILL.md")
+    assert "`품목 금액 합과 PO 합계가 다릅니다` 이면" in _read(".claude/skills/po-process/SKILL.md")
+    for rel in (".claude/skills/po-process/references/extraction-rules.md", ".claude/skills/factory-cidn/SKILL.md"):
+        assert "화면 캡처를 주세요(`screen-update`)" not in _read(rel), rel
