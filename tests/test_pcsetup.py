@@ -180,10 +180,42 @@ def test_run_skips_servers_when_the_package_site_is_blocked(tmp_path):
     assert "막혀" in report
 
 
-def test_run_explains_what_to_do_when_no_config_exists(tmp_path):
-    env, _, _ = make_env(tmp_path)
+def test_run_explains_what_to_do_when_the_app_was_never_opened(tmp_path):
+    """앱 폴더조차 없으면(앱을 한 번도 켜지 않음) 만들지 않고 앱을 켰다 끈 뒤 다시 하라고 한다."""
+    env, local, roaming = make_env(tmp_path)
     report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe()))
-    assert "구성 편집" in report
+    assert "한 번 켜" in report and "pc-setup" in report and "구성 편집" not in report
+    assert not list(local.rglob("claude_desktop_config.json")) and not list(roaming.rglob("claude_desktop_config.json"))
+
+
+def test_run_makes_the_config_file_when_only_the_app_folder_exists(tmp_path):
+    """2026-11-24 앱 설정에서 「개발자 → 구성 편집」이 사라졌다: 앱 폴더가 있으면 설정 파일을 직접 만들어 서버를 넣는다."""
+    env, local, _ = make_env(tmp_path)
+    folder = local / "Claude-Data" / "claude_abc"
+    folder.mkdir(parents=True)
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe()))
+    config = folder / "claude_desktop_config.json"
+    assert config.is_file() and "word" in json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+    assert "새로 만들었습니다" in report
+
+
+def test_run_does_not_make_the_config_file_while_the_app_runs(tmp_path):
+    env, local, _ = make_env(tmp_path)
+    folder = local / "Claude-Data" / "claude_abc"
+    folder.mkdir(parents=True)
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe(running=lambda: True)))
+    assert not (folder / "claude_desktop_config.json").exists() and "종료" in report
+
+
+def test_new_config_goes_to_the_newest_app_folder(tmp_path):
+    env, local, roaming = make_env(tmp_path)
+    old = roaming / "Claude"
+    new = local / "Claude-Data" / "claude_abc"
+    old.mkdir()
+    new.mkdir(parents=True)
+    os.utime(old, (1_000_000, 1_000_000))
+    pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe())
+    assert (new / "claude_desktop_config.json").is_file() and not (old / "claude_desktop_config.json").exists()
 
 
 def test_run_reports_missing_programs(tmp_path):
@@ -231,7 +263,7 @@ def test_kit_instructions_match_the_work():
 
 def test_kit_guide_covers_every_manual_step():
     text = (KIT / "PC준비_안내.md").read_text(encoding="utf-8")
-    for word in ("Claude 지침", "fcoeoabgfenejglbffodgkkbkcdhcgfn", "구성 편집", "항상 허용",
+    for word in ("Claude 지침", "fcoeoabgfenejglbffodgkkbkcdhcgfn", "플러그인", "항상 허용",
                  "pc-setup", "커넥터", "확장 프로그램"):
         assert word in text
 
@@ -368,3 +400,14 @@ def test_kit_guide_matches_new_install_and_safety():
     talk = _section(text, 12)
     assert "「PO번호 ○○ 전부 출하했어. CI DN 만들어 줘」" in talk
     assert "「안전장치가 막았습니다」가 나왔을 때" in talk and "작업지시서 만들어 줘" in talk
+
+
+def test_kit_guide_has_app_settings_section():
+    """2026-11-24 대표와 앱 설정 화면을 메뉴마다 보고 정한 친구 PC 값(13절): 손으로 · Claude 에게 맡김 · 확인만."""
+    text = (KIT / "PC준비_안내.md").read_text(encoding="utf-8")
+    part = _section(text, 13)
+    for word in ("AI 모델 개선 돕기", "컴퓨터 사용 활성화", "Dispatch", "동적 워크플로우", "권한 우회 모드",
+                 "폴더 추가", "프롬프트 제안", "Remote Control", "절전", "신뢰할 수 있는 폴더", "연결된 브라우저",
+                 "기본 브라우저", "플러그인"):
+        assert word in part, word
+    assert "| 13 | Claude 앱 설정 맞추기" in text.split("## 1. ")[0]

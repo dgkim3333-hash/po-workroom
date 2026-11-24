@@ -46,6 +46,18 @@ def config_candidates(env: dict) -> list[Path]:
     return [path for path in found if path.is_file()]
 
 
+def config_folders(env: dict) -> list[Path]:
+    """설정 파일이 들어갈 앱 폴더들(앱을 한 번이라도 켜면 생긴다). 설정 파일이 아직 없을 때 쓴다."""
+    found: list[Path] = []
+    local, roaming = env.get("LOCALAPPDATA"), env.get("APPDATA")
+    if local:
+        found += sorted(Path(local).glob("Claude-Data/claude_*"))
+        found += sorted(Path(local).glob("Packages/Claude_*/LocalCache/Roaming/Claude"))
+    if roaming:
+        found.append(Path(roaming) / "Claude")
+    return [path for path in found if path.is_dir()]
+
+
 def pick_config(candidates: list[Path]) -> Path | None:
     """있는 파일 가운데 가장 최근에 바뀐 것(앱이 실제로 쓰는 파일)."""
     existing = [path for path in candidates if Path(path).is_file()]
@@ -257,9 +269,15 @@ def run(repo: Path, env: dict, home: Path, now: datetime, probe: Probe | None = 
 
     lines += ["", "2. 기본 MCP 서버"]
     config = pick_config(config_candidates(env))
+    new_config = False
+    if config is None:                       # 2026-11-24 앱 설정의 「개발자 → 구성 편집」이 사라져, 앱 폴더에 직접 만든다
+        folders = config_folders(env)
+        if folders:
+            config = max(folders, key=lambda path: path.stat().st_mtime) / CONFIG_NAME
+            new_config = True
     if config is None:
-        lines.append("   [안 함] Claude 설정 파일을 찾지 못했습니다. Claude 앱에서 「설정 → 개발자 → 구성 편집」을 한 번 누른 뒤 "
-                     "앱을 완전히 종료하고, 이 명령(pc-setup)을 다시 하세요.")
+        lines.append("   [안 함] Claude 앱 폴더를 찾지 못했습니다(앱을 아직 한 번도 켜지 않았습니다). Claude 앱을 한 번 켜서 로그인한 뒤 "
+                     "트레이에서 「종료」하고, 이 명령(pc-setup)을 다시 하세요.")
     elif probe.which("npx") is None:
         lines.append("   [안 함] Node.js 가 없어 서버를 더하지 않았습니다. Node.js 를 설치한 뒤 이 명령(pc-setup)을 다시 하세요.")
     elif not probe.reachable():
@@ -269,6 +287,9 @@ def run(repo: Path, env: dict, home: Path, now: datetime, probe: Probe | None = 
         lines.append("   [안 함] Claude 앱이 켜져 있어 설정 파일을 고치지 않았습니다. 작업 표시줄 오른쪽 트레이의 Claude 아이콘에서 "
                      "「종료」를 누른 뒤 이 명령(pc-setup)을 다시 하세요.")
     else:
+        if new_config:
+            config.write_text("{}", encoding="utf-8")
+            lines.append(f"   [함] 설정 파일이 없어 새로 만들었습니다: {config}")
         try:
             change = apply_config(config, servers, keyed, keys, Path(repo), now, probe.user())
         except PcSetupError as e:
