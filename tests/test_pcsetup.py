@@ -411,3 +411,11 @@ def test_kit_guide_has_app_settings_section():
                  "기본 브라우저", "플러그인"):
         assert word in part, word
     assert "| 13 | Claude 앱 설정 맞추기" in text.split("## 1. ")[0]
+
+
+def test_kit_guide_app_settings_has_ordered_list_with_juso_permission():
+    """2026-11-24 대표가 GitHub 화면을 보며 친구 PC 설정을 따라 할 순서표(13절 맨 위)."""
+    part = _section((KIT / "PC준비_안내.md").read_text(encoding="utf-8"), 13)
+    head = part[:part.index("### 손으로 바꿀 것")]
+    assert "한눈에" in head and "| 14 |" in head
+    assert "juso-eng" in head and "항상 허용" in head and "쓰기/삭제 도구" in head
