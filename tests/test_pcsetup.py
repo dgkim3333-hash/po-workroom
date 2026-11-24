@@ -419,3 +419,11 @@ def test_kit_guide_app_settings_has_ordered_list_with_juso_permission():
     head = part[:part.index("### 손으로 바꿀 것")]
     assert "한눈에" in head and "| 14 |" in head
     assert "juso-eng" in head and "항상 허용" in head and "쓰기/삭제 도구" in head
+
+
+def test_kit_guide_checks_code_folder_trust_with_the_safety_test():
+    """2026-11-24 대표 PC 확인: Code 탭의 폴더 신뢰는 ~/.claude.json 에 따로 기록되고 「데스크톱 앱 → 신뢰할 수 있는 폴더」 목록에는
+    들어가지 않는다. 그 목록을 확인하라고 하지 않고, 안전장치 시험으로 확인한다."""
+    part = _section((KIT / "PC준비_안내.md").read_text(encoding="utf-8"), 13)
+    assert r"`C:\dev\po-workroom` 이 있는지 확인" not in part and "누르면 들어감" not in part
+    assert "안전장치시험.csv" in part and "신뢰할 수 있는 폴더" in part
