@@ -24,6 +24,7 @@ from workroom.init_data import init_workroom
 from workroom.markup import part_key
 from workroom.po_ledger import read_ledger
 from workroom.process import process_one
+from workroom.worklock import LOCK_NAME
 from workroom.records import (
     RECORD_FILE, RecordFileError, append_record, append_record_csv, fingerprint, read_record_csv, read_records as po_records,
     work_names,
@@ -50,6 +51,8 @@ class Injector:
         except TypeError:
             return
         if not text.startswith(self.root):
+            return
+        if Path(text).name == os.path.normcase(LOCK_NAME):   # 저장 차례 표시는 데이터가 아니다(설계 24.17) — 꺼짐 지점으로 세지 않는다
             return
         self.count += 1
         self.ops.append(f"{self.count} {kind} {Path(text).name}")

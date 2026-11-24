@@ -68,6 +68,7 @@ from workroom.markup import MARKUP_FILE, MarkupError, load_markup
 from workroom.excel_out import LedgerError as BookLedgerError
 from workroom.extraction import ExtractionError
 from workroom.keyin import KeyinError
+from workroom.worklock import Busy
 from workroom.mail.issue import IssueError
 from workroom.mail.settings import MailSettingsError
 from workroom.mail.store import StoreError
@@ -1211,13 +1212,31 @@ def _run(args) -> int:
     return 2
 
 
+def _run_in_turn(args) -> int:
+    """자료 폴더를 고칠 수 있는 명령은 차례를 받아 하나씩 돈다(두 Code 창이 동시에 저장하지 않게, 설계 24.17)."""
+    from workroom.worklock import NO_LOCK, data_lock
+    if args.command in NO_LOCK:
+        return _run(args)
+    try:
+        data = data_folder(Path(args.repo))
+    except ConfigError:
+        return _run(args)                      # 자료 폴더가 아직 없다 — 명령이 스스로 알린다
+    if not data.is_dir():
+        return _run(args)
+    with data_lock(data, args.command):
+        return _run(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     args = _parser().parse_args(argv)
     try:
-        return _run(args)
+        return _run_in_turn(args)
+    except Busy as e:
+        print(str(e))
+        return 1
     except (ConfigError, MarkupError, FactoryError, FactoryDocError, LedgerError, CustomerError, CidnError, TcFillError, TpError,
             KeyinError, StoreError, TodayError, MailSettingsError, IssueError,
             ExtractionError,        # 추출 파일 오류

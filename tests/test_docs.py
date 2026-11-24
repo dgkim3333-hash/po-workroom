@@ -378,3 +378,12 @@ def test_chrome_guide_explains_popup_allow_both_ways():
     for word in ("팝업", "주소창 오른쪽", "항상 허용", "chrome://settings/content/popups", "[*.]",
                  ".co.kr", "IP", "모든 사이트", "회사 시스템 주소 하나만"):
         assert word in text, word
+
+
+def test_factory_lookup_can_also_walk_the_tc_history():
+    """2026-11-24 대표 요청: T&C 이력 185개도 크롬 확장으로 조회. 말로 한 목록만 쓰고(섞지 않음), 시스템에 없는 코드는 묻고 기록."""
+    head, body = frontmatter(SKILLS / "factory-lookup" / "SKILL.md")
+    assert "T&C 이력 공장코드 사이트에서 찾아 줘" in head
+    for word in ("factory-history --count 20", "factory-missing", "섞지 않는다", "factory-notfound", "다음 20개",
+                 "다른 일", "기다"):
+        assert word in body, word
