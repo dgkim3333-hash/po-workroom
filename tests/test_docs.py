@@ -296,7 +296,16 @@ def test_no_known_real_codes_in_repo_text():
     """친구 자료에서 나온 실제 품목코드 · 견적번호 모양이 저장소 글에 없다."""
     needles = ["0130" + "A0A", "Q4662" + "77", "PUR20" + "26", "에너" + "스터", "ENER" + "STER", "LAP-" + "TRN", "LPP-" + "TRN",
                "PW0" + "66-", "BMW" + "17-", "신한" + "은행"]
-    bad = [(p.name, n) for p in text_files() for n in needles if n in p.read_text(encoding="utf-8", errors="ignore")]
+    # 2026-11-24 대표 결정: 설치 순서 문서의 사이트 시험 준비물 한 줄(과 그 답 줄)만 예외. 다른 곳 · 다른 코드는 그대로 막는다
+    allowed = {"설치_순서.md": ("0130" + "A0A6", "BMW" + "17-16442941")}
+
+    def text_of(p):
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        for code in allowed.get(p.name, ()):
+            assert text.count(code) <= 2, (p.name, code)       # 준비물 한 줄 + 답 한 줄까지만
+            text = text.replace(code, "")
+        return text
+    bad = [(p.name, n) for p in text_files() for n in needles if n in text_of(p)]
     words = re.compile(r"\b(E" + r"ON|이" + r"온)\b")     # 실제 고객 약칭 · 이름(XEON 같은 글자 안은 괜찮음)
     bad += [(p.name, m.group(0)) for p in text_files() for m in words.finditer(p.read_text(encoding="utf-8", errors="ignore"))]
     assert bad == []
