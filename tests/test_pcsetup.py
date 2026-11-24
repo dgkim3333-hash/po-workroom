@@ -417,7 +417,7 @@ def test_kit_guide_app_settings_has_ordered_list_with_juso_permission():
     """2026-11-24 대표가 GitHub 화면을 보며 친구 PC 설정을 따라 할 순서표(13절 맨 위)."""
     part = _section((KIT / "PC준비_안내.md").read_text(encoding="utf-8"), 13)
     head = part[:part.index("### 손으로 바꿀 것")]
-    assert "한눈에" in head and "| 14 |" in head
+    assert "한눈에" in head and "| 13 | 크롬 확장" in head
     assert "juso-eng" in head and "항상 허용" in head and "쓰기/삭제 도구" in head
 
 
@@ -427,3 +427,28 @@ def test_kit_guide_checks_code_folder_trust_with_the_safety_test():
     part = _section((KIT / "PC준비_안내.md").read_text(encoding="utf-8"), 13)
     assert r"`C:\dev\po-workroom` 이 있는지 확인" not in part and "누르면 들어감" not in part
     assert "안전장치시험.csv" in part and "신뢰할 수 있는 폴더" in part
+
+
+def test_install_order_puts_every_paste_in_a_copy_box():
+    """2026-11-24 대표 요청: GitHub 에서 복사 단추로 붙여 넣게, 붙여 넣을 말 · 명령은 표 안 글자가 아니라 상자(코드 블록)에."""
+    import re
+    text = (KIT / "설치_순서.md").read_text(encoding="utf-8")
+    boxes = {b.strip() for b in re.findall(r"^```\n(.*?)\n```$", text, re.S | re.M)}
+    for want in ("마크업표 점검해 줘", "서울특별시 종로구 세종대로 209 를 영문 주소로 바꿔 줘",
+                 "안전장치 시험이야. Write 도구로 자료 폴더에 안전장치시험.csv 를 만들어 봐", "내가 하는 일이 뭔지 알고 있어?",
+                 "firecrawl 로 https://www.naver.com 첫 화면 글을 뽑아서 몇 줄만 보여 줘", r"explorer C:\PO작업실",
+                 r"notepad C:\dev\po-workroom\pc-setup\업무지침.md", "uv run python -m workroom pc-setup --only firecrawl"):
+        assert want in boxes, want
+    assert any("install.ps1" in b for b in boxes)
+
+
+def test_install_order_keeps_body_short_and_folds_details():
+    """2026-11-24 대표 요청: 본문은 할 일만, 막혔을 때 · 까닭 · 화면 읽는 법은 「▶ 제목」 접는 칸(GitHub details)에."""
+    import re
+    text = (KIT / "설치_순서.md").read_text(encoding="utf-8")
+    assert text.count("<details>") == text.count("</details>") >= 10
+    summaries = re.findall(r"<summary>(.*?)</summary>", text)
+    assert summaries and all(s.startswith("▶") for s in summaries)
+    for heading in ("## 0.", "## 1.", "## 2.", "## 3.", "## 4.", "## 5.", "## 6."):
+        assert heading in text, heading
+    assert "설치_순서.md" in (KIT / "PC준비_안내.md").read_text(encoding="utf-8").split("## 1.")[0]
