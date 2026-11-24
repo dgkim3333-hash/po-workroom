@@ -129,6 +129,10 @@ def read_history(path: Path) -> list[HistoryPo]:
     고객 이름과 PO번호가 함께 적힌 줄이 PO 의 첫 줄이고, 고객 이름이 빈 줄은 바로 위 PO 의 다음 줄이다(PO번호 칸에 설명 글이
     적힌 줄도 있다). 중간에 다시 나오는 머리글 줄과 TOTAL 줄에서 PO 가 끝난다. 수량 · 금액이 빈 줄은 품목이 아닌 메모로 보고
     건너뛰고, 정확한 값을 알 수 없는 줄은 그 PO 의 problems 에 적는다(등록하지 않는다). 파일은 고치지 않는다.
+
+    품목 줄을 소리 없이 빠뜨리지 않는다(11-24 실제 이력 대조): 머리글 · TOTAL 뒤에 PO번호 · 고객 이름 없이 먼저 나온 품목 줄은
+    다음 PO 의 앞줄로 붙이고, 첫 줄에 고객 이름이 빈 PO 도 남긴다. 둘 다 어느 PO 것인지 · 누구 것인지 확실하지 않으므로
+    problems 에 적어 등록하지 않는다(공장코드 목록에는 그 품목이 나온다).
     """
     try:
         wb = openpyxl.load_workbook(io.BytesIO(Path(path).read_bytes()), data_only=True, read_only=True)
@@ -151,33 +155,51 @@ def read_history(path: Path) -> list[HistoryPo]:
                 return r[i] if i is not None and i < len(r) else None
 
             current: HistoryPo | None = None
+            orphans: list[HistoryLine] = []                         # PO 첫 줄보다 먼저 나온 품목 줄
+            orphan_rows: list[int] = []
             for no, r in enumerate(rows[head_at + 1:], start=head_at + 2):
                 po = _text(cell(r, "Customer PO Num"))
                 customer = _text(cell(r, "Customer Name"))
                 part = _text(cell(r, "ITEM CODE"))
                 if po == "Customer PO Num" or part == "ITEM CODE" or (po and "TOTAL" in po.upper()):
                     current = None                                  # 다시 나온 머리글 · 합계 줄
+                    orphans, orphan_rows = [], []
                     again = _amount_column(r)
                     if again is not None and again[0] == amount_at:  # 붙여 넣은 다음 묶음의 통화(달러 PO 묶음 등)
                         currency = again[1]
                     continue
-                if po and customer:
+                if po and (customer or current is None):
                     current = HistoryPo(po, customer, _day(cell(r, "YYYYMMDD")), _text(cell(r, "PJT/USD")),
                                         _text(cell(r, "eOPF")), ws.title, no, currency=currency)
                     found.append(current)
-                if current is None or not part:
+                    if not customer:
+                        current.problems.append(f"{ws.title} {no}번째 줄: PO 첫 줄에 고객 이름이 비어 있어 누구의 PO 인지 확실하지 않습니다"
+                                                "(T&C 이력의 고객 이름을 채운 뒤 다시 하세요)")
+                    if orphans:
+                        current.lines[:0] = orphans
+                        current.problems.append(f"{ws.title} {', '.join(map(str, orphan_rows))}번째 줄: PO번호 · 고객 이름이 없는 품목 줄이 "
+                                                "이 PO 첫 줄보다 먼저 있어 이 PO 것인지 확실하지 않습니다(T&C 이력을 확인해 주세요)")
+                        orphans, orphan_rows = [], []
+                if not part:
                     continue
                 qty = _number(cell(r, "q'ty"))
                 amount = _number(r[amount_at] if amount_at < len(r) else None)
                 if qty is None or amount is None:
                     continue                                        # 수량이나 금액이 빈 줄: 품목이 아닌 메모
+                if (isinstance(qty, str) or isinstance(amount, str)) and current is None:
+                    continue                                        # PO 첫 줄 전의 알 수 없는 줄(다음 PO 에 붙일 값이 없다)
                 if isinstance(qty, str) or isinstance(amount, str):
                     current.problems.append(f"{ws.title} {no}번째 줄({part}): " + "; ".join(
                         f"{name} {why}" for name, why in (("수량", qty), ("금액", amount)) if isinstance(why, str)))
                     continue
                 raw_part = cell(r, "ITEM CODE")
-                current.lines.append(HistoryLine(part, _text(cell(r, "Item Description")), qty, amount,
-                                                 isinstance(raw_part, (int, float)) and not isinstance(raw_part, bool)))
+                line = HistoryLine(part, _text(cell(r, "Item Description")), qty, amount,
+                                   isinstance(raw_part, (int, float)) and not isinstance(raw_part, bool))
+                if current is None:                                 # 아직 PO 첫 줄 전 — 다음 PO 에 붙인다
+                    orphans.append(line)
+                    orphan_rows.append(no)
+                else:
+                    current.lines.append(line)
     finally:
         wb.close()
     return [p for p in found if p.lines or p.problems]     # 줄이 모두 애매한 PO 도 남겨 등록 때 까닭을 알린다

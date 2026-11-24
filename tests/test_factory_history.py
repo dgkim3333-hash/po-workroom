@@ -138,3 +138,10 @@ def test_numeric_cell_code_leaves_the_odd_list_once_its_zero_filled_code_is_hand
     assert [c.code for c in odd] == ["LPP-WIT-EXP"] and known == 1
     todo, odd, known, skipped = history_codes(pos, {}, {"03456789"})
     assert [c.code for c in odd] == ["LPP-WIT-EXP"] and skipped == 1
+
+
+def test_an_eight_letter_word_is_not_an_item_code():
+    """숫자가 하나도 없는 8글자 영어 낱말(서비스 줄 설명 등)은 품목코드가 아니다(11-24 실제 이력 대조)."""
+    assert clean_code("SERVICES for site", False)[0] == ""
+    assert clean_code("PACKAGES", False)[0] == ""
+    assert clean_code("0411ABCD", False) == ("0411ABCD", "")

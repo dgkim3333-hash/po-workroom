@@ -90,3 +90,26 @@ def test_rows_for_po():
     assert (first.ordered, first.shipped, first.left, first.status, first.keyin) == (Decimal("10"), Decimal("0"), Decimal("10"), OPEN, "키인_PO-1001.xlsx")
     assert rows[1].factory == "" and rows[1].spec == ""
 
+
+
+# ---- 11-24 안 지나간 길 검사: 사람이 PO누적 칸에 무언가 적으면 영어 오류가 아니라 쉬운 안내 ----
+
+@pytest.mark.parametrize("col, value", [(4, None), (4, "1번"), (8, "열 개")])
+def test_a_hand_edited_ledger_row_gives_a_plain_message(tmp_path, col, value):
+    make(tmp_path, [row(), row(line=2)])
+    path = tmp_path / ACCUM_DIR / ACCUM_FILE
+    wb = openpyxl.load_workbook(path)
+    wb.active.cell(3, col).value = value
+    wb.save(path)
+    with pytest.raises(LedgerError, match="3번째 줄"):
+        read_ledger(tmp_path)
+
+
+def test_a_memo_only_row_in_the_ledger_gives_a_plain_message(tmp_path):
+    make(tmp_path, [row()])
+    path = tmp_path / ACCUM_DIR / ACCUM_FILE
+    wb = openpyxl.load_workbook(path)
+    wb.active.cell(3, 2).value = "다음 주 확인"
+    wb.save(path)
+    with pytest.raises(LedgerError, match="3번째 줄.*지우"):
+        read_ledger(tmp_path)

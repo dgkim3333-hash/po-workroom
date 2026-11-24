@@ -339,3 +339,32 @@ def test_register_po_refuses_more_than_excel_digits(work):  # noqa: F811
     with pytest.raises(HistoryError, match="15자리"):
         register_po(data, "ACME-PO-66", NOW)
     assert not [r for r in read_ledger(data) if r.po_no == "ACME-PO-66"]
+
+
+# ---- 11-24 실제 이력 대조 시험에서: 줄을 소리 없이 빠뜨리지 않는다 ----
+
+def _row(customer, po, part, amount, qty, date_=None):
+    return ["", date_, customer, po, "THERMAL", None, part, "", amount, 0.03, None, None, qty, None, None, None, None, None]
+
+
+def test_lines_written_above_the_po_number_row_are_kept_but_the_po_is_not_registered(work):  # noqa: F811
+    """머리글 · TOTAL 바로 뒤에 PO번호 · 고객 이름 없이 품목 줄이 먼저 오고, 셋째 줄에 PO번호가 적힌 묶음."""
+    _, data = work
+    total = ["", None, None, "TOTAL(KRW)", None, None, None, None, 1, None, None, None, None, None, None, None, None, None]
+    path = put_history(data, [HEAD, _row("ACME", "ACME-PO-1", "VTS-CDU-300", 100, 1, datetime(2026, 3, 1)), total,
+                               _row(None, None, "VTS-MFD-12", 200, 2), _row(None, None, "VTS-QD-DN25", 300, 3),
+                               _row("ACME", "ACME-PO-2", "VTS-SENS-LEAK", 400, 4, datetime(2026, 3, 2)), total])
+    pos = {p.po_no: p for p in read_history(path)}
+    assert [l.part for l in pos["ACME-PO-2"].lines] == ["VTS-MFD-12", "VTS-QD-DN25", "VTS-SENS-LEAK"]
+    assert pos["ACME-PO-2"].problems and "확실하지 않" in pos["ACME-PO-2"].problems[0]
+    assert pos["ACME-PO-1"].problems == []
+
+
+def test_a_po_whose_first_row_has_no_customer_is_not_dropped(work):  # noqa: F811
+    _, data = work
+    total = ["", None, None, "TOTAL(KRW)", None, None, None, None, 1, None, None, None, None, None, None, None, None, None]
+    path = put_history(data, [HEAD, _row("ACME", "ACME-PO-1", "VTS-CDU-300", 100, 1, datetime(2026, 3, 1)), total,
+                               _row(None, "ACME-PO-3", "VTS-MFD-12", 200, 2, datetime(2026, 3, 5)), _row(None, None, "VTS-QD-DN25", 300, 3)])
+    pos = {p.po_no: p for p in read_history(path)}
+    assert [l.part for l in pos["ACME-PO-3"].lines] == ["VTS-MFD-12", "VTS-QD-DN25"]
+    assert pos["ACME-PO-3"].problems and "고객 이름" in pos["ACME-PO-3"].problems[0]

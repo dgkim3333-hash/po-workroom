@@ -493,8 +493,12 @@ def run_excel_job(job: dict) -> tuple[bool, str]:
             done = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
                                    "-Job", str(job_file)], capture_output=True, timeout=300)
         except subprocess.TimeoutExpired:
-            return False, "엑셀이 5분 안에 끝나지 않았습니다"
-    return done.returncode == 0, (done.stdout or b"").decode("mbcs", "replace")
+            return False, ("엑셀이 5분 안에 끝나지 않았습니다. 엑셀에 정품 인증 · 처음 실행 · 보안 경고 같은 창이 떠 있는지 보고 "
+                           "닫은 뒤 다시 하세요")
+    text = (done.stdout or b"").decode("mbcs", "replace")
+    if done.returncode != 0 and done.stderr:     # 스크립트가 엑셀을 켜기도 전에 멈추면(보안 정책 · 엑셀 등록 문제) 이유는 stderr 에만 있다
+        text += " " + done.stderr.decode("mbcs", "replace")
+    return done.returncode == 0, text
 
 
 def sync_hint(po_no: str) -> str:
@@ -710,8 +714,16 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
                      "프로그램이 지우지 않았으니 양식에서 직접 고치세요")
     problems = [] if failed else _verify(xlsx, ex.po_no, plan)
     if failed or problems or not pdf.exists():
+        held = []
         for path in (xlsx, pdf):
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except PermissionError:                  # 멈춘 엑셀이 파일을 잡고 있다(다음에 같은 말을 하면 백업으로 옮기고 다시 만든다)
+                held.append(path.name)
+        if held:
+            raise CidnError(f"엑셀로 양식을 채우지 못했습니다: {detail}. 반쯤 만든 파일({', '.join(held)})을 엑셀이 잡고 있어 지우지 "
+                            "못했습니다. 엑셀을 모두 닫은 뒤(안 닫히면 PC 를 다시 시작) 같은 말을 다시 하면 그 파일은 백업 폴더로 "
+                            "옮기고 다시 만듭니다")
         if failed:
             raise CidnError(f"엑셀로 양식을 채우지 못했습니다: {detail}")
         raise CidnError("엑셀이 계산한 값이 프로그램 계산과 달라 파일을 지웠습니다(양식이 바뀌었을 수 있음): "

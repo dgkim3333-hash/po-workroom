@@ -372,6 +372,9 @@ def make_pl(repo: Path, customer_shipment: "CustomerShipment", factory: dict[str
         except BaseException:                      # 어떤 실패든 반쯤 만든 파일을 남기지 않는다
             for xlsx, pdf in made:
                 for path in (xlsx, pdf, xlsx.with_name(xlsx.name + ".tmp")):
-                    path.unlink(missing_ok=True)
+                    try:
+                        path.unlink(missing_ok=True)
+                    except PermissionError:          # 멈춘 엑셀이 잡고 있으면 남긴다(원래 오류를 가리지 않게)
+                        pass
             raise
     return made

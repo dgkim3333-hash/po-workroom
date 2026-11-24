@@ -93,13 +93,18 @@ def _read(path: Path) -> list[LedgerRow]:
     wb = _open(path)
     try:
         rows: list[LedgerRow] = []
-        for r in wb[ACCUM_SHEET].iter_rows(min_row=2, values_only=True):
+        for no, r in enumerate(wb[ACCUM_SHEET].iter_rows(min_row=2, values_only=True), start=2):
             if all(v is None for v in r):
                 continue
             v = list(r) + [None] * (len(ACCUM_COLUMNS) - len(r))
-            rows.append(LedgerRow(_text(v[0]), _text(v[1]), _date(v[2]), int(v[3]), _text(v[4]), _text(v[5]), _text(v[6]),
-                                  _qty(v[7]), _qty(v[8]), _qty(v[9]), _text(v[10]), _text(v[11]), _text(v[12]), _text(v[13]),
-                                  _text(v[14])))
+            try:
+                rows.append(LedgerRow(_text(v[0]), _text(v[1]), _date(v[2]), int(v[3]), _text(v[4]), _text(v[5]), _text(v[6]),
+                                      _qty(v[7]), _qty(v[8]), _qty(v[9]), _text(v[10]), _text(v[11]), _text(v[12]), _text(v[13]),
+                                      _text(v[14])))
+            except (TypeError, ValueError, ArithmeticError):     # 사람이 칸에 메모 · 글자를 적음(11-24 안 지나간 길 검사)
+                raise LedgerError(f"{ACCUM_FILE} 의 {no}번째 줄에 프로그램이 읽을 수 없는 값이 있습니다(줄 번호 · 수량 칸에 글자나 빈칸, "
+                                  "또는 메모만 적힌 줄). PO누적은 프로그램이 고치는 표라 직접 적지 않습니다. 엑셀에서 그 줄에 적은 것을 "
+                                  "지우고(또는 되돌리고) 저장한 뒤 다시 말씀해 주세요. 모르겠으면 대표에게 알려 주세요") from None
         return rows
     finally:
         wb.close()

@@ -396,3 +396,41 @@ def test_whole_po_total_shows_like_the_po_total():
     digits = {o["addr"]: o["digits"] for o in fill_operations(build_plan(no_vat, {}, None, VAT), "PO-1", None)
               if o["op"] == "decimals" and o["sheet"] == "CI"}
     assert digits["I29"] == 0                         # 부가세 없는 PO: PO 합계 = 공급가액 → 그 모양
+
+
+# ---- 11-24 안 지나간 길 검사: 엑셀이 켜지지 않거나 멈출 때 ----
+
+def test_excel_job_failure_shows_what_powershell_said(monkeypatch):
+    import subprocess
+    from workroom.cidn import run_excel_job
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", "엑셀 COM 등록 오류".encode("mbcs")))
+    ok, text = run_excel_job({"xlsx": "x", "pdf": "y", "pdf_sheets": [], "ops": []})
+    assert not ok and "엑셀 COM 등록 오류" in text
+
+
+def test_excel_timeout_tells_to_look_for_an_excel_window(monkeypatch):
+    import subprocess
+    from workroom.cidn import run_excel_job
+
+    def slow(*a, **k):
+        raise subprocess.TimeoutExpired(a, 300)
+    monkeypatch.setattr(subprocess, "run", slow)
+    ok, text = run_excel_job({"xlsx": "x", "pdf": "y", "pdf_sheets": [], "ops": []})
+    assert not ok and "5분" in text and "창" in text
+
+
+def test_half_made_file_held_by_a_stuck_excel_gives_a_plain_message(tmp_path, capsys, monkeypatch):
+    from tests.test_cli import run
+    from pathlib import Path
+    from tests.test_crash_safety import _golden
+    repo, data = _golden(tmp_path, capsys, monkeypatch)
+    monkeypatch.setattr("workroom.cidn.run_excel_job", lambda job: (False, "엑셀이 5분 안에 끝나지 않았습니다"))
+    real_unlink = Path.unlink
+
+    def held(self, missing_ok=False):
+        if self.suffix == ".xlsx" and self.parent.name == "CIDN출력":
+            raise PermissionError(32, "다른 프로세스가 사용 중")
+        return real_unlink(self, missing_ok=missing_ok)
+    monkeypatch.setattr(Path, "unlink", held)
+    code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
+    assert code == 1 and "Traceback" not in out and "엑셀을 모두 닫" in out, out

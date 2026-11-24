@@ -42,7 +42,7 @@ def clean_code(part: str, numeric: bool) -> tuple[str, str]:
     text = str(part or "").strip()
     first = text.split()[0] if text.split() else ""
     key = item_code(first)
-    if _CLEAN.fullmatch(key):
+    if _CLEAN.fullmatch(key) and any(ch.isdigit() for ch in key):   # 숫자 없는 8글자 영어 낱말(SERVICES 등)은 코드가 아니다
         at = first.casefold().find(key)
         return (first[at:at + len(key)] if at >= 0 else first), ""
     if numeric and text.isdigit() and len(text) < CODE_LENGTH:
