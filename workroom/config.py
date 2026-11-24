@@ -169,8 +169,15 @@ def data_folder(repo: Path) -> Path:
         except UnicodeDecodeError:
             raise ConfigError(f"{LOCATION_FILE} 의 글자를 읽지 못했습니다. 메모장에서 열어 「UTF-8」로 저장하거나 "
                               "설치(init)를 다시 하세요") from None
-    if not text:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
         raise ConfigError(f"{LOCATION_FILE} 가 비어 있습니다. 설치(init)를 다시 하세요")
+    if len(lines) > 1:
+        raise ConfigError(f"{LOCATION_FILE} 에는 자료 폴더 경로 한 줄만 적어야 합니다(지금 {len(lines)}줄). "
+                          "메모 줄을 지우거나 설치(init)를 다시 하세요")
+    text = lines[0]
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":   # 탐색기 「경로로 복사」는 따옴표로 감싼다(검증6)
+        text = text[1:-1].strip()
     return Path(text)
 
 

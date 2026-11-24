@@ -19,9 +19,13 @@ STALE_SECONDS = 30 * 60     # 이보다 오래된 표시는 남은 것으로 본
 YOUNG_SECONDS = 10          # 내용이 없거나 깨진 표시라도 이보다 새것이면 앞 명령이 막 쓰는 중으로 보고 기다린다
 NO_LOCK = {
     "init", "pc-setup", "samples", "about", "memo-path", "site-wait", "site-method",
-    "mail-take", "mail-find", "mail-show", "mail-note", "mail-issue-of", "mail-check", "mail-company", "mail-me",
-    "mail-domain", "mail-done",
+    "mail-show", "mail-issue-of", "mail-check",
 }
+# 메일 폴더만 고치는 메일 명령은 메일 명령끼리만 차례를 지킨다(메일 폴더 안의 표시, PO 일을 막지 않음).
+# 동시에 하면 메일설정의 한쪽 기억이 빠지거나 메일기록 줄이 겹쳤다(검증6).
+MAIL_LOCK = {"mail-take", "mail-find", "mail-note", "mail-company", "mail-me", "mail-domain", "mail-done"}
+DENIED_TRIES = 50           # 표시를 만들 때 「권한 없음」을 몇 번까지 참나(지워지는 중인 파일이면 곧 풀린다)
+LATE: list[str] = []        # 오류로 끝난 명령의 「기다렸다」 알림 — main 이 오류 글 뒤에 찍는다
 
 
 class Busy(Exception):
@@ -94,9 +98,18 @@ def data_lock(data: Path, command: str, wait_seconds: float | None = None, alive
     me = json.dumps({"pid": os.getpid(), "명령": command, "시작": now()}, ensure_ascii=False)
     waited = 0.0
     whom = ""
+    denied = 0
     while True:
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except PermissionError:
+            # Windows 는 지워지는 중인 표시를 만들려 하면 「권한 없음」을 낸다 — 잠깐 뒤 다시(검증6).
+            # 폴더에 쓸 수 없는 경우면 계속 같으므로 몇 번 뒤 그대로 올린다(main 이 쉬운 말로 알림).
+            denied += 1
+            if denied >= DENIED_TRIES:
+                raise
+            sleep(0.1)
+            continue
         except FileExistsError:
             body = _holder(path)
             if body is None:
@@ -125,11 +138,19 @@ def data_lock(data: Path, command: str, wait_seconds: float | None = None, alive
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(me)
         break
+    failed = False
     try:
         yield
+    except BaseException:
+        failed = True
+        raise
     finally:
         if waited:
-            print(f"알림: 다른 일({whom})이 자료 폴더에 저장하는 중이라 {int(waited)}초 기다렸다가 했습니다", flush=True)
+            note = f"알림: 다른 일({whom})이 자료 폴더에 저장하는 중이라 {int(waited)}초 기다렸다가 했습니다"
+            if failed:
+                LATE.append(note)                          # 오류 글보다 먼저 찍히지 않게(스킬은 첫 줄을 결과로 읽음, 검증6)
+            else:
+                print(note, flush=True)
         body = _holder(path)
         if body is not None and body.get("pid") == os.getpid() and body.get("명령") == command:
             for _ in range(5):                             # 다른 창이 막 읽는 중이면 잠깐 뒤 다시(못 지우면 꺼진 뒤 다음 명령이 치운다)

@@ -5,8 +5,6 @@
 기록은 줄을 덧붙이기만 하고, 같은 방식은 가장 나중 줄이 이긴다. 단 「안 됨」은 되살리지 않는다(설계 24.15):
 「안 됨」 뒤의 「됨」은 기록하지 않고, 파일에 「됨」 줄이 더 있어도 「안 됨」이 남는다. 되살리기는 대표가 csv 에서 그 줄을 지운다.
 """
-import csv
-import io
 import random
 import re
 import time
@@ -61,17 +59,17 @@ def state_name(text: str) -> str:
 
 def states(data: Path) -> dict[str, MethodState]:
     """방식마다 가장 나중 기록. 기록이 없는 방식은 빠진다."""
+    from workroom.records import read_record_csv
     path = Path(data) / RECORD_FILE
     found: dict[str, MethodState] = {}
-    if not path.exists():
+    if not path.exists() or path.stat().st_size == 0:
         return found
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
-            method = row.get("방식", "")
-            if method in ORDER:
-                if found.get(method) and found[method].state == FAILED and row.get("상태", "") != FAILED:
-                    continue          # 「안 됨」은 뒤의 「됨」으로 되살아나지 않는다
-                found[method] = MethodState(row.get("상태", ""), row.get("기록일시", ""), row.get("이유", ""))
+    for row in read_record_csv(path, ["방식", "상태"]):      # 글자 깨짐 · 잘림은 큰 기록과 같게 쉬운 안내로 멈춤(검증6)
+        method = row.get("방식", "")
+        if method in ORDER:
+            if found.get(method) and found[method].state == FAILED and row.get("상태", "") != FAILED:
+                continue          # 「안 됨」은 뒤의 「됨」으로 되살아나지 않는다
+            found[method] = MethodState(row.get("상태", ""), row.get("기록일시", ""), row.get("이유", ""))
     return found
 
 
@@ -97,16 +95,13 @@ def record(data: Path, method: str, state: str, reason: str, now: datetime) -> N
     if state == WORKS and states(data).get(method, MethodState("", "", "")).state == FAILED:
         raise SiteMethodError(f"{method} 는 이미 「안 됨」으로 기록되어 있어 「됨」으로 되살리지 않습니다. "
                               f"다시 쓰려면 대표에게 알려 주세요(대표가 {RECORD_FILE} 에서 그 줄을 지웁니다)")
+    from workroom.records import append_record_csv
     path = Path(data) / RECORD_FILE
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\r\n")
-    new = not path.exists() or path.stat().st_size == 0
-    if new:
-        writer.writerow(COLUMNS)
-    writer.writerow([now.strftime("%Y-%m-%d %H:%M"), method, state, reason])
     try:
-        with open(path, "ab") as f:
-            f.write((b"\xef\xbb\xbf" if new else b"") + buffer.getvalue().encode("utf-8"))
+        if path.exists() and path.stat().st_size == 0:
+            path.unlink()                                  # 빈 파일은 처음처럼(머리글부터)
+        append_record_csv(path, COLUMNS, ["방식", "상태"],  # 끝 줄바꿈 없는 파일도 앞 줄에 붙지 않게(큰 기록과 같게, 검증6)
+                          [{"기록일시": now.strftime("%Y-%m-%d %H:%M"), "방식": method, "상태": state, "이유": reason}])
     except PermissionError as e:
         raise SiteMethodError(f"{RECORD_FILE} 가 엑셀에 열려 있어 기록하지 못했습니다. 닫고 다시 하세요") from e
 

@@ -312,6 +312,30 @@ class TpUse:
     fill: TpFill
 
 
+def _used_elsewhere(data: Path, latest: dict[str, dict], new_rows: list[LedgerRow], po_no: str, today: date) -> list[str]:
+    """이미 다른 PO 에 「넣음」인 TP 가 이 PO 와도 똑같이 맞으면 알림(검증6).
+
+    TP 를 PO 보다 먼저 받으면 먼저 정리한 PO 에 들어가고, 똑같은 PO 를 나중에 정리할 때는 TP 가 이미 쓰여 맞춰 보지 않는다.
+    TP 를 나중에 받았다면 「맞는 PO 가 둘 이상」으로 넣지 않았을 경우이므로, 어느 PO 의 TP 인지 사람이 확인하게 알린다(아무것도 바꾸지 않음).
+    """
+    if not new_rows:
+        return []
+    present = _present_prints(data)
+    notes: list[str] = []
+    for print_, rec in latest.items():
+        other = rec.get("PO번호", "")
+        if rec.get("상태") != USED or not other or other == po_no or print_ not in present:
+            continue
+        try:
+            doc = load_tp(work_names(data, print_)[1])
+        except TpError:
+            continue
+        if doc.fingerprint == print_ and match_tp(doc, new_rows, today, allow_expired=True).po_no == po_no:
+            notes.append(f"TP {doc.q_no} 는 이미 PO {other} 에 넣었는데 이 PO({po_no})와도 똑같이 맞습니다. "
+                         f"어느 PO 의 TP 인지 확인해 주세요(이 PO 에는 넣지 않았습니다)")
+    return notes
+
+
 def use_waiting_tp(data: Path, new_rows: list[LedgerRow], today: date) -> tuple["TpUse | None", list[str]]:
     """TP기록에서 「아직 쓰지 않음」인 TP 를 PO누적 전체 + 이 PO(아직 PO누적에 없는 줄들)와 맞춰 본다.
 
@@ -320,9 +344,10 @@ def use_waiting_tp(data: Path, new_rows: list[LedgerRow], today: date) -> tuple[
     유효기간이 지난 TP 가 이 PO 에 맞으면(이미 tp-pending 에서 알렸어도) 한 줄 알린다.
     """
     latest = latest_tp(data)
-    if not any(row.get("상태") in (WAIT, EXPIRED, CHECK) for row in latest.values()):
-        return None, []
     po_no = new_rows[0].po_no if new_rows else ""
+    used = _used_elsewhere(data, latest, new_rows, po_no, today)
+    if not any(row.get("상태") in (WAIT, EXPIRED, CHECK) for row in latest.values()):
+        return None, used
     busy = applying_pos(latest)
     try:
         ledger = [row for row in read_ledger(data) if row.po_no != po_no and row.po_no not in busy] + list(new_rows)
@@ -330,7 +355,7 @@ def use_waiting_tp(data: Path, new_rows: list[LedgerRow], today: date) -> tuple[
         return None, [f"{ACCUM_FILE} 를 읽지 못해 아직 쓰지 않은 TP 를 맞춰 보지 않았습니다: {e}"]
     others: dict = {}
     claims, expired = waiting_claims(data, ledger, today, latest, states=(WAIT, CHECK, EXPIRED), others=others)
-    notes: list[str] = []
+    notes: list[str] = list(used)
     for doc, held in others.get("held", []):
         if latest.get(doc.fingerprint, {}).get("상태") == WAIT:
             notes.append(f"아직 쓰지 않은 TP {doc.q_no} 는 이미 PO {', '.join(held)} 에 들어 있어 넣지 않았습니다. "

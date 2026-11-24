@@ -371,6 +371,26 @@ def resolve_address(data: Path, template: Path, ex: Extraction) -> tuple[str | N
     return None, notes
 
 
+def ship_mismatch(rows: list[dict], po_no: str, part_keys: set[str]) -> str:
+    """출하기록에서 이 PO 와 어긋난 줄(엑셀로 열어 저장해 앞 0 이 빠지거나 날짜로 바뀐 품목 · PO번호, 검증6). 없으면 빈 글.
+
+    그런 줄을 모르는 품목 · 다른 PO 로 보면 이미 나간 수량을 빼지 않고 다시 출하하거나 PO누적 출하를 0 으로 되돌린다.
+    """
+    for row in rows:
+        other = str(row.get("PO번호", "") or "").strip()
+        if other != po_no and other and (other.isdigit() or po_no.isdigit()) and other.lstrip("0") == po_no.lstrip("0"):
+            return (f"{SHIP_FILE} 에 PO번호가 「{other}」로 적힌 줄이 있습니다(PO {po_no} 의 앞 0 이 빠진 것 같습니다)")
+        if other == po_no and part_keys and part_key(row.get("파트넘버", "")) not in part_keys:
+            return (f"{SHIP_FILE} 의 PO {po_no} 줄에 PO 에 없는 품목 「{row.get('파트넘버', '')}」가 있습니다"
+                    "(앞 0 이 빠졌거나 날짜로 바뀐 것 같습니다)")
+    return ""
+
+
+def ship_mismatch_text(what: str) -> str:
+    return (f"{what}. {SHIP_FILE} 를 엑셀로 열었다가 저장하면 이렇게 바뀔 수 있습니다. 이미 나간 수량을 잘못 셀 수 있어 "
+            "아무것도 만들거나 고치지 않았습니다. 대표에게 알려 주세요(백업 폴더에 출하기록 사본이 있으면 그것으로 되돌릴 수 있습니다)")
+
+
 def shipped_so_far(data: Path, po_no: str) -> tuple[dict[str, Decimal], int]:
     """출하기록에서 그 PO 의 품목별 출하 수량 합과 마지막 회차."""
     shipped: dict[str, Decimal] = {}
@@ -696,6 +716,9 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
     if not excel_available():
         raise CidnError("이 PC 에 엑셀이 없어 CI · DN 을 만들 수 없습니다")
 
+    bad = ship_mismatch(_ship_rows(data), po_no, {part_key(line.part) for line in ex.lines})
+    if bad:
+        raise CidnError(ship_mismatch_text(bad))
     shipped, rounds = shipped_so_far(data, po_no)
     if sync_ledger and not rounds:
         _need_ledger_rows(data, ex.po_no)

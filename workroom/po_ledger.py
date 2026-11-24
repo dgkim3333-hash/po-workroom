@@ -168,14 +168,19 @@ def resync_po(data: Path, now: datetime, po_no: str, refresh: "set[str] | frozen
     PO누적이 없거나 그 PO 의 줄이 없으면 아무것도 쓰지 않고 빈 목록. 엑셀에 열려 있으면 LedgerError.
     ship_rows: 출하기록 대신 쓸 줄들(cidn-cancel 이 출하기록을 고치기 전에 뺀 회차 없이 맞출 때).
     """
-    from workroom.cidn import _ship_rows      # cidn 이 이 모듈을 부르므로 여기서 읽는다
+    from workroom.cidn import _ship_rows, ship_mismatch, ship_mismatch_text   # cidn 이 이 모듈을 부르므로 여기서 읽는다
     from workroom.markup import part_key
     path = ledger_path(data)
-    if not path.exists() or not any(row.po_no == po_no for row in _read(path)):
+    have = [row for row in _read(path) if row.po_no == po_no] if path.exists() else []
+    if not have:
         return []
+    records = _ship_rows(data) if ship_rows is None else ship_rows
+    bad = ship_mismatch(records, po_no, {part_key(row.part) for row in have})
+    if bad:
+        raise LedgerError(ship_mismatch_text(bad))
     shipped: dict[str, Decimal] = {}
     last: dict[str, str] = {}
-    for rec in (_ship_rows(data) if ship_rows is None else ship_rows):
+    for rec in records:
         if rec.get("PO번호") != po_no:
             continue
         key = part_key(rec.get("파트넘버", ""))

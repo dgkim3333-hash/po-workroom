@@ -4,7 +4,6 @@ Claude 가 그 코드들을 복사 상자로 보여 주고, 친구가 회사 시
 어디까지 했는지는 공장코드표가 기억한다(넣은 코드는 다음 묶음에서 빠진다). 회사 시스템에 없는 코드는 친구가 말할 때만
 `공장코드못찾음.csv` 에 적어 다음 묶음에서 뺀다. T&C 이력 파일은 읽기만 한다.
 """
-import csv
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -89,11 +88,12 @@ def history_codes(pos: list[HistoryPo], table: dict[str, FactoryCode], skipped: 
 
 def read_notfound(data: Path) -> set[str]:
     """못 찾음으로 기록한 고객 품목코드(item_code 열쇠)."""
+    from workroom.records import read_record_csv
     path = Path(data) / NOTFOUND_FILE
-    if not path.exists():
+    if not path.exists() or path.stat().st_size == 0:
         return set()
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        return {item_code(row.get("고객품목코드")) for row in csv.DictReader(f) if (row.get("고객품목코드") or "").strip()}
+    return {item_code(row.get("고객품목코드")) for row in read_record_csv(path, ["고객품목코드"])
+            if (row.get("고객품목코드") or "").strip()}
 
 
 def add_notfound(data: Path, codes: list[str], reason: str, now: datetime) -> list[str]:
@@ -116,14 +116,12 @@ def add_notfound(data: Path, codes: list[str], reason: str, now: datetime) -> li
             have.add(key)
             new.append(code)
     if new:
-        fresh = not path.exists()
+        from workroom.records import append_record_csv
         try:
-            with open(path, "a", encoding="utf-8-sig" if fresh else "utf-8", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=NOTFOUND_FIELDS)
-                if fresh:
-                    writer.writeheader()
-                for code in new:
-                    writer.writerow({"날짜": now.strftime("%Y-%m-%d %H:%M"), "고객품목코드": code, "이유": reason})
+            if path.exists() and path.stat().st_size == 0:
+                path.unlink()                              # 빈 파일은 처음처럼(머리글부터)
+            append_record_csv(path, NOTFOUND_FIELDS, ["고객품목코드"],          # 끝 줄바꿈 없는 파일 · 망가진 파일도 큰 기록과 같게(검증6)
+                              [{"날짜": now.strftime("%Y-%m-%d %H:%M"), "고객품목코드": code, "이유": reason} for code in new])
         except PermissionError:
             raise NotFoundError(f"{NOTFOUND_FILE} 이 엑셀에 열려 있습니다. 닫고 다시 말해 주세요") from None
         lines += [f"{code}: 못 찾음으로 기록했습니다(다음 묶음에서 뺍니다)" for code in new]

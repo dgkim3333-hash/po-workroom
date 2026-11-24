@@ -345,8 +345,8 @@ def test_tp_apply_ledger_failure_restores_keyin(work, capsys, monkeypatch):
     def boom(*a, **k):
         raise OSError("디스크")
     monkeypatch.setattr("workroom.tp.update_ledger", boom)
-    with pytest.raises(OSError):
-        run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))   # 영어 오류 화면 대신 쉬운 안내(검증6)
+    assert code == 1 and "파일을 쓰거나 읽지 못해 멈췄습니다" in out and "다시" in out, out
     assert keyin.read_bytes() == before and [(r["상태"], r["PO번호"]) for r in tp_records(data)] == [(APPLYING, "PO-1001")]
     monkeypatch.undo()                                       # 다시 하면 같은 PO 에 마저 넣는다
     code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))

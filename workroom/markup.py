@@ -134,8 +134,10 @@ def _rate(cell) -> Decimal:
         text = str(value).strip()
         explicit = text.endswith("%")
         text = text[:-1].strip() if explicit else text
+        if "," in text:                   # 율은 0~10 이라 천 단위 콤마일 수 없다. 유럽식 소수(0,5)를 짐작하지 않는다(검증6)
+            raise ValueError(f"{RATE_COLUMN} '{value}' 에 콤마(,)가 있습니다. 소수점은 점(.)으로 적으세요(예: 0.5%)")
         try:
-            number = Decimal(text.replace(",", ""))
+            number = Decimal(text)
         except InvalidOperation:
             number = None
     if number is None or not number.is_finite():
@@ -231,8 +233,10 @@ def _rate_text(text: str) -> Decimal:
     text = text.strip()
     explicit = text.endswith("%")
     body = text[:-1].strip() if explicit else text
+    if "," in body:
+        raise MarkupError(f"마크업 '{text}' 에 콤마(,)가 있습니다. 소수점은 점(.)으로 적으세요(예: 0.5%)")
     try:
-        number = Decimal(body.replace(",", ""))
+        number = Decimal(body)
     except InvalidOperation:
         number = None
     if number is None or not number.is_finite():

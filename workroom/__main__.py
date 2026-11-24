@@ -1215,15 +1215,18 @@ def _run(args) -> int:
 
 def _run_in_turn(args) -> int:
     """자료 폴더를 고칠 수 있는 명령은 차례를 받아 하나씩 돈다(두 Code 창이 동시에 저장하지 않게, 설계 24.17)."""
-    from workroom.worklock import NO_LOCK, data_lock
+    from workroom.mail import MAIL_DIR
+    from workroom.worklock import MAIL_LOCK, NO_LOCK, data_lock
     if args.command in NO_LOCK:
         return _run(args)
     try:
         data = data_folder(Path(args.repo))
     except ConfigError:
         return _run(args)                      # 자료 폴더가 아직 없다 — 명령이 스스로 알린다
+    if args.command in MAIL_LOCK:
+        data = data / MAIL_DIR                 # 메일 명령끼리만 차례(PO 일을 막지 않음, 검증6)
     if not data.is_dir():
-        return _run(args)
+        return _run(args)                      # 메일 폴더가 없으면 메일 명령이 스스로 멈춘다(새로 만들지 않음)
     with data_lock(data, args.command):
         return _run(args)
 
@@ -1233,6 +1236,20 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     args = _parser().parse_args(argv)
+    try:
+        return _main_errors(args)
+    finally:
+        _late_notes()
+
+
+def _late_notes() -> None:
+    """오류로 끝난 명령의 「기다렸다」 알림을 오류 글 뒤에 찍는다(검증6)."""
+    from workroom import worklock
+    while worklock.LATE:
+        print(worklock.LATE.pop(0), flush=True)
+
+
+def _main_errors(args) -> int:
     try:
         return _run_in_turn(args)
     except Busy as e:
@@ -1248,6 +1265,11 @@ def main(argv: list[str] | None = None) -> int:
         name = _broken_excel_name(e)
         print(f"{'엑셀 파일 ' + name + ' 이' if name else '엑셀 파일 하나가'} 망가져(잘렸거나 엑셀 파일이 아님) 이 명령을 멈췄습니다. "
               "백업 폴더의 사본으로 바꾸거나 대표에게 알려 주세요")
+        return 1
+    except OSError as e:          # 디스크 가득 · 쓰기 권한 없음 · 다른 프로그램이 잡고 있음(검증6). 같은 명령을 다시 하면 이어서 한다
+        where = f"({Path(e.filename).name}) " if getattr(e, "filename", None) else ""
+        print(f"파일을 쓰거나 읽지 못해 멈췄습니다 {where}— 디스크 공간이 모자라거나, 파일이 다른 프로그램에 열려 있거나, "
+              "쓸 권한이 없을 수 있습니다. 공간을 비우거나 파일을 닫은 뒤 같은 명령을 다시 해 주세요. 그래도 안 되면 대표에게 알려 주세요")
         return 1
 
 
