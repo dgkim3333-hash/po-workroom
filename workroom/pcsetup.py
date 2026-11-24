@@ -272,8 +272,9 @@ def run(repo: Path, env: dict, home: Path, now: datetime, probe: Probe | None = 
     new_config = False
     if config is None:                       # 2026-11-24 앱 설정의 「개발자 → 구성 편집」이 사라져, 앱 폴더에 직접 만든다
         folders = config_folders(env)
+        store = [path for path in folders if path.parent.name == "Claude-Data"]   # 지금 스토어 앱이 읽는 자리를 먼저
         if folders:
-            config = max(folders, key=lambda path: path.stat().st_mtime) / CONFIG_NAME
+            config = max(store or folders, key=lambda path: path.stat().st_mtime) / CONFIG_NAME
             new_config = True
     if config is None:
         lines.append("   [안 함] Claude 앱 폴더를 찾지 못했습니다(앱을 아직 한 번도 켜지 않았습니다). Claude 앱을 한 번 켜서 로그인한 뒤 "
@@ -292,6 +293,9 @@ def run(repo: Path, env: dict, home: Path, now: datetime, probe: Probe | None = 
             lines.append(f"   [함] 설정 파일이 없어 새로 만들었습니다: {config}")
         try:
             change = apply_config(config, servers, keyed, keys, Path(repo), now, probe.user())
+            if new_config and change.backup:                     # 방금 만든 빈 파일은 백업할 것이 없다
+                change.backup.unlink(missing_ok=True)
+                change.backup = None
         except PcSetupError as e:
             lines.append(f"   [안 함] {e}")
         else:

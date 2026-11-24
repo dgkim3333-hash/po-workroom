@@ -31,6 +31,7 @@ class HistoryCode:
     customer: str          # 그 PO 의 고객 이름
     po_count: int          # 나온 PO 수
     reason: str = ""       # 모양이 애매한 까닭(차례에 넣은 코드는 빈 글자)
+    filled: str = ""       # 숫자 칸이라 앞자리 0 이 빠진 코드의 0 을 채운 모양(그 코드로 넣거나 못 찾음으로 기록했는지 볼 때)
 
 
 def clean_code(part: str, numeric: bool) -> tuple[str, str]:
@@ -65,7 +66,9 @@ def history_codes(pos: list[HistoryPo], table: dict[str, FactoryCode], skipped: 
             key = ("c:" + item_code(code)) if code else ("o:" + part_key(line.part))
             entry = found.get(key)
             if entry is None:
-                entry = found[key] = HistoryCode(code or str(line.part).strip(), po.date, po.customer, 0, reason)
+                raw = str(line.part).strip()
+                filled = raw.zfill(CODE_LENGTH) if not code and line.numeric and raw.isdigit() else ""
+                entry = found[key] = HistoryCode(code or raw, po.date, po.customer, 0, reason, filled)
             elif po.date is not None and (entry.last is None or po.date >= entry.last):
                 entry.last, entry.customer = po.date, po.customer
             pos_of.setdefault(key, set()).add(po.po_no)
@@ -74,9 +77,9 @@ def history_codes(pos: list[HistoryPo], table: dict[str, FactoryCode], skipped: 
     known = skipped_count = 0
     for key, entry in found.items():
         entry.po_count = len(pos_of[key])
-        if factory_for(table, entry.code) is not None:
+        if factory_for(table, entry.code) is not None or (entry.filled and factory_for(table, entry.filled) is not None):
             known += 1
-        elif item_code(entry.code) in skipped:
+        elif item_code(entry.code) in skipped or (entry.filled and item_code(entry.filled) in skipped):
             skipped_count += 1
         else:
             (odd if entry.reason else todo).append(entry)

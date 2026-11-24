@@ -27,7 +27,7 @@ def rows():
         line(datetime(2026, 3, 26), "ACME", "ACME-PO-1", "0123ABCD"),
         more("02345678--PANEL BOX"),
         more("LPP-WIT-EXP"),
-        more(1234567),
+        more(3456789),
         line(datetime(2026, 4, 9), "ACME TWO", "ACME-PO-2", "0999ZZZZ"),
         more("0123abcd"),
     ]
@@ -59,7 +59,7 @@ def test_history_codes_recent_first_skip_known_and_count_odd(work):  # noqa: F81
     assert [c.code for c in todo] == ["0123ABCD", "02345678"]
     assert todo[0].po_count == 2 and str(todo[0].last) == "2026-04-09" and todo[0].customer == "ACME TWO"
     assert known == 1 and skipped == 0
-    assert sorted(c.code for c in odd) == ["1234567", "LPP-WIT-EXP"]
+    assert sorted(c.code for c in odd) == ["3456789", "LPP-WIT-EXP"]
 
 
 def test_factory_history_cli_shows_batch(work, capsys):  # noqa: F811
@@ -90,7 +90,7 @@ def test_factory_history_odd_list(work, capsys):  # noqa: F811
     lines = out.strip().splitlines()
     assert code == 0 and lines[0] == "결과: 모양이 애매한 품목 2개 (T&C이력 파일: T&C.xlsx)"
     assert any(l.startswith("LPP-WIT-EXP | 8자리 품목코드 모양이 아님 | 마지막 2026-03-26 | ACME") for l in lines)
-    assert any(l.startswith("1234567 | ") and "01234567" in l for l in lines)
+    assert any(l.startswith("3456789 | ") and "03456789" in l for l in lines)
 
 
 def test_factory_history_disappears_after_factory_add(work, capsys):  # noqa: F811
@@ -126,3 +126,15 @@ def test_factory_history_without_file(work, capsys):  # noqa: F811
     repo, data = work
     code, out = run(capsys, "--repo", str(repo), "factory-history")
     assert code == 0 and out.startswith("결과: T&C 이력 파일이 없습니다")
+
+
+
+def test_numeric_cell_code_leaves_the_odd_list_once_its_zero_filled_code_is_handled(work):  # noqa: F811
+    """숫자 칸이라 앞자리 0 이 빠진 3456789 는, 스킬대로 03456789 을 넣거나 못 찾음으로 기록하면 애매한 목록에서 빠진다."""
+    from workroom.factory_codes import load_factory
+    repo, data = repo_with(work, known=["03456789"])
+    pos = read_history(data / "T&C이력" / "T&C.xlsx")
+    todo, odd, known, skipped = history_codes(pos, load_factory(data / FACTORY_FILE), set())
+    assert [c.code for c in odd] == ["LPP-WIT-EXP"] and known == 1
+    todo, odd, known, skipped = history_codes(pos, {}, {"03456789"})
+    assert [c.code for c in odd] == ["LPP-WIT-EXP"] and skipped == 1

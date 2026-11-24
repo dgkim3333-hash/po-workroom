@@ -452,3 +452,24 @@ def test_install_order_keeps_body_short_and_folds_details():
     for heading in ("## 0.", "## 1.", "## 2.", "## 3.", "## 4.", "## 5.", "## 6."):
         assert heading in text, heading
     assert "설치_순서.md" in (KIT / "PC준비_안내.md").read_text(encoding="utf-8").split("## 1.")[0]
+
+
+def test_new_config_prefers_the_store_app_folder_even_if_an_old_folder_is_newer(tmp_path):
+    """스토어 앱(지금 판)은 Claude-Data 폴더의 설정을 읽는다. 옛 자리 폴더가 더 최근에 바뀌었어도 Claude-Data 에 만든다."""
+    env, local, roaming = make_env(tmp_path)
+    old = roaming / "Claude"
+    new = local / "Claude-Data" / "claude_abc"
+    new.mkdir(parents=True)
+    old.mkdir()
+    os.utime(new, (1_000_000, 1_000_000))
+    pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe())
+    assert (new / "claude_desktop_config.json").is_file() and not (old / "claude_desktop_config.json").exists()
+
+
+def test_a_freshly_made_config_leaves_no_empty_backup(tmp_path):
+    """새로 만든 빈 설정 파일은 백업할 것이 없다 — .bak 파일 · 「백업했습니다」 줄을 남기지 않는다."""
+    env, local, _ = make_env(tmp_path)
+    folder = local / "Claude-Data" / "claude_abc"
+    folder.mkdir(parents=True)
+    report = "\n".join(pcsetup.run(ROOT, env, tmp_path / "home", NOW, probe()))
+    assert not list(folder.glob("*.bak_*")) and "백업" not in report

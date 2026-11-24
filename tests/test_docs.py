@@ -396,3 +396,39 @@ def test_factory_lookup_can_also_walk_the_tc_history():
     for word in ("factory-history --count 20", "factory-missing", "섞지 않는다", "factory-notfound", "다음 20개",
                  "다른 일", "기다"):
         assert word in body, word
+
+
+# ---- 11-24 이중 검증에서 고친 설치 문서(다시 틀어지지 않게) ----
+
+def _read(rel):
+    return (ROOT / rel).read_text(encoding="utf-8")
+
+
+def test_install_order_keeps_factory_pdfs_for_step_9_and_points_blocked_chrome_to_tc_capture():
+    text = _read("pc-setup/설치_순서.md")
+    assert "시험용 PO · TP · 공장 CI · DN · PL PDF 는 남겨 둠" in text
+    assert "6번은 건너뛰고 공장코드는 7번의 캡처 길(「T&C 이력에서 공장코드를 찾고 싶어." in text
+    assert "덮어썼는지(가짜 예시 양식이면" not in text and "「CI · DN 양식이 없습니다」로 멈춤" in text
+    assert "70분 남짓" in text and "10번(메일)은 다음으로" in text
+
+
+def test_waiting_note_in_docs_matches_the_program():
+    """프로그램은 기다렸다는 알림을 출력 끝에 「알림: … 기다렸다가 했습니다」로 붙인다(옛 「… 기다립니다」 문구는 없음)."""
+    from workroom import worklock
+    src = (ROOT / "workroom" / "worklock.py").read_text(encoding="utf-8")
+    assert "기다렸다가 했습니다" in src and "끝날 때까지 기다립니다" not in src
+    for rel in ("pc-setup/설치_순서.md", "pc-setup/PC준비_안내.md", ".claude/skills/factory-lookup/SKILL.md"):
+        text = _read(rel)
+        assert "기다립니다」" not in text and "기다립니다…" not in text, rel
+        assert "기다렸다가 했습니다" in text, rel
+    assert f"{worklock.WAIT_SECONDS}초를 넘기면" in _read("pc-setup/설치_순서.md")
+
+
+def test_guide_asks_keys_in_the_order_the_installer_does():
+    """설치 화면은 firecrawl 키를 먼저, 주소 승인키를 나중에 묻는다 — 안내서 2절도 같은 순서."""
+    text = _read("pc-setup/PC준비_안내.md")
+    assert text.index("### firecrawl 키") < text.index("### 주소 승인키")
+
+
+def test_factory_lookup_falls_back_to_factory_capture():
+    assert "화면 캡처(factory-capture)로 넘긴다" in frontmatter(ROOT / ".claude/skills/factory-lookup/SKILL.md")[0]
