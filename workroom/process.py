@@ -555,8 +555,17 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
         if back:
             return (f"따로 둔 PO {po_no} 를 대기목록에 되돌렸습니다({', '.join(back)}). 이제 PO 정리를 하면 다시 읽습니다")
         left = _clean_unfinished_po(data, po_no, now)   # 중간에 멈춘 정리가 남긴 파일 · PO누적 줄(검증2 F2)
+        tp_back = 0
+        if not success_like_po(data, po_no):          # 다시 처리가 처리기록 「취소」 뒤에 꺼졌으면 TP 가 「넣음」으로 남는다(검증5)
+            if is_locked(data / TP_RECORD):
+                return f"{TP_RECORD} 가 엑셀에 열려 있습니다. 닫고 다시 말해 주세요" + (f". {left}" if left else "")
+            tp_back = reset_used_tps(data, now, po_no)
+        tp_note = (f"이 PO 에 넣었던 TP {tp_back}건이 「넣음」으로 남아 있어 「아직 쓰지 않음」으로 되돌렸습니다"
+                   "(다시 정리하면 맞는 TP 를 다시 넣습니다)") if tp_back else ""
         if left is not None:
-            return left
+            return left + (f". {tp_note}" if tp_note else "")
+        if tp_note:
+            return f"PO번호 {po_no} 는 처리된 기록이 없습니다. {tp_note}. 이제 PO 정리를 하면 다시 만듭니다"
         from workroom.records import similar_po_hint
         hint = similar_po_hint(data, po_no)
         return f"PO번호 {po_no} 로 처리된 기록이 없습니다" + (f". {hint}" if hint else "")
@@ -601,6 +610,7 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
             backup_copy(path, data / "백업", now)
     for path in results + [keyin_file]:
         path.unlink(missing_ok=True)
+    tp_back = reset_used_tps(data, now, po_no)   # 그 PO 에 넣었던 TP 는 다시 쓸 수 있게 되돌린다(처리기록 「취소」보다 먼저 — 검증5)
     cancel = {print_: row}
     for other in latest_by_fingerprint(data).values():
         if other.get("상태") == CHECK and other.get("PO번호") == po_no:
@@ -610,7 +620,6 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
                "PO번호": po_no, "고객명": old.get("고객명", ""), "사유": "다시 처리 요청"}
         new.update(context_prints(data, old.get("고객명", "")))
         append_record(data, new)
-    tp_back = reset_used_tps(data, now, po_no)   # 그 PO 에 넣었던 TP 는 다시 쓸 수 있게 되돌린다
     _drop_marks(data, po_no=po_no)
     _append_text(data / RUN_LOG, f"{_stamp(now)} 다시처리 {po_no} 장부 {removed}줄 지움")
     done = [f"PO번호 {po_no} 를 다시 처리할 준비를 했습니다. 그 PO 의 결과 파일(T&C 묶음 등)을 지웠습니다"]

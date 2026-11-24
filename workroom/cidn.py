@@ -660,6 +660,24 @@ def _finish_round(data: Path, now: datetime, ex: Extraction, plan: CidnPlan, rou
     return CidnResult(xlsx, pdf, plan, round_no, notes)
 
 
+def _need_ledger_rows(data: Path, po_no: str) -> None:
+    """첫 회차를 만들기 전: PO누적이 있는데 그 PO 의 줄이 없으면 만들지 않는다(검증5).
+
+    「다시 처리」가 PO누적 줄을 뺀 뒤 꺼졌는데 CI · DN 을 먼저 만들면, 출하가 어디에도 맞춰지지 않은 채 남는다.
+    PO누적 파일 자체가 없으면(PO누적 이전에 쓰던 자료 폴더) 막지 않는다.
+    """
+    from workroom.po_ledger import LedgerError, read_ledger
+    if not ledger_path(data).exists():
+        return
+    try:
+        rows = read_ledger(data)
+    except LedgerError as e:
+        raise CidnError(f"{e}(아무것도 만들지 않았습니다)") from None
+    if not any(row.po_no == po_no for row in rows):
+        raise CidnError(f"{ACCUM_FILE} 에 PO {po_no} 의 줄이 없어 CI · DN 을 만들지 않았습니다. 「다시 처리」가 중간에 멈췄을 수 있습니다. "
+                        f"「PO번호 {po_no} 다시 처리해 줘」 다음에 「PO 정리해 줘」를 한 뒤 다시 말씀해 주세요")
+
+
 def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now: datetime,
               extraction: Path | None = None, sync_ledger: bool = True, factory_prints: "list[str] | tuple" = ()) -> CidnResult:
     """extraction: 방금 처리한 추출 JSON 을 알고 있으면 그것을 쓴다(없으면 추출 폴더에서 찾는다).
@@ -679,6 +697,8 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
         raise CidnError("이 PC 에 엑셀이 없어 CI · DN 을 만들 수 없습니다")
 
     shipped, rounds = shipped_so_far(data, po_no)
+    if sync_ledger and not rounds:
+        _need_ledger_rows(data, ex.po_no)
     if sync_ledger and rounds:                          # 같은 말을 다시 했는데 앞 실행이 중간에 꺼졌으면 새로 만들지 않고 마무리
         again = _unfinished_plan(data, ex, shipped, rounds, quantities, settings.cidn.vat, now)
         if again is not None:

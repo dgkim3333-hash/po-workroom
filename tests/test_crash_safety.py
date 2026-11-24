@@ -933,3 +933,57 @@ def test_check_state_tp_matching_this_po_is_reported(tmp_path):
     data, rows = _waiting_setup(tmp_path, CHECK)
     use, notes = use_waiting_tp(data, rows, NOW.date())
     assert use is None and any("Q000001(확인필요)" in n and "새 TP 왔어" in n for n in notes), notes
+
+
+# ---- 검증5(상태 기반 무작위 시험): 다시 처리가 꺼진 뒤 ----
+def _reprocess_tp_golden(tmp_path, capsys):
+    repo, data = _tp_base(tmp_path)
+    _, tpjs = put_tp(data)
+    code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
+    assert out.startswith("결과: 넣음"), out
+    return repo, data
+
+
+def test_reprocess_crash_at_every_write_point_then_same_command_frees_the_tp(tmp_path, capsys):
+    repo0, data0 = _reprocess_tp_golden(tmp_path, capsys)
+    repo, data = clone(tmp_path, repo0, data0, "dry")
+    with pytest.MonkeyPatch.context() as mp:
+        inj = inject(mp, data, 0)
+        code, out = run(capsys, "--repo", str(repo), "reprocess", "PO-1001")
+    assert code == 0, out
+    for n in range(1, inj.count + 1):
+        repo, data = clone(tmp_path, repo0, data0, f"r{n:02d}")
+        with pytest.MonkeyPatch.context() as mp:
+            inj = inject(mp, data, n)
+            with pytest.raises(Crash):
+                run(capsys, "--repo", str(repo), "reprocess", "PO-1001")
+        capsys.readouterr()
+        code, out = run(capsys, "--repo", str(repo), "reprocess", "PO-1001")
+        assert code == 0, (n, inj.ops[-1], out)
+        stuck = [r["원본파일"] for r in latest_tp(data).values() if r.get("상태") in (USED, APPLYING)]
+        assert not stuck, (n, inj.ops[-1], out)
+        _, js = put_po(data)
+        assert process_one(repo, js, LATER).status == "성공", (n, inj.ops[-1])
+        _tp_ok(repo, data)
+
+
+def test_cidn_after_reprocess_crash_never_ships_a_po_missing_from_the_ledger(tmp_path, capsys, monkeypatch):
+    fake_excel(monkeypatch)
+    repo0, data0 = _tp_base(tmp_path)
+    repo, data = clone(tmp_path, repo0, data0, "dry")
+    with pytest.MonkeyPatch.context() as mp:
+        inj = inject(mp, data, 0)
+        run(capsys, "--repo", str(repo), "reprocess", "PO-1001")
+    for n in range(1, inj.count + 1):
+        repo, data = clone(tmp_path, repo0, data0, f"s{n:02d}")
+        with pytest.MonkeyPatch.context() as mp:
+            inj = inject(mp, data, n)
+            with pytest.raises(Crash):
+                run(capsys, "--repo", str(repo), "reprocess", "PO-1001")
+        capsys.readouterr()
+        code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001")
+        if _ship_rows(data):
+            assert [r for r in read_ledger(data) if r.po_no == "PO-1001"], (n, inj.ops[-1], out)
+            assert_books_agree(data)
+        else:
+            assert "다시 처리" in out or "처리된 기록이 없습니다" in out, (n, inj.ops[-1], out)
