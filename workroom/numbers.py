@@ -42,6 +42,22 @@ def strip_currency(text: str) -> str:
     return body
 
 
+_MINUS = ("-", "−", "–")   # 하이픈 · 수학 빼기 · 짧은 줄표
+
+
+def _is_minus(body: str, style: str) -> bool:
+    """-1,000 · (1,000) · 1,000- 처럼 마이너스 표시 하나만 뗀 나머지가 보통 금액인가(11-25 대표 결정: 안내만 바꿈, 받지는 않음)."""
+    if body.startswith("(") and body.endswith(")"):
+        rest = body[1:-1]
+    elif body[:1] in _MINUS:
+        rest = body[1:]
+    elif body[-1:] in _MINUS:
+        rest = body[:-1]
+    else:
+        return False
+    return bool(_PLAIN[style].match(strip_currency(rest)))
+
+
 def parse_amount(text, style: str = US) -> Decimal:
     """'$1,234.50' → Decimal('1234.50'). 천 단위 표시 · 통화 표시만 떼고 자리 수는 그대로 둔다.
 
@@ -56,6 +72,9 @@ def parse_amount(text, style: str = US) -> Decimal:
         raise AmountError(f"금액 '{text}' 는 0 뒤에 '{mark}' 가 있어 천 단위 표시인지 소수점인지 알 수 없습니다. "
                           "원본 PO 의 숫자 표기를 확인하세요(짐작해서 읽지 않습니다)")
     if not _PLAIN[style].match(body):
+        if _is_minus(body, style):
+            raise AmountError(f"금액 '{text}' 는 마이너스(할인 등) 금액입니다. 프로그램은 마이너스 금액을 계산하지 않아 만들지 않았습니다. "
+                              "처리 방법은 대표에게 물어 주세요(손으로 처리할 PO 면 「이 PO 따로 둬 줘」로 따로 둘 수 있습니다)")
         raise AmountError(f"금액 '{text}' 를 정확히 읽을 수 없습니다")
     if style == EU:
         body = body.replace(".", "").replace(",", ".")

@@ -59,16 +59,21 @@ CODE_LENGTH = 8   # 품목코드 길이(예: 01234567 · 0123A45B)
 
 def item_code(value) -> str:
     """같은 품목끼리 묶는 열쇠. 띄어쓰기 없이 두 덩어리를 '-'(하나 또는 여럿)로 이었고 한쪽이 8자면 그쪽이 품목코드
-    ('모델-코드' · '코드--설명'. 양쪽 다 8자면 뒤쪽). 그 밖에는 part_key 그대로."""
+    ('모델-코드' · '코드--설명'. 양쪽 다 8자면 뒤쪽). 그 밖에는 part_key 그대로.
+    숫자가 하나도 없는 8글자 낱말(SERVICES 등)은 품목코드로 보지 않는다(11-25 대표 결정: 다른 품목의 마크업이 쓰이지 않게)."""
     key = part_key(value)
     joined = _JOINED.match(key)
     if joined:
         left, right = joined.groups()
-        if len(right) == CODE_LENGTH:
+        if _looks_like_code(right):
             return right
-        if len(left) == CODE_LENGTH:
+        if _looks_like_code(left):
             return left
     return key
+
+
+def _looks_like_code(text: str) -> bool:
+    return len(text) == CODE_LENGTH and any(ch.isdigit() for ch in text)
 
 
 def same_item_keys(table, part) -> list[str]:
