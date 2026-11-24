@@ -94,3 +94,11 @@ def test_prompt_to_record_factory_docs_done_by_hand():
     box = _box_after(_text(), "■ 공장 서류 몫을 손으로 만든 뒤, 그 공장 서류가 다시 나오지 않게 기록할 때")
     assert "<공장 서류 번호>" in box and "손으로 처리함으로 기록해 줘" in box
     assert "손으로 처리함으로 기록해 줘" in _triggers(SKILLS / "cidn-make" / "SKILL.md")
+
+
+def test_prompt_for_tc_history_factory_codes_is_specific():
+    """2026-11-24 대표 요청: 「T&C 이력 공장코드 정리해 줘」보다 구체적인 말(무엇 · 어디서 · 몇 개씩)."""
+    new = "T&C 이력에서 공장코드를 찾고 싶어. customer item code 를 10개씩 복사 상자로 보여 줘"
+    assert new in _text()
+    assert new in _triggers(SKILLS / "factory-capture" / "SKILL.md")
+    assert new in (ROOT / "pc-setup" / "설치_순서.md").read_text(encoding="utf-8")
