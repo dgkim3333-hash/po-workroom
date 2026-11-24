@@ -432,3 +432,14 @@ def test_guide_asks_keys_in_the_order_the_installer_does():
 
 def test_factory_lookup_falls_back_to_factory_capture():
     assert "화면 캡처(factory-capture)로 넘긴다" in frontmatter(ROOT / ".claude/skills/factory-lookup/SKILL.md")[0]
+
+
+def test_install_step_2_checks_package_sites_first_and_hides_the_fix():
+    """2번은 설치 한 줄 전에 크롬으로 pypi · npm 주소를 열어 보고, 해결책(회사 인증서 · 막힘)은 ▶ 숨김 칸에 둔다."""
+    text = _read("pc-setup/설치_순서.md")
+    step2 = text[text.index("## 2. 설치 한 줄"):text.index("## 3. ")]
+    assert step2.index("https://pypi.org") < step2.index("irm https://raw.githubusercontent.com")
+    assert "https://registry.npmjs.org" in step2
+    box = step2[step2.index("<summary>▶ 주소가 안 열리거나"):]
+    box = box[:box.index("</details>")]
+    assert "$env:UV_SYSTEM_CERTS = '1'" in box and "UV_NATIVE_TLS" in box and "그대로 진행" in box
