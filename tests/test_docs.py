@@ -370,3 +370,11 @@ def test_instructions_box_is_under_my_claude():
         text = path.read_text(encoding="utf-8")
         assert "내 Claude" in text, path.name
         assert "계정 → 프로필" not in text and "**`계정`**" not in text, path.name
+
+
+def test_chrome_guide_explains_popup_allow_both_ways():
+    """2026-11-24 대표 요청: 회사 시스템이 결과를 새 창으로 띄울 때 팝업 허용 — 주소창에서 바로 · 설정에서 미리, 도메인 넣는 법."""
+    text = CHROME_GUIDE.read_text(encoding="utf-8")
+    for word in ("팝업", "주소창 오른쪽", "항상 허용", "chrome://settings/content/popups", "[*.]",
+                 ".co.kr", "IP", "모든 사이트", "회사 시스템 주소 하나만"):
+        assert word in text, word
