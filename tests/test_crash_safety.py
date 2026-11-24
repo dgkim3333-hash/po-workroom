@@ -507,7 +507,7 @@ def test_cli_stops_with_plain_message_on_zero_byte_record(tmp_path, capsys, monk
 def _plan_ex():
     from types import SimpleNamespace
     line = SimpleNamespace(part="VTS-MFD-12", desc="Manifold", qty=Decimal(4), price=Decimal("1850"))
-    return SimpleNamespace(po_no="PO-1", lines=[line])
+    return SimpleNamespace(po_no="PO-1", lines=[line], total=Decimal("7400"), others=[])   # 실제 추출처럼 합계 · 다른 금액 칸도
 
 
 def test_qty_without_value_is_an_error_not_all_shipped():

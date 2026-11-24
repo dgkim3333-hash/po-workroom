@@ -338,3 +338,61 @@ def test_cidn_points_to_a_similar_po_number_instead_of_saying_process_first(tmp_
     with pytest.raises(CidnError) as e:
         load_po_extraction(data, "LAB-2026-015")
     assert "비슷한 PO번호: LAB/2026/015" in str(e.value) and "먼저 PO 정리" not in str(e.value)
+
+
+# --- 고객 PO 에 적힌 그대로(11-24 대표 결정): 소수 자리 · PO 부가세
+
+def ex_krw_truncated_vat():
+    """단가 41,152원 × 3 = 123,456원, PO 부가세 12,345원(원 단위 절사), 합계 135,801원."""
+    return ex_good(currency="KRW", lines=[Line(1, "VTS-CDU-300", "Coolant unit", D("3"), D("41152"), D("123456"))],
+                   total=D("135801"), others=[("부가세", D("12345"))])
+
+
+def test_full_shipment_uses_the_po_vat_as_written():
+    plan = build_plan(ex_krw_truncated_vat(), {}, None, VAT)
+    assert plan.vat == D("12345") and plan.total == D("135801") and plan.vat_from_po
+
+
+def test_partial_shipment_cannot_use_the_po_vat_and_says_so():
+    plan = build_plan(ex_krw_truncated_vat(), {}, {"VTS-CDU-300": D("1")}, VAT)
+    assert plan.vat == D("4115.2") and not plan.vat_from_po
+    assert any("일부 출하" in n and "부가세" in n for n in plan.notes)
+
+
+def test_po_without_vat_keeps_the_template_rate():
+    plan = build_plan(ex_four_lines(), {}, None, VAT)
+    assert plan.vat == D("11159") and not plan.vat_from_po and plan.notes == []
+
+
+def test_ci_shows_as_many_decimals_as_the_po_wrote():
+    ex = ex_good(lines=[Line(1, "VTS-CDU-300", "Coolant unit", D("2"), D("1234.5"), D("2469.0")),
+                        Line(2, "VTS-FLT-50", "Filter", D("12"), D("0.3745"), D("4.4940"))],
+                 total=D("2473.4940"))
+    ops = fill_operations(build_plan(ex, {}, None, VAT), "PO-1", None)
+    digits = {(o["sheet"], o["addr"]): o["digits"] for o in ops if o["op"] == "decimals"}
+    assert digits[("CI", "I16")] == 1 and digits[("CI", "I17")] == 4        # 단가: PO 에 적힌 자리
+    assert digits[("CI", "J16")] == 1 and digits[("CI", "J17")] == 4        # 금액: 수량 × 단가 그대로
+    assert digits[("CI", "I29")] == 4 and digits[("CI", "I31")] >= 4
+    last_copy = max(i for i, o in enumerate(ops) if o["op"] == "copy")
+    assert all(i > last_copy for i, o in enumerate(ops) if o["op"] == "decimals")   # 줄 복사가 서식을 덮지 않게 그 뒤에
+
+
+def test_krw_po_shows_whole_won_and_the_po_vat_in_the_ci():
+    ops = fill_operations(build_plan(ex_krw_truncated_vat(), {}, None, VAT), "PO-1", None)
+    digits = {o["addr"]: o["digits"] for o in ops if o["op"] == "decimals" and o["sheet"] == "CI"}
+    assert digits["I16"] == 0 and digits["I29"] == 0 and digits["I30"] == 0 and digits["I31"] == 0
+    assert {"op": "set", "sheet": "CI", "addr": "I30", "kind": "number", "value": "12345"} in ops
+
+
+def test_whole_po_total_shows_like_the_po_total():
+    """PO 전체를 한 번에: 합계는 PO 에 적힌 모양(138,517) — 금액 칸의 .0 이 합계로 번지지 않게."""
+    ex = ex_good(currency="KRW", lines=[Line(1, "VTS-CDU-300", "Coolant unit", D("3"), D("41152"), D("123456")),
+                                        Line(2, "VTS-MFD-12", "Manifold", D("2"), D("1234.5"), D("2469.0"))],
+                 total=D("138517"), others=[("부가세", D("12592"))])
+    ops = fill_operations(build_plan(ex, {}, None, VAT), "PO-1", None)
+    digits = {o["addr"]: o["digits"] for o in ops if o["op"] == "decimals" and o["sheet"] == "CI"}
+    assert digits["I31"] == 0 and digits["I30"] == 0
+    no_vat = ex_good(lines=[Line(1, "VTS-CDU-300", "Coolant unit", D("2"), D("1234.5"), D("2469.0"))], total=D("2469"))
+    digits = {o["addr"]: o["digits"] for o in fill_operations(build_plan(no_vat, {}, None, VAT), "PO-1", None)
+              if o["op"] == "decimals" and o["sheet"] == "CI"}
+    assert digits["I29"] == 0                         # 부가세 없는 PO: PO 합계 = 공급가액 → 그 모양

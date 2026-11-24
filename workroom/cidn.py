@@ -71,6 +71,9 @@ class CidnPlan:
     subtotal: Decimal
     vat: Decimal
     total: Decimal
+    vat_from_po: bool = False                          # PO 에 적힌 부가세 그대로(전부 한 번에 출하할 때)
+    notes: list[str] = field(default_factory=list)
+    places: dict[str, int] = field(default_factory=dict)   # 합계 칸을 PO 에 적힌 모양대로 보일 소수 자리(PO 전체를 한 번에 낼 때)
 
 
 @dataclass
@@ -88,6 +91,20 @@ def _show(value: Decimal) -> str:
 
 def _whole(value: Decimal) -> bool:
     return value == value.to_integral_value()
+
+
+def written_places(value: Decimal) -> int:
+    """고객이 적은 소수 자리 수(뒤의 0 도 센다). 9,875.00 → 2, 1,234.5 → 1, 41,152 → 0."""
+    exponent = value.as_tuple().exponent
+    return -exponent if isinstance(exponent, int) and exponent < 0 else 0
+
+
+def po_vat(ex: Extraction) -> "Decimal | None":
+    """PO 에 적힌 부가세(품목이 아닌 금액이 부가세 하나뿐일 때). 없으면 None."""
+    from workroom.compute import VAT_NAME
+    if len(ex.others) == 1 and VAT_NAME.search(ex.others[0][0]):
+        return ex.others[0][1]
+    return None
 
 
 def build_plan(ex: Extraction, shipped: dict[str, Decimal], quantities: dict[str, Decimal] | None,
@@ -142,11 +159,26 @@ def build_plan(ex: Extraction, shipped: dict[str, Decimal], quantities: dict[str
         raise CidnError(f"품목이 {len(lines)}줄인데 CI · DN 양식은 {MAX_LINES}줄까지입니다. 나눠서 만들거나 대표에게 알려 주세요")
     subtotal = exact(lambda: sum((l.amount for l in lines), Decimal(0)))
     vat = exact(lambda: subtotal * vat_rate / 100)
+    # 고객 PO 에 적힌 그대로(11-24 대표 결정): PO 전체를 처음 한 번에 내보내면 PO 의 부가세(원 단위 절사 등)를 그대로 쓴다
+    written_vat = po_vat(ex)
+    whole_po = (not any(v > 0 for v in shipped.values()) and len(lines) == len(by_key)
+                and all(l.qty == by_key[part_key(l.part)].qty for l in lines))
+    from_po, notes = False, []
+    if written_vat is not None and whole_po:
+        vat, from_po = written_vat, True
+    elif written_vat is not None:
+        notes.append(f"일부 출하라 PO 의 부가세({_show(written_vat)})를 그대로 쓸 수 없어 양식 계산(공급가액 × {_show(vat_rate)}%)으로 "
+                     f"부가세 {_show(vat)} 를 넣었습니다. 고객이 쓰는 방식(원 단위 절사 등)과 다르면 고객에게 보내기 전에 확인하세요")
     total = exact(lambda: subtotal + vat)
+    places = {}
+    if whole_po and from_po and total == ex.total:
+        places["I31"] = written_places(ex.total)
+    elif whole_po and written_vat is None and not ex.others and subtotal == ex.total:
+        places["I29"] = written_places(ex.total)
     for value, where in [(subtotal, "공급가액"), (vat, "부가세"), (total, "합계")] + [(l.amount, f"{l.part} 금액") for l in lines]:
         if significant_digits(value) > EXCEL_DIGITS:
             raise CidnError(f"{where} 가 유효 {EXCEL_DIGITS}자리를 넘어 엑셀에 정확히 담을 수 없습니다")
-    return CidnPlan(lines, subtotal, vat, total)
+    return CidnPlan(lines, subtotal, vat, total, from_po, notes, places)
 
 
 def fill_operations(plan: CidnPlan, po_no: str, address: str | None) -> list[dict]:
@@ -182,6 +214,16 @@ def fill_operations(plan: CidnPlan, po_no: str, address: str | None) -> list[dic
     if n > 1:
         ops.append({"op": "copy", "sheet": CI_SHEET, "from": "B16:J16", "to": f"B17:J{CI_FIRST_ROW + n - 1}"})
         ops.append({"op": "copy", "sheet": DN_SHEET, "from": "B15:J15", "to": f"B16:J{DN_FIRST_ROW + n - 1}"})
+    # 고객 PO 에 적힌 그대로 보이게(11-24 대표 결정): 단가는 PO 에 적힌 소수 자리, 금액 · 합계는 그 값의 자리만큼.
+    # 양식의 서식 모양(회계 서식 등)은 두고 소수 자리만 바꾼다. 줄 복사 뒤에 해야 복사가 덮지 않는다
+    for i, line in enumerate(plan.lines):
+        r = CI_FIRST_ROW + i
+        ops.append({"op": "decimals", "sheet": CI_SHEET, "addr": f"I{r}", "digits": written_places(line.price)})
+        ops.append({"op": "decimals", "sheet": CI_SHEET, "addr": f"J{r}", "digits": written_places(line.amount)})
+    if plan.vat_from_po:
+        put(CI_SHEET, "I30", "number", _show(plan.vat))
+    for addr, value in (("I29", plan.subtotal), ("I30", plan.vat), ("I31", plan.total)):
+        ops.append({"op": "decimals", "sheet": CI_SHEET, "addr": addr, "digits": plan.places.get(addr, written_places(value))})
     # 양식에 남은 것이 고객에게 가지 않게(24.12): 입력 칸 밖의 다른 품목 · 다른 고객 이름 · 숨은 시트를 찾던 깨진 수식
     ops.insert(3, {"op": "clear", "sheet": PO_SHEET, "range": OUTSIDE_INPUT})
     parts = block.split("\n")
@@ -647,6 +689,7 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
     moved = _set_aside_orphans(data, now, [xlsx, pdf])
 
     address, notes = resolve_address(data, template, ex)
+    notes = list(plan.notes) + notes
     if moved:
         notes.append(f"앞서 중간에 멈춰 출하기록 없이 남은 파일({', '.join(moved)})을 백업 폴더로 옮기고 다시 만들었습니다")
 

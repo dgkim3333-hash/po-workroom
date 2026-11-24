@@ -45,6 +45,16 @@ try {
             if ($op.op -eq 'clear') {
                 [void]$ws.Range([string]$op.range).ClearContents()
             }
+            elseif ($op.op -eq 'decimals') {
+                # show exactly as many decimals as the customer PO wrote; keep the template's format style
+                $cell = $ws.Range([string]$op.addr)
+                $d = [int]$op.digits
+                $frac = ''
+                if ($d -gt 0) { $frac = '.' + ('0' * $d) }
+                $f = [string]$cell.NumberFormat
+                if ($f -match '#,##0') { $cell.NumberFormat = [regex]::Replace($f, '#,##0(\.0+)?', '#,##0' + $frac) }
+                else { $cell.NumberFormat = '#,##0' + $frac }
+            }
             elseif ($op.op -eq 'copy') {
                 [void]$ws.Range([string]$op.from).Copy($ws.Range([string]$op.to))
             }
