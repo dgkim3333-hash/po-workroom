@@ -468,3 +468,16 @@ def test_install_step_4_lists_where_every_mailed_file_goes():
         assert when in table, when
     step0 = text[text.index("## 0. 가기 전"):text.index("## 1. ")]
     assert "파일 13개" in step0 and "4번 표" in step0
+
+
+def test_install_order_expired_tp_answer_matches_the_skill_buttons():
+    """유효기간 지난 TP 의 선택 창 단추는 「그래도 넣어 줘」 · 「새 TP 받을게」(tp-update) — 설치 순서 9-1 본문과 접는 칸도 같은 말."""
+    skill = _read(".claude/skills/tp-update/SKILL.md")
+    assert "「그래도 넣어 줘」 · 「새 TP 받을게」" in skill
+    text = _read("pc-setup/설치_순서.md")
+    step91 = text[text.index("### 9-1. 공장 승인 TP"):text.index("### 9-2. ")]
+    assert "유효기간" in step91 and "「그래도 넣어 줘」" in step91            # 접는 칸을 열지 않아도 본문에서 보인다
+    box = text[text.index("<summary>▶ TP 가 맞는 PO 가 없거나 유효기간이 지났을 때"):]
+    box = box[:box.index("</details>")]
+    assert "「그래도 넣어 줘」" in box and "「새 TP 받을게」" in box
+    assert "맞을 때만 「예」" not in box
