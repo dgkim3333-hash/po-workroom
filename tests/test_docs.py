@@ -454,3 +454,17 @@ def test_skills_cover_what_the_friend_role_play_test_found():
     assert "`품목 금액 합과 PO 합계가 다릅니다` 이면" in _read(".claude/skills/po-process/SKILL.md")
     for rel in (".claude/skills/po-process/references/extraction-rules.md", ".claude/skills/factory-cidn/SKILL.md"):
         assert "화면 캡처를 주세요(`screen-update`)" not in _read(rel), rel
+
+
+def test_install_step_4_lists_where_every_mailed_file_goes():
+    """2026-11-25 대표 요청: 메일로 받은 파일 13개(표 5 · PO · TP · 공장 CI · DN · PL 6)를 어느 폴더에 넣는지 4번에 표로."""
+    text = _read("pc-setup/설치_순서.md")
+    step4 = text[text.index("## 4. 회사 표 넣기"):text.index("## 5. ")]
+    table = step4[step4.index("**메일로 받은 파일 13개"):step4.index("1. 0번 메일의 첨부를 내려받음")]
+    for folder in (r"`C:\PO작업실`", r"`C:\PO작업실\T&C이력`", r"`C:\PO작업실\PO입력`",
+                   r"`C:\PO작업실\Approved TP`", r"`C:\PO작업실\Factory CIDN`"):
+        assert folder in table, folder
+    for when in ("8번", "9-1번", "9-2번", "2번 설치 화면"):
+        assert when in table, when
+    step0 = text[text.index("## 0. 가기 전"):text.index("## 1. ")]
+    assert "파일 13개" in step0 and "4번 표" in step0
