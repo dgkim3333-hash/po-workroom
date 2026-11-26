@@ -498,3 +498,15 @@ def test_site_check_reads_the_open_order_entry_screen_without_typing():
     assert said in prompts and "칸에는 아무것도 넣지 마" in prompts
     row = next(l for l in (ROOT / "CLAUDE.md").read_text(encoding="utf-8").splitlines() if l.startswith("| `site-check`"))
     assert said in row and "읽기만" in row
+
+
+def test_install_order_has_the_order_entry_screen_reading_step():
+    """11-26 대표 요청: 설치 날 6-4 에서 주문 입력 화면도 읽어 온다(읽기만) — 말은 프롬프트 모음과 글자까지 같게."""
+    said = "크롬에 주문 입력 화면을 열어 두었어. chrome 에서 열어 놓은 사이트 시험해 줘. 읽기만 하고 칸에는 아무것도 넣지 마"
+    assert said in (ROOT / "프롬프트_모음.txt").read_text(encoding="utf-8")
+    text = _read("pc-setup/설치_순서.md")
+    step = text[text.index("### 6-4. 회사 시스템 준비"):text.index("## 7. 공장코드 첫 묶음")]
+    assert said in step
+    part = step[step.index("12. "):step.index(said)]
+    for word in ("주문 입력 화면", "칸에 아무것도 넣지 않", "사이트시험_결과.md", "대표"):
+        assert word in part, word
