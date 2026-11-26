@@ -481,3 +481,20 @@ def test_install_order_expired_tp_answer_matches_the_skill_buttons():
     box = box[:box.index("</details>")]
     assert "「그래도 넣어 줘」" in box and "「새 TP 받을게」" in box
     assert "맞을 때만 「예」" not in box
+
+
+def test_site_check_reads_the_open_order_entry_screen_without_typing():
+    """11-26 대표 결정: 주문 입력 도우미를 만들기 전에, 열어 둔 주문 입력 화면을 읽어 적기만 한다(칸에 넣지 않음)."""
+    path = SKILLS / "site-check" / "SKILL.md"
+    _, body = frontmatter(path)
+    said = "chrome 에서 열어 놓은 사이트 시험해 줘"
+    assert said in path.read_text(encoding="utf-8").split("---")[1]            # 부르는 말
+    part = body[body.index("## 열어 둔 주문 입력 화면 읽기"):body.index("## 방식 기록")]
+    for word in ("칸에 아무것도 넣지 않는다", "누르지 않는다", "칸 이름", "칸의 종류", "줄을 늘리는", "엑셀 올리기",
+                 "저장", "자동으로 채워", "글자로 읽히는지", "사이트시험_결과.md", "## 주문 입력 화면"):
+        assert word in part, word
+    assert "마크업 조회 화면을 열어" not in part                                # 마크업 화면부터 묻지 않는다
+    prompts = (ROOT / "프롬프트_모음.txt").read_text(encoding="utf-8")
+    assert said in prompts and "칸에는 아무것도 넣지 마" in prompts
+    row = next(l for l in (ROOT / "CLAUDE.md").read_text(encoding="utf-8").splitlines() if l.startswith("| `site-check`"))
+    assert said in row and "읽기만" in row
