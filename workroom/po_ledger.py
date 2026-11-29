@@ -159,6 +159,46 @@ def update_ledger(data: Path, now: datetime, change: Callable[[list[LedgerRow]],
     _write(path, change(rows))
 
 
+def set_factory_order(data: Path, now: datetime, po_no: str, order: str) -> str:
+    """주문을 넣은 직후 알게 된 공장 주문번호(공장 서류의 Customer PO Number)를 그 PO 의 모든 줄에 적는다(설계 25.10).
+
+    돌려주는 것: 사용자에게 보일 한 줄. 적을 수 없으면 LedgerError(아무것도 쓰지 않는다).
+    - 그 PO 가 PO누적에 없다 · 번호 모양이 이상하다 · 그 번호가 다른 PO 에 적혀 있다 · 그 PO 에 다른 번호가 적혀 있다(덮어쓰지 않는다).
+    """
+    import re
+    order = str(order or "").strip()
+    po_no = str(po_no or "").strip()
+    if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z\-_/.]{2,39}", order):
+        raise LedgerError(f"공장 주문번호 '{order}' 의 모양이 이상합니다(영문 · 숫자 3~40자). 화면의 번호를 글자 그대로 적어 주세요")
+    key = lambda text: re.sub(r"\s+", "", str(text or "")).casefold()      # noqa: E731
+    path = ledger_path(data)
+    rows = _read(path) if path.exists() else []
+    mine = [row for row in rows if row.po_no == po_no]
+    if not mine:
+        near = sorted({row.po_no for row in rows if key(row.po_no).replace("-", "") == key(po_no).replace("-", "")})
+        hint = f" 비슷한 PO번호: {', '.join(near)}. 그 번호가 맞으면 그 번호 그대로 다시 말씀해 주세요" if near else ""
+        raise LedgerError(f"PO {po_no} 가 {ACCUM_FILE} 에 없습니다. 먼저 「PO 정리해 줘」로 그 PO 를 정리하세요.{hint}")
+    others = sorted({row.po_no for row in rows if row.po_no != po_no and key(row.factory_order) == key(order)})
+    if others:
+        raise LedgerError(f"공장 주문번호 {order} 는 이미 PO {', '.join(others)} 에 적혀 있습니다. PO {po_no} 에 적지 않았습니다. "
+                          "번호나 PO 를 다시 확인하세요")
+    have = sorted({row.factory_order.strip() for row in mine if row.factory_order.strip()})
+    if have and any(key(old) != key(order) for old in have):
+        raise LedgerError(f"PO {po_no} 에는 이미 다른 공장 주문번호({', '.join(have)})가 적혀 있습니다. 바꾸지 않았습니다. "
+                          "주문을 다시 넣은 것이면 대표에게 알려 주세요")
+    if have and all(row.factory_order.strip() for row in mine):
+        return f"PO {po_no} 에는 이미 공장 주문번호 {have[0]} 가 적혀 있습니다. 바꾼 것이 없습니다"
+
+    def change(all_rows: list[LedgerRow]) -> list[LedgerRow]:
+        for row in all_rows:
+            if row.po_no == po_no and not row.factory_order.strip():
+                row.factory_order = order
+        return all_rows
+
+    update_ledger(data, now, change)
+    return f"{ACCUM_FILE} 에 넣었습니다: PO {po_no} 의 공장 주문번호 = {order} ({len(mine)}줄)"
+
+
 def resync_po(data: Path, now: datetime, po_no: str, refresh: "set[str] | frozenset[str]" = frozenset(),
               touch: "Callable[[LedgerRow], None] | None" = None, ship_rows: "list[dict] | None" = None) -> list[LedgerRow]:
     """그 PO 의 출하 수량 · 남은 수량 · 상태를 출하기록(정본)대로 다시 계산한다. 몇 번 해도 같다.

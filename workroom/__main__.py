@@ -30,6 +30,7 @@
   customers-import <CIDN파일> [--short "영문 상호=약칭" ...] [--write]   CIDN 숨은 시트(Sheet1)로 고객표 만들기·더하기(--write 없으면 미리보기)
   customer-address <고객명>  그 고객의 영문 주소가 이미 있는지(주소 있음 … / 비슷한 이름 …(일부만 맞음 · 확인) / 주소 없음)
   keyin-paste [PO번호]       키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 적어 냄(읽기만 · 복사 상자용. PO번호가 없으면 가장 최근에 정리한 PO)
+  factory-order <PO번호> <공장주문번호>   주문을 넣은 뒤 알게 된 공장 주문번호(공장 서류의 Customer PO Number)를 PO누적의 그 PO 에 적음. 그 번호의 공장 서류가 오면 묻지 않고 그 PO 로 만든다(다른 번호가 있으면 바꾸지 않음)
   keyin-customer [--write]   이미 만든 키인 파일의 「고객」 칸을 같은 PO 의 T&C 묶음 고객 이름과 견줌(--write 면 다른 것만 백업 후 고침)
   customers-list          고객표의 약칭 · 영문 상호 · 주소 1 목록(처음 보는 고객이 이미 있는 회사인지 볼 때)
   customer-link <약칭> <고객명>   그 고객명을 고객표의 그 약칭 줄에 잇기(백업 후)
@@ -243,6 +244,9 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("customers-list")
     kp = sub.add_parser("keyin-paste")
     kp.add_argument("po_no", nargs="?", metavar="PO번호")
+    fo = sub.add_parser("factory-order")
+    fo.add_argument("po_no", metavar="PO번호")
+    fo.add_argument("order", metavar="공장주문번호")
     kc = sub.add_parser("keyin-customer")
     kc.add_argument("--write", action="store_true")
     link = sub.add_parser("customer-link")
@@ -1089,6 +1093,10 @@ def _run(args) -> int:
         return 0
     if args.command == "keyin-paste":
         return _keyin_paste(repo, args.po_no)
+    if args.command == "factory-order":
+        from workroom.po_ledger import set_factory_order
+        print(set_factory_order(data_folder(repo), now, args.po_no, args.order))
+        return 0
     if args.command == "keyin-customer":
         from workroom.keyin_sync import sync_customers
         rows = sync_customers(data_folder(repo), now, write=args.write)

@@ -605,7 +605,7 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
     match 가 아니면 후보만 찾아 result.proposals 에 담고 그 출하는 만들지 않는다(확인 없이는 만들지 않는다).
     match 면 사용자가 고른 PO(chosen)의 후보를 그대로 써서, 그 짝을 표에 잠깐 더해 뒤의 흐름이 그대로 돌게 한다.
     """
-    from workroom.factory_match import Unknown, propose
+    from workroom.factory_match import HOW_ANY, HOW_PRICE, HOW_QTY, Unknown, propose
     from workroom.records import po_key
     table = dict(factory)
     learned: dict[str, list] = {}
@@ -665,6 +665,33 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
             for s in ships:
                 held[id(s)] = reason
 
+        def accept(candidate, confirmed: bool, ships=ships, numbers=numbers, head=head) -> bool:
+            """그 후보의 짝을 이번 실행의 표에 더한다. confirmed 가 아니면(묻지 않고 만들 때) 수량으로 정해진 짝만 배운다."""
+            clash = []
+            for pair in candidate.pairs:
+                old = table.get(item_code(pair.part))
+                if old is not None and _key(old.factory) != _key(pair.code):
+                    clash.append(f"{pair.part} 는 공장코드표에 {old.factory} 로 적혀 있는데 이 서류에서는 {pair.code} 와 짝입니다")
+                elif old is None and len([p for p in candidate.pairs if item_code(p.part) == item_code(pair.part)]) > 1:
+                    clash.append(f"PO {candidate.po_no} 에 품목 {pair.part} 가 두 줄 있어 공장 코드 둘과 짝지을 수 없습니다")
+            if clash:
+                for s in ships:
+                    held[id(s)] = f"{head}. " + "; ".join(clash) + ". 표의 값을 덮어쓰지 않고 만들지 않았습니다. 공장코드표를 확인하세요"
+                return False
+            for pair in candidate.pairs:
+                table[item_code(pair.part)] = FactoryCode(pair.part, pair.code, pair.spec)
+            keep = candidate.learn if confirmed else [pair for pair in candidate.pairs if pair.how == HOW_QTY]
+            learned.setdefault(candidate.po_no, []).extend((pair, numbers) for pair in keep)
+            return True
+
+        # 그 PO 에 같은 공장 주문번호가 적혀 있으면 어느 PO 인지는 확실하다(주문을 넣고 적어 둔 번호 · 앞 출하 때 적힌 번호).
+        # 줄 짝이 고객 서류를 바꾸지 않을 때만 묻지 않고 만든다: 수량으로 하나로 정해졌거나, 못 가리지만 그 줄들이 전부 다 온 경우(설계 25.10)
+        sure = [c for c in candidates if c.by_order and not c.problem and all(
+            pair.how == HOW_QTY or (pair.how in (HOW_PRICE, HOW_ANY) and pair.qty == pair.left) for pair in c.pairs)]
+        if not match and not stray and len(candidates) == 1 and sure:
+            if accept(sure[0], confirmed=False):
+                result.notes.append(f"공장 번호 {numbers}: 공장 주문번호 {order} 가 PO {sure[0].po_no} 에 적혀 있어 확인 없이 그 PO 로 만듭니다")
+            continue
         if match and stray:
             hold(f"{head}. --pair 에 적은 공장 품목코드({', '.join(stray)})가 이 서류의 표에 없는 품목이 아닙니다. 코드를 다시 보세요. "
                  "만들지 않았습니다")
@@ -693,19 +720,7 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
             result.proposals.append(Proposal(numbers, order, order_date, codes, [candidate]))
             hold(f"{head}. {candidate.problem} (같은 서류로 --po \"{candidate.po_no}\" --match --pair 공장품목코드=줄번호 …)")
             continue
-        clash = []
-        for pair in candidate.pairs:
-            old = table.get(item_code(pair.part))
-            if old is not None and _key(old.factory) != _key(pair.code):
-                clash.append(f"{pair.part} 는 공장코드표에 {old.factory} 로 적혀 있는데 이 서류에서는 {pair.code} 와 짝입니다")
-            elif old is None and len([p for p in candidate.pairs if item_code(p.part) == item_code(pair.part)]) > 1:
-                clash.append(f"PO {candidate.po_no} 에 품목 {pair.part} 가 두 줄 있어 공장 코드 둘과 짝지을 수 없습니다")
-        if clash:
-            hold(f"{head}. " + "; ".join(clash) + ". 표의 값을 덮어쓰지 않고 만들지 않았습니다. 공장코드표를 확인하세요")
-            continue
-        for pair in candidate.pairs:
-            table[item_code(pair.part)] = FactoryCode(pair.part, pair.code, pair.spec)
-        learned.setdefault(candidate.po_no, []).extend((pair, numbers) for pair in candidate.learn)
+        accept(candidate, confirmed=True)
     return table, learned, held
 
 

@@ -50,9 +50,9 @@ def test_factory_order_date_before_the_po_date_is_not_a_candidate():
 
 
 def test_two_pos_fit_and_the_nearer_po_date_comes_first():
-    ledger = [row(po="PO-OLD", day=date(2026, 1, 10)), row(po="PO-NEW", day=date(2026, 3, 25))]
+    ledger = [row(po="PO-A-OLD", day=date(2026, 1, 10)), row(po="PO-Z-NEW", day=date(2026, 3, 25))]
     found = propose([unknown()], ledger, order_date="2026-03-30")
-    assert [c.po_no for c in found] == ["PO-NEW", "PO-OLD"]
+    assert [c.po_no for c in found] == ["PO-Z-NEW", "PO-A-OLD"]                # 이름 순서가 아니라 발주일이 가까운 순서
 
 
 def test_po_with_another_factory_order_is_skipped_and_same_order_wins():
