@@ -61,10 +61,11 @@ def spec_key(text: str) -> str:
     """사양 코드 비교용: 앞의 역슬래시 · 공백 · 끝의 '/' 를 떼고 대문자. 끝에 이어진 추가 사양 번호 묶음은 차례를 맞춘다.
 
     사양 코드는 「모델/글자/글자/…」이고 자리마다 뜻이 달라 순서를 지킨다. 다만 끝에 이어 붙는 추가 사양 번호
-    (4자리 넘는 숫자, 예 …/X/000300/000100)는 서류마다 적는 순서가 다르다(TP 와 공장 CI) — 같은 묶음이면 같은 사양이다."""
+    (숫자 6자리, 예 …/X/000300/000100)는 서류마다 적는 순서가 다르다(TP 와 공장 CI) — 같은 묶음이면 같은 사양이다.
+    6자리가 아닌 숫자는 자리 글자일 수 있어 순서를 지킨다(다른 사양을 같다고 보면 틀린 PO 에 TP 가 들어간다)."""
     parts = re.sub(r"\s+", "", str(text or "")).lstrip("\\").upper().rstrip("/").split("/")
     start = len(parts)
-    while start > 1 and re.fullmatch(r"\d{4,}", parts[start - 1]):
+    while start > 1 and re.fullmatch(r"\d{6}", parts[start - 1]):
         start -= 1
     return "/".join(parts[:start] + sorted(parts[start:]))
 
@@ -117,6 +118,39 @@ def load_factory(path: Path) -> dict[str, FactoryCode]:
         shown = "; ".join(conflicts[:5]) + (f" 외 {len(conflicts) - 5}건" if len(conflicts) > 5 else "")
         raise FactoryError(f"{FACTORY_FILE} 에 같은 품목이 다른 공장 코드로 여러 줄 있습니다(또는 사양 코드가 다릅니다): {shown}")
     return table
+
+
+UNCONFIRMED = "확인 필요"
+
+
+def unconfirmed_rows(path: Path) -> list[tuple[str, str, str, str]]:
+    """「확인」 칸에 「확인 필요」가 남은 줄: (고객 품목코드, 공장 품목코드, 출처, 넣은 날). 자동으로 넣고 사람이 아직 확인하지 않은 줄이다.
+
+    시험 때 넣은 가짜 값이 실제 표에 남아 있지 않은지 볼 때 쓴다. 파일이 없거나 읽을 수 없으면 빈 목록(읽기 오류는 load_factory 가 알린다)."""
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(Path(path).read_bytes()), data_only=True)
+    except Exception:
+        return []
+    try:
+        rows = list(wb.worksheets[0].iter_rows(values_only=True))
+    finally:
+        wb.close()
+    header = [_text(v) for v in (rows[0] if rows else [])]
+    if CUSTOMER_COLUMN not in header or FACTORY_COLUMN not in header or NOTE_COLUMN not in header:
+        return []
+    at = {name: header.index(name) for name in (CUSTOMER_COLUMN, FACTORY_COLUMN, SOURCE_COLUMN, DATE_COLUMN, NOTE_COLUMN)
+          if name in header}
+
+    def cell(row, name):
+        i = at.get(name)
+        if i is None or i >= len(row):
+            return ""
+        value = row[i]
+        return value.strftime("%Y-%m-%d") if hasattr(value, "strftime") else _text(value)
+
+    return [(cell(row, CUSTOMER_COLUMN), cell(row, FACTORY_COLUMN), cell(row, SOURCE_COLUMN), cell(row, DATE_COLUMN))
+            for row in rows[1:]
+            if cell(row, CUSTOMER_COLUMN) and cell(row, FACTORY_COLUMN) and UNCONFIRMED in cell(row, NOTE_COLUMN)]
 
 
 def factory_for(table: dict[str, FactoryCode], part: str) -> FactoryCode | None:

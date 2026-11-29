@@ -98,7 +98,11 @@ def test_install_script_uses_system_certs_and_python_313():
 def test_install_script_cleanup_never_stops_the_install():
     """11-28 친구 PC: 사용자 이름에 점이 있어 임시 폴더가 줄인 이름(ABCDEF~1.XYZ)이면 Remove-Item -Recurse 가 설치를 멈췄다."""
     text = SCRIPT.read_text(encoding="utf-8")
-    assert "try { Remove-Item -LiteralPath $zip, $unpack -Recurse -Force -ErrorAction Stop } catch { }" in text
+    # 하나씩 따로 지운다 — 한 줄로 지우면 앞의 것이 실패할 때 뒤의 것이 남는다
+    assert "foreach ($junk in @($zip, $unpack)) { try { Remove-Item -LiteralPath $junk -Recurse -Force -ErrorAction Stop } catch { } }" in text
+    # 뒤에 도는 uv 도 긴 이름의 임시 폴더를 쓴다(이 창에서만)
+    assert "if ($workTemp -ne $env:TEMP) { $env:TEMP = $workTemp; $env:TMP = $workTemp }" in text
+    assert text.index("$env:TEMP = $workTemp") < text.index("& uv sync")
     assert "Join-Path $env:TEMP" not in text                   # 임시 폴더는 Get-WorkTemp 로만
     assert text.count("Join-Path $workTemp") == 2
 

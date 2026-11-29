@@ -187,4 +187,26 @@ def test_spec_key_ignores_option_number_order_and_trailing_slash():
     assert spec_key("ACME1/3/1") != spec_key("ACME1/1/3")              # 한 자리 숫자도 자리 글자다
     assert spec_key("ACME1/A/000200/B/000100") == "ACME1/A/000200/B/000100"   # 끝에 이어진 번호 묶음만 차례를 맞춘다
     assert spec_key("000200/000100") == "000200/000100"                # 맨 앞은 모델 이름
+    # 6자리가 아닌 숫자는 자리 글자일 수 있다 — 순서를 지킨다(다른 사양을 같다고 보면 틀린 PO 에 TP 가 들어간다)
+    assert spec_key("ACME1/A/0400/0230") != spec_key("ACME1/A/0230/0400")
+    assert spec_key("ACME1/A/04000/02300") != spec_key("ACME1/A/02300/04000")
+    assert spec_key("ACME1/A/0400000/0230000") != spec_key("ACME1/A/0230000/0400000")
     assert spec_key("") == "" and spec_key(None) == ""
+
+
+def test_unconfirmed_rows_lists_auto_added_lines(tmp_path):
+    """11-29: 시험 때 캡처로 넣은 가짜 값이 「확인 필요」인 채 실제 표에 남아 있었다 — 점검이 그런 줄을 보여 준다."""
+    import openpyxl
+    from workroom.factory_codes import unconfirmed_rows
+    path = tmp_path / "공장코드.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["고객 품목코드", "공장 품목코드", "공장 사양 코드", "품명", "출처", "넣은 날", "확인", "메모"])
+    ws.append(["01234567", "ACMEMODEL1-00000001", "ACMEMODEL1/A", None, "캡처", "2026-11-17", "자동 입력(캡처) 2026-11-17, 확인 필요", None])
+    ws.append(["01234568", "ACMEMODEL2-00000002", None, None, "사이트(크롬확장)", "2026-11-18", "자동 입력(사이트(크롬확장)) 2026-11-18, 확인 필요", None])
+    ws.append(["01234569", "ACMEMODEL3-00000003", None, None, "캡처", "2026-11-17", None, None])          # 사람이 확인하고 지운 줄
+    ws.append(["01234570", "ACMEMODEL4-00000004", None, None, None, None, "가짜 예시입니다. 지우고 실제 코드를 적으세요", None])
+    wb.save(path)
+    assert unconfirmed_rows(path) == [("01234567", "ACMEMODEL1-00000001", "캡처", "2026-11-17"),
+                                      ("01234568", "ACMEMODEL2-00000002", "사이트(크롬확장)", "2026-11-18")]
+    assert unconfirmed_rows(tmp_path / "없음.xlsx") == []

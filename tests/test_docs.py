@@ -521,3 +521,18 @@ def test_chrome_test_site_is_not_one_the_extension_blocks():
         assert "naver" not in text and "네이버 첫 화면" not in text, name
     order = _read("pc-setup/설치_순서.md")
     assert "safety restrictions" in order                       # 막힌 화면이 나오면 무엇인지 적혀 있다
+
+
+def test_field_survey_guide_only_looks_and_asks_where_factory_codes_come_from():
+    """11-29: 실제 PC 에서 보고 적어 오는 조사 안내. 고치지 않고, 시험용 가짜 공장코드부터 보고, 본 것과 짐작을 가른다."""
+    text = _read("pc-setup/현장_조사_안내.md")
+    said = "pc-setup\\현장_조사_안내.md 를 읽고 그대로 조사해 줘"
+    assert said in text and said in _read("프롬프트_모음.txt")
+    for word in ("보기만 한다", "조회만", "아무것도 넣지 않는다", "모르면 「모름」", "check-factory", "2026-11-17", "「캡처」",
+                 "Claude 는 지우지 않는다", "다시 처리해 줘", "어디에서 보고", "두 번 다 같았나요", "대조표", "ITEM CODE",
+                 "따로 뜬 창", "자기가 연 탭만", "safety restrictions", "사이트 시험해 줘", "chrome 에서 열어 놓은 사이트 시험해 줘",
+                 "작업지시서\\현장조사_", "사용자가 말한 것", "짐작(확인 안 됨)"):
+        assert word in text, word
+    for cmd in ("markup-add", "factory-add", "tc-fill", "tp-apply", "factory-apply", "reprocess "):
+        assert cmd not in text, cmd                              # 고치는 명령을 Claude 에게 시키지 않는다
+    assert "공장코드표 점검해 줘" in _read("프롬프트_모음.txt")

@@ -147,6 +147,25 @@ def test_cli_check_factory(tmp_path, capsys):
     assert code == 0 and "공장코드표 정상: 품목 1개" in out
 
 
+def test_cli_check_factory_shows_unconfirmed_rows(tmp_path, capsys):
+    """11-29: 자동으로 넣고 확인하지 않은 줄(시험용 가짜 값일 수 있다)을 점검이 보여 준다."""
+    import openpyxl
+    repo, data = setup(tmp_path, capsys)
+    path = data / "공장코드.xlsx"
+    wb = openpyxl.load_workbook(path)
+    ws = wb.worksheets[0]
+    for n in range(12):
+        ws.append([f"0200{n:04d}", f"ACMEPART-{n:08d}", None, None, "캡처", "2026-11-17", "자동 입력(캡처) 2026-11-17, 확인 필요", None])
+    ws.append(["02009999", "ACMEPART-99999999", None, None, "사이트(크롬확장)", "2026-11-20", "자동 입력(사이트(크롬확장)) 2026-11-20, 확인 필요", None])
+    wb.save(path)
+    code, out = run(capsys, "--repo", str(repo), "check-factory")
+    lines = out.splitlines()
+    assert code == 0 and lines[0] == "공장코드표 정상: 품목 14개"
+    assert lines[1].startswith("확인 필요로 남은 줄 13개") and "캡처 · 2026-11-17 · 12줄" in lines[1] and "사이트(크롬확장) · 2026-11-20 · 1줄" in lines[1]
+    assert "02000000 → ACMEPART-00000000" in lines[2] and lines[2].endswith("외 3개")
+    assert "「확인」 칸의 글을 지우세요" in lines[3] and "시험용으로 넣은 값이면 그 줄을 지우세요" in lines[3]
+
+
 def test_cli_check_factory_error(tmp_path, capsys):
     repo, data = setup(tmp_path, capsys)
     (data / "공장코드.xlsx").write_bytes(b"not excel")

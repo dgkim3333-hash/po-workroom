@@ -69,6 +69,7 @@ $before = if ($isUpdate) { Get-ProgramPrint $Target } else { '' }
 # 2. 프로그램 받기(GitHub zip). 보존: .venv, 작업실위치.txt, .claude\settings.local.json(데이터 폴더 허용)
 #    자료 폴더($Data)는 여기서 건드리지 않는다
 $workTemp = Get-WorkTemp $env:TEMP $env:LOCALAPPDATA
+if ($workTemp -ne $env:TEMP) { $env:TEMP = $workTemp; $env:TMP = $workTemp }   # 뒤에 도는 uv 도 긴 이름을 쓰게(이 창에서만)
 $zip = Join-Path $workTemp 'po-workroom-main.zip'
 $unpack = Join-Path $workTemp ('po-workroom-' + [guid]::NewGuid().ToString('N'))
 Write-Host '프로그램을 받는 중입니다...'
@@ -83,7 +84,7 @@ foreach ($old in @('workroom', 'tests', 'pc-setup', (Join-Path '.claude' 'skills
 }
 Get-ChildItem -LiteralPath $fresh.FullName -Force | Copy-Item -Destination $Target -Recurse -Force
 # 임시 파일 지우기는 실패해도 설치를 멈추지 않는다(-ErrorAction SilentlyContinue 로는 경로 오류가 그대로 멈춤)
-try { Remove-Item -LiteralPath $zip, $unpack -Recurse -Force -ErrorAction Stop } catch { }
+foreach ($junk in @($zip, $unpack)) { try { Remove-Item -LiteralPath $junk -Recurse -Force -ErrorAction Stop } catch { } }
 
 # 3. 파이썬 패키지 준비
 #    회사 보안 장비가 회사 인증서를 끼워 넣는 PC 에서는 uv 가 "invalid peer certificate: UnknownIssuer" 로 멈춘다.

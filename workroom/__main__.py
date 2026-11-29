@@ -29,7 +29,7 @@
   freight-code <고객명> [코드]   그 고객이 고른 운임 코드와 마크업표의 운송 코드 목록 / 코드를 주면 고객메모에 기억
   customers-import <CIDN파일> [--short "영문 상호=약칭" ...] [--write]   CIDN 숨은 시트(Sheet1)로 고객표 만들기·더하기(--write 없으면 미리보기)
   customer-address <고객명>  그 고객의 영문 주소가 이미 있는지(주소 있음 … / 비슷한 이름 …(일부만 맞음 · 확인) / 주소 없음)
-  keyin-paste [PO번호]       키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 적어 냄(읽기만 · 복사 상자용. PO번호가 없으면 가장 새 파일)
+  keyin-paste [PO번호]       키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 적어 냄(읽기만 · 복사 상자용. PO번호가 없으면 가장 최근에 정리한 PO)
   keyin-customer [--write]   이미 만든 키인 파일의 「고객」 칸을 같은 PO 의 T&C 묶음 고객 이름과 견줌(--write 면 다른 것만 백업 후 고침)
   customers-list          고객표의 약칭 · 영문 상호 · 주소 1 목록(처음 보는 고객이 이미 있는 회사인지 볼 때)
   customer-link <약칭> <고객명>   그 고객명을 고객표의 그 약칭 줄에 잇기(백업 후)
@@ -297,19 +297,30 @@ def _factory_missing(repo: Path) -> int:
 def _keyin_paste(repo: Path, po_no: "str | None") -> int:
     """키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 적어 낸다(읽기만 — 복사 상자용)."""
     from workroom.config import KEYIN_OUT
-    from workroom.keyin_paste import keyin_files, paste_lines
-    files = keyin_files(data_folder(repo) / KEYIN_OUT)
+    from workroom.keyin_paste import keyin_files, paste_lines, short_list, unreadable_note
+    from workroom.records import SUCCESS, po_key, read_records
+    data = data_folder(repo)
+    done: dict[str, str] = {}
+    try:
+        for row in read_records(data):
+            if row.get("상태") == SUCCESS and row.get("PO번호"):
+                key = po_key(row["PO번호"])
+                done[key] = max(done.get(key, ""), row.get("처리일시", ""))
+    except Exception:
+        done = {}                                   # 처리기록을 못 읽으면 파일을 고친 시각으로만 고른다
+    files, unreadable = keyin_files(data / KEYIN_OUT, done)
+    tail = f" {unreadable_note(unreadable)}." if unreadable else ""
     if not files:
-        print(f"키인 파일이 없습니다({KEYIN_OUT} 폴더). 먼저 「PO 정리해 줘」로 PO 를 정리하세요.")
+        print(f"키인 파일이 없습니다({KEYIN_OUT} 폴더). 먼저 「PO 정리해 줘」로 PO 를 정리하세요.{tail}")
         return 1
     shown = files[0]
     if po_no:
         want = po_no.strip().casefold()
         shown = next((f for f in files if f.po_no.casefold() == want), None)
         if shown is None:
-            print(f"PO번호 {po_no.strip()} 의 키인 파일이 없습니다. 있는 PO: {', '.join(f.po_no for f in files)}")
+            print(f"PO번호 {po_no.strip()} 의 키인 파일이 없습니다. 있는 PO: {short_list([f.po_no for f in files])}.{tail}")
             return 1
-    for line in paste_lines(shown, [f.po_no for f in files if f is not shown]):
+    for line in paste_lines(shown, [f.po_no for f in files if f is not shown], unreadable):
         print(line)
     return 0
 
@@ -634,8 +645,18 @@ def _run(args) -> int:
         print(f"마크업표 정상: 파트 {len(table)}개")
         return 0
     if args.command == "check-factory":
+        from collections import Counter
+        from workroom.factory_codes import unconfirmed_rows
         table = load_factory(data_folder(repo) / FACTORY_FILE)
         print(f"공장코드표 정상: 품목 {len(table)}개")
+        loose = unconfirmed_rows(data_folder(repo) / FACTORY_FILE)
+        if loose:
+            groups = Counter((source or "출처 없음", day or "날짜 없음") for _, _, source, day in loose)
+            print(f"확인 필요로 남은 줄 {len(loose)}개(자동으로 넣은 뒤 사람이 아직 확인하지 않은 줄): "
+                  + ", ".join(f"{source} · {day} · {n}줄" for (source, day), n in groups.items()))
+            shown = ", ".join(f"{customer} → {factory}" for customer, factory, _, _ in loose[:10])
+            print("  " + shown + (f" 외 {len(loose) - 10}개" if len(loose) > 10 else ""))
+            print("  회사 시스템의 값과 같은지 확인한 줄은 엑셀에서 「확인」 칸의 글을 지우세요. 시험용으로 넣은 값이면 그 줄을 지우세요.")
         return 0
     if args.command == "markup-add":
         from workroom.markup import add_parts, parse_entry

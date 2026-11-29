@@ -102,7 +102,7 @@ def test_files_outside_both_places_are_left_alone(guard, place, tmp_path):
 @pytest.mark.parametrize("rel", [
     "workroom/process.py", "tests/test_flow.py", ".claude/settings.json", ".claude/settings.local.json",
     ".claude/hooks/guard.py", ".claude/skills/po-process/SKILL.md", "CLAUDE.md", "작업실위치.txt",
-    "pyproject.toml", "uv.lock", "install.ps1", "pc-setup/setup.ps1",
+    "pyproject.toml", "uv.lock", "install.ps1", "pc-setup/setup.ps1", ".python-version",
 ])
 def test_blocks_program_files(guard, place, rel):
     repo, _ = place

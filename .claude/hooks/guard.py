@@ -39,7 +39,7 @@ DATA_FILES = {                                                 # 자료 폴더 �
 }
 READ_BLOCKED = {("po입력",)}                                   # 읽기도 막는 곳(원본은 읽기용 사본으로 읽는다)
 REPO_FOLDERS = {"workroom", "tests", ".claude", "pc-setup"}
-REPO_FILES = {"claude.md", LOCATION_FILE, "pyproject.toml", "uv.lock", "install.ps1"}
+REPO_FILES = {"claude.md", LOCATION_FILE, "pyproject.toml", "uv.lock", "install.ps1", ".python-version"}
 
 WHY = {
     TABLE: "회사 표 · 장부 · 기록 · 결과 파일은 Claude 가 직접 쓰거나 고칠 수 없습니다. 표에 넣을 것은 프로그램 명령"
