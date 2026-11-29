@@ -560,3 +560,9 @@ def test_factory_order_number_skill_reads_confirms_then_writes():
     assert "공장 PO넘버 입력해 줘" in row and "factory-order" in row
     cidn = _read(".claude/skills/factory-cidn/SKILL.md")
     assert "확인 없이 그 PO 로 만듭니다" in cidn
+    # 설계 25.11: 표와 다른 공장 코드 — 보여 주고 확인받고, 표는 고치지 않는다
+    for word in ("표에는 <옛 코드> — 이 PO 에만 <새 코드> 로 적습니다", "공장코드표는 고치지 않는다", "표는 그대로 두고",
+                 "다른 줄로 돌리지 말고", "키인 파일도 바뀌지 않는다"):
+        assert word in cidn, word
+    check = _read(".claude/skills/markup-check/SKILL.md")
+    assert "PO누적의 공장 코드가 공장코드표와 다른 줄" in check and "고칠 것은 없습니다" in check

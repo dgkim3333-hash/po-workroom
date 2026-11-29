@@ -37,6 +37,8 @@ class Pair:
     part: str
     left: Decimal
     how: str
+    old: str = ""                      # 그 줄 · 표에 이미 적힌 다른 공장 코드(설계 25.11). 비면 다른 코드가 없다
+    where: str = "표"                  # old 가 적힌 곳: 표(공장코드표) 또는 PO누적
 
 
 @dataclass
@@ -117,7 +119,7 @@ def propose(unknowns: list[Unknown], ledger: list[LedgerRow], factory_order: str
             prices: "Callable[[str], dict[int, Decimal]] | None" = None, chosen: str = "",
             picks: "dict[str, int] | None" = None, only_pos: "set[str] | None" = None,
             taken: "set[tuple[str, int]] | None" = None, same_order: "Callable[[str, str], bool] | None" = None,
-            same_po: "Callable[[str, str], bool] | None" = None) -> list[Candidate]:
+            same_po: "Callable[[str, str], bool] | None" = None, widen: bool = False) -> list[Candidate]:
     """표에 없는 공장 품목들이 들어맞는 PO 후보들. 가장 그럴듯한 것이 맨 앞.
 
     단서(모두 맞아야 후보): ① 품목 가짓수 = 그 PO 의 아직 짝이 없는 남은 줄 수(사용자가 PO 를 고른 chosen 이면 보지 않는다)
@@ -125,6 +127,9 @@ def propose(unknowns: list[Unknown], ledger: list[LedgerRow], factory_order: str
     같은 공장 주문번호가 적힌 PO 가 PO누적에 있으면 그 PO 만 본다(사용자가 다른 PO 를 골라도). 다른 번호가 적힌 PO 는 후보가 아니다.
     only_pos: 같은 서류의 표에 있는 품목이 가리키는 PO 들(있으면 그 안에서만). taken: 그 품목들이 차지한 (PO, 줄).
     picks: 사용자가 정한 품목코드 → 줄 번호. 들어갈 수 없는 줄이면 그 후보는 problem 으로 알린다(조용히 다른 줄로 돌리지 않는다).
+    widen: 공장 품목코드가 채워져 있어도 아직 한 번도 출하하지 않은 줄까지 후보 줄로 본다(설계 25.11 — 부르는 쪽이 후보가
+    하나도 없을 때만 켠다). 그런 줄에 짝지어지면 Pair.old 에 그 줄의 옛 코드가 담긴다. 이미 출하한 줄은 넓히지 않고,
+    품목 하나라도 그런 줄(남은 수량이 있는)에 들어갈 수 있으면 그 PO 는 후보로 내지 않는다(다른 줄로 돌려 틀린 서류가 나가지 않게).
     """
     same_order = same_order or (lambda a, b: a.strip().casefold() == b.strip().casefold())
     same_po = same_po or (lambda a, b: a == b)
@@ -146,9 +151,13 @@ def propose(unknowns: list[Unknown], ledger: list[LedgerRow], factory_order: str
         by_order = po_no in order_pos
         if not by_order and any(row.factory_order.strip() for row in rows):
             continue                                   # 다른 공장 주문의 PO
-        free = [row for row in rows if row.left > 0 and not str(row.factory or "").strip() and (po_no, row.line) not in taken]
+        free = [row for row in rows if row.left > 0 and (po_no, row.line) not in taken
+                and (not str(row.factory or "").strip() or (widen and row.shipped == 0))]
         if not free or len(unknowns) > len(free):
             continue
+        if widen and any(row.left >= item.qty for item in unknowns for row in rows
+                         if row.left > 0 and str(row.factory or "").strip() and row.shipped != 0 and (po_no, row.line) not in taken):
+            continue                                   # 이미 출하한 줄(코드가 확인된 줄)에도 들어갈 수 있으면 어느 줄인지 짐작하지 않는다
         if not chosen and not by_order and len(unknowns) != len(free):
             continue
         po_date = rows[0].po_date
@@ -174,8 +183,8 @@ def propose(unknowns: list[Unknown], ledger: list[LedgerRow], factory_order: str
         bad = [f"{code}={line}" for code, line in mine.items() if line not in lines]
         if bad or (mine and _assign(unknowns, free, fits, mine) is None):
             way = _assign(unknowns, free, fits)
-            pairs = [Pair(item.code, item.qty, item.spec, way[item.code].line, way[item.code].part, way[item.code].left, HOW_ANY)
-                     for item in unknowns]
+            pairs = [Pair(item.code, item.qty, item.spec, way[item.code].line, way[item.code].part, way[item.code].left, HOW_ANY,
+                          str(way[item.code].factory or "").strip(), "PO누적") for item in unknowns]
             found.append(Candidate(po_no, po_date, pairs, why,
                                    "정해 준 줄(" + ", ".join(bad or [f"{c}={n}" for c, n in mine.items()]) + ")에는 들어갈 수 없습니다. "
                                    "줄 번호 · 남은 수량을 다시 보고 정해 주세요", by_order))
@@ -225,7 +234,8 @@ def propose(unknowns: list[Unknown], ledger: list[LedgerRow], factory_order: str
                                + " · ".join(f"{row.line}번 {row.part}(남은 수량 {format(row.left, 'f')})"
                                             for row in sorted(spare, key=lambda row: row.line)))
         pairs = [Pair(item.code, item.qty, item.spec, fixed[item.code][0].line, fixed[item.code][0].part,
-                      fixed[item.code][0].left, fixed[item.code][1]) for item in unknowns]
+                      fixed[item.code][0].left, fixed[item.code][1], str(fixed[item.code][0].factory or "").strip(), "PO누적")
+                 for item in unknowns]
         found.append(Candidate(po_no, po_date, pairs, why, problem, by_order))
 
     def gap(c: Candidate) -> int:

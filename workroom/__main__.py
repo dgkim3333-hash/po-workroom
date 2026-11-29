@@ -637,7 +637,8 @@ def _run(args) -> int:
                 print(f"  후보 {number}: PO {one.po_no} | 발주일 {str(one.po_date)[:10] if one.po_date else '모름'} | {' · '.join(one.why)}")
                 for pair in one.pairs:
                     print(f"    짝: {pair.code} | 수량 {format(pair.qty, 'f')} | {pair.line}번 {pair.part} | 남은 수량 "
-                          f"{format(pair.left, 'f')} | {pair.how}")
+                          f"{format(pair.left, 'f')} | {pair.how}"
+                          + (f" · {pair.where}에는 {pair.old} — 이 PO 에만 {pair.code} 로 적습니다" if pair.old else ""))
                 if one.problem:
                     print(f"    줄을 정해야 함: {one.problem}")
                     print(f"    사용자가 줄을 정하면: 같은 추출 파일들 + --po \"{one.po_no}\" --match --pair 공장품목코드=줄번호 …")
@@ -688,6 +689,19 @@ def _run(args) -> int:
             shown = ", ".join(f"{customer} → {factory}" for customer, factory, _, _ in loose[:10])
             print("  " + shown + (f" 외 {len(loose) - 10}개" if len(loose) > 10 else ""))
             print("  회사 시스템의 값과 같은지 확인한 줄은 엑셀에서 「확인」 칸의 글을 지우세요. 시험용으로 넣은 값이면 그 줄을 지우세요.")
+        from workroom.factory_codes import factory_for
+        from workroom.po_ledger import read_ledger
+        squash = lambda text: "".join(str(text or "").split()).upper()     # noqa: E731
+        differ = [(row, factory_for(table, row.part)) for row in read_ledger(data_folder(repo))
+                  if squash(row.factory) and factory_for(table, row.part) is not None
+                  and squash(factory_for(table, row.part).factory) != squash(row.factory)]
+        if differ:      # 설계 25.11: 공장 서류에 표와 다른 코드가 와서 그 PO 에만 적은 줄. 고치라는 뜻이 아니라 알리는 것
+            print(f"PO누적의 공장 코드가 공장코드표와 다른 줄 {len(differ)}개(공장 서류에 표와 다른 코드가 온 주문 — 고칠 것은 없습니다. "
+                  "이런 줄이 쌓이면 대표에게 알려 주세요):")
+            for row, listed in differ[:20]:
+                print(f"  PO {row.po_no} | {row.part} | 표 {listed.factory} | PO누적 {row.factory}")
+            if len(differ) > 20:
+                print(f"  외 {len(differ) - 20}줄")
         return 0
     if args.command == "markup-add":
         from workroom.markup import add_parts, parse_entry

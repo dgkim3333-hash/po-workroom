@@ -171,7 +171,8 @@ def test_match_does_not_overwrite_a_different_pair_in_the_table(po, capsys, monk
     calls = []
     fake_cidn(monkeypatch, calls)
     code, out = run(capsys, "--repo", str(repo), "factory-apply", ci(data, FOUR), "--po", "PO-1001", "--match")
-    assert out.splitlines()[0] == "결과: 확인필요" and "ACMEOTHER-99999999 로 적혀 있는데" in out and calls == []
+    # 설계 25.11: 표와 달라도 그 PO 에 한해 만든다. 표의 값은 여전히 덮어쓰지 않는다(자세한 것은 test_factory_other_code)
+    assert out.splitlines()[0] == "결과: 만듦" and "ACMEOTHER-99999999 로 적혀 있는데" in out and len(calls) == 1
     assert load_factory(data / FACTORY_FILE)["vts-cdu-300"].factory == "ACMEOTHER-99999999"
 
 

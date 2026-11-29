@@ -384,8 +384,22 @@ class _Hit:
     qty: Decimal
 
 
-def _resolve(shipment: Shipment, factory: dict[str, FactoryCode], ledger: list[LedgerRow], chosen: str = "") -> list[_Hit]:
+def _row_with_code(ledger: list[LedgerRow], code: str, order: str) -> "LedgerRow | None":
+    """공장코드표에는 없지만 PO누적의 줄에 그 공장 코드가 적혀 있는, 남은 수량이 있는 줄(설계 25.11 — 앞 출하 때 그 PO 에만 적은 코드).
+
+    공장 주문번호가 있으면 같은 번호가 적힌 줄만(없으면 번호가 빈 줄만) 본다. 하나로 정해질 때만 돌려준다.
+    """
+    rows = [row for row in ledger if row.left > 0 and _key(code) and _key(row.factory) == _key(code)]
+    if _key(order):
+        rows = [row for row in rows if _key(row.factory_order) == _key(order)] or [row for row in rows if not _key(row.factory_order)]
+    return rows[0] if len(rows) == 1 else None
+
+
+def _resolve(shipment: Shipment, factory: dict[str, FactoryCode], ledger: list[LedgerRow], chosen: str = "",
+             direct: "dict[str, tuple[str, int]] | None" = None) -> list[_Hit]:
     """출하 하나의 줄마다 PO누적의 줄 하나를 찾는다(못 찾거나 둘 이상이면 FactoryDocError).
+
+    direct: 공장 품목코드 열쇠 → (PO번호, 줄 번호). 표를 거치지 않고 그 줄로 곧바로 잇는 짝(설계 25.11 — 표와 다른 코드).
 
     chosen: PO 가 둘 이상인 줄에서 사용자가 고른 PO. 그 줄의 후보 가운데 있을 때만 쓴다(후보가 아닌 PO 로 돌리지 않는다).
     """
@@ -393,11 +407,20 @@ def _resolve(shipment: Shipment, factory: dict[str, FactoryCode], ledger: list[L
     order_pos = {row.po_no for row in ledger if order and _key(row.factory_order) == order}
     hits: list[_Hit] = []
     for code, qty in shipment.lines.items():
+        at = (direct or {}).get(_key(code))
+        if at is not None:
+            here = [row for row in ledger if (row.po_no, row.line) == at and row.left > 0]
+            if len(here) != 1:
+                raise FactoryDocError(f"공장 품목코드 {code} 를 맞춘 PO {at[0]} 의 {at[1]}번 줄에 남은 수량이 없습니다. 만들지 않았습니다")
+            hits.append(_Hit(here[0], qty))
+            continue
         found = customers_for(factory, code)
         if not found:
             raise FactoryDocError(f"공장 품목코드 {code} 가 공장코드표에 없습니다. 캡처로 넣은 뒤(factory-add) 다시 하세요")
         keys = {item_code(entry.customer) for entry in found}
         rows = [row for row in ledger if row.left > 0 and item_code(row.part) in keys]
+        mine = [row for row in rows if not _key(row.factory) or _key(row.factory) == _key(code)]
+        rows = mine or rows                             # 다른 공장 코드가 적힌 줄(다른 주문의 것, 설계 25.11)보다 이 코드 · 빈 줄이 먼저
         if order_pos:                                   # 공장 주문번호가 PO누적의 PO 와 맞으면 그 PO 만 쓴다(다른 PO 로 돌리지 않음)
             rows_here = [row for row in rows if row.po_no in order_pos]
             if not rows_here:
@@ -601,7 +624,8 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
                    match: bool, picks: dict[str, int], result: "FactoryResult"):
     """공장코드표에 없는 품목이 든 출하를 단서로 PO 에 맞춘다(설계 25절).
 
-    돌려주는 것: (이번 실행에 쓸 표 · PO → 배울 짝들 · 이번에 만들지 않을 출하 id → 이유).
+    돌려주는 것: (이번 실행에 쓸 표 · PO → 배울 짝들 · 이번에 만들지 않을 출하 id → 이유 · 출하 id → 공장 코드 열쇠 → (PO, 줄) ·
+    PO → 표와 다른 짝들). 뒤의 둘은 설계 25.11: 표와 다른 코드는 표에 넣지 않고 그 PO 의 그 줄로 곧바로 잇는다.
     match 가 아니면 후보만 찾아 result.proposals 에 담고 그 출하는 만들지 않는다(확인 없이는 만들지 않는다).
     match 면 사용자가 고른 PO(chosen)의 후보를 그대로 써서, 그 짝을 표에 잠깐 더해 뒤의 흐름이 그대로 돌게 한다.
     """
@@ -610,9 +634,16 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
     table = dict(factory)
     learned: dict[str, list] = {}
     held: dict[int, str] = {}
+    direct: dict[int, dict[str, tuple[str, int]]] = {}
+    fixed: dict[str, list] = {}
     groups: dict[str, list[Shipment]] = {}
+    for shipment, _ in grouped:                        # 표에 없어도 PO누적의 줄에 적힌 코드면 그 줄의 것이다(같은 주문의 나머지 출하)
+        for code in shipment.lines:
+            written = None if customers_for(factory, code) else _row_with_code(ledger, code, shipment.factory_order)
+            if written is not None:
+                direct.setdefault(id(shipment), {})[_key(code)] = (written.po_no, written.line)
     for shipment, _ in grouped:
-        if all(customers_for(factory, code) for code in shipment.lines):
+        if all(customers_for(factory, code) or _key(code) in direct.get(id(shipment), {}) for code in shipment.lines):
             continue
         groups.setdefault(_key(shipment.factory_order) or "번호:" + _key(shipment.number), []).append(shipment)
     if match and len(groups) > 1:
@@ -621,7 +652,7 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
             for s in ships:
                 held[id(s)] = ("공장코드표에 없는 품목이 있는 공장 서류 묶음(공장 주문)이 이번에 둘 이상입니다. --match 는 묶음 하나에만 씁니다 — "
                                "확인받은 묶음의 추출 파일만 넣어 다시 하세요(공장 번호 " + ", ".join(x.number for x in ships) + ")")
-        return table, learned, held
+        return table, learned, held, direct, fixed
     for ships in groups.values():
         numbers = ", ".join(s.number for s in ships)
         order = next((s.factory_order for s in ships if s.factory_order), "")
@@ -632,6 +663,11 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
         taken: set[tuple[str, int]] = set()
         for s in ships:
             for code, qty in s.lines.items():
+                at = direct.get(id(s), {}).get(_key(code))
+                if at is not None:
+                    only_pos = {at[0]} if only_pos is None else only_pos & {at[0]}
+                    taken.add(at)
+                    continue
                 found = customers_for(factory, code)
                 if found:
                     keys = {item_code(entry.customer) for entry in found}
@@ -654,11 +690,20 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
         codes = [item.code for item in items]
         want = {_key(code): line for code, line in picks.items()}
         stray = [code for code in picks if _key(code) not in unknowns]
-        candidates = propose(items, ledger, order, order_date, prices=lambda po: _po_prices(data, po),
-                             chosen=chosen, picks={item.code: want[_key(item.code)] for item in items
-                                                   if _key(item.code) in want},
-                             only_pos=only_pos, taken=taken, same_order=lambda a, b: _key(a) == _key(b),
-                             same_po=lambda a, b: po_key(a) == po_key(b))
+        asked = dict(prices=lambda po: _po_prices(data, po), chosen=chosen,
+                     picks={item.code: want[_key(item.code)] for item in items if _key(item.code) in want},
+                     only_pos=only_pos, taken=taken, same_order=lambda a, b: _key(a) == _key(b),
+                     same_po=lambda a, b: po_key(a) == po_key(b))
+        candidates = propose(items, ledger, order, order_date, **asked)
+        if not candidates:        # 후보가 하나도 없을 때만: 옛 코드가 미리 채워졌지만 아직 출하하지 않은 줄까지 본다(설계 25.11)
+            candidates = propose(items, ledger, order, order_date, widen=True, **asked)
+        for candidate in candidates:                   # 표의 값과 다른 짝은 보여 줄 때부터 알린다
+            for pair in candidate.pairs:
+                listed = table.get(item_code(pair.part))
+                if listed is not None and _key(listed.factory) != _key(pair.code):
+                    pair.old, pair.where = listed.factory, "표"
+                elif _key(pair.old) == _key(pair.code):
+                    pair.old = ""
         head = f"공장코드표에 없는 품목이 있습니다({', '.join(codes)})"
 
         def hold(reason: str, ships=ships) -> None:
@@ -668,20 +713,25 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
         def accept(candidate, confirmed: bool, ships=ships, numbers=numbers, head=head) -> bool:
             """그 후보의 짝을 이번 실행의 표에 더한다. confirmed 가 아니면(묻지 않고 만들 때) 수량으로 정해진 짝만 배운다."""
             clash = []
+            other = [pair for pair in candidate.pairs if pair.old]     # 표 · 그 줄에 다른 코드가 적힌 짝(설계 25.11)
             for pair in candidate.pairs:
                 old = table.get(item_code(pair.part))
-                if old is not None and _key(old.factory) != _key(pair.code):
-                    clash.append(f"{pair.part} 는 공장코드표에 {old.factory} 로 적혀 있는데 이 서류에서는 {pair.code} 와 짝입니다")
-                elif old is None and len([p for p in candidate.pairs if item_code(p.part) == item_code(pair.part)]) > 1:
+                if (old is None or pair.old) and len([p for p in candidate.pairs if item_code(p.part) == item_code(pair.part)]) > 1:
                     clash.append(f"PO {candidate.po_no} 에 품목 {pair.part} 가 두 줄 있어 공장 코드 둘과 짝지을 수 없습니다")
             if clash:
                 for s in ships:
                     held[id(s)] = f"{head}. " + "; ".join(clash) + ". 표의 값을 덮어쓰지 않고 만들지 않았습니다. 공장코드표를 확인하세요"
                 return False
             for pair in candidate.pairs:
-                table[item_code(pair.part)] = FactoryCode(pair.part, pair.code, pair.spec)
+                if pair.old:                           # 표는 건드리지 않고 그 PO 의 그 줄로 곧바로 잇는다
+                    for s in ships:
+                        if any(_key(code) == _key(pair.code) for code in s.lines):
+                            direct.setdefault(id(s), {})[_key(pair.code)] = (candidate.po_no, pair.line)
+                else:
+                    table[item_code(pair.part)] = FactoryCode(pair.part, pair.code, pair.spec)
             keep = candidate.learn if confirmed else [pair for pair in candidate.pairs if pair.how == HOW_QTY]
-            learned.setdefault(candidate.po_no, []).extend((pair, numbers) for pair in keep)
+            learned.setdefault(candidate.po_no, []).extend((pair, numbers) for pair in keep if not pair.old)
+            fixed.setdefault(candidate.po_no, []).extend(other)
             return True
 
         # 그 PO 에 같은 공장 주문번호가 적혀 있으면 어느 PO 인지는 확실하다(주문을 넣고 적어 둔 번호 · 앞 출하 때 적힌 번호).
@@ -721,7 +771,7 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
             hold(f"{head}. {candidate.problem} (같은 서류로 --po \"{candidate.po_no}\" --match --pair 공장품목코드=줄번호 …)")
             continue
         accept(candidate, confirmed=True)
-    return table, learned, held
+    return table, learned, held, direct, fixed
 
 
 LEARN_HOW = {"수량": "수량", "수량(남은 수량과 같음)": "수량 · 사용자 확인", "단가 순서": "단가 순서 · 사용자 확인",
@@ -1090,13 +1140,13 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chose
             grouped.append((group_number(group), group))
         except FactoryDocError as e:
             check(group, str(e))
-    table, learned, held = _match_unknown(data, grouped, factory, ledger, chosen, match, picks or {}, result)
+    table, learned, held, direct, fixed = _match_unknown(data, grouped, factory, ledger, chosen, match, picks or {}, result)
     for shipment, group in grouped:
         if id(shipment) in held:
             check(group, held[id(shipment)])
             continue
         try:
-            work.append((shipment, group, _resolve(shipment, table, ledger, chosen)))
+            work.append((shipment, group, _resolve(shipment, table, ledger, chosen, direct.get(id(shipment)))))
         except FactoryDocError as e:
             check(group, str(e))
     while work:                                       # 합쳐 보면 남은 수량 · 10줄을 넘는 PO 는 그 PO 에 걸친 출하를 모두 뺀다
@@ -1183,7 +1233,12 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chose
                 shown = ", ".join(f"{pair.part} → {pair.code}" for pair, _ in learned[plan.po_no])
                 learn_notes = [f"고객 CI · DN 은 만들었지만 공장코드표에 짝을 넣지 못했습니다({e}): {shown}. 이 짝을 공장코드로 넣으세요(factory-add)"]
 
-        def touch(row: LedgerRow, quantities=plan.quantities, days=days, orders=orders, taught=taught) -> None:
+        other = fixed.get(plan.po_no, [])              # 표와 다른 코드: 표는 그대로 두고 PO누적의 그 줄에만 적는다(설계 25.11)
+        for pair in other:
+            learn_notes.append(f"{pair.part} 는 {'공장코드표' if pair.where == '표' else pair.where}에 {pair.old} 로 적혀 있는데 이 공장 서류는 "
+                               f"{pair.code} 입니다. 표는 그대로 두고 PO누적의 PO {plan.po_no} {pair.line}번 줄에만 {pair.code} 로 적었습니다")
+
+        def touch(row: LedgerRow, quantities=plan.quantities, days=days, orders=orders, taught=taught, other=other) -> None:
             if row.part in quantities:                 # 이번 출하 품목: 마지막 출하 = 공장 DN 날짜, 공장 주문번호
                 if days:
                     row.last_ship = max(days)
@@ -1192,6 +1247,9 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chose
             pair = taught.get(part_key(row.part))
             if pair is not None and not str(row.factory or "").strip():
                 row.factory, row.spec = pair.code, pair.spec
+            for one in other:                          # 공장 서류가 정본이다 — 미리 채운 옛 코드를 실제로 온 코드로 바꾼다
+                if row.line == one.line and row.part == one.part:
+                    row.factory, row.spec = one.code, one.spec
 
         entry = MadePo(plan.po_no, made.xlsx.name, made.pdf.name, made.round_no, {}, list(made.notes) + learn_notes)
         if taught:                                     # 키인 파일의 「공장코드 없음」 칸도 채운다
