@@ -36,6 +36,16 @@ function Get-ProgramPrint($folder) {
     }
 }
 
+function Get-WorkTemp($temp, $local) {
+    # 사용자 이름에 점이 있으면 $env:TEMP 가 줄인 이름(ABCDEF~1.XYZ)으로 오고, 그 경로에서는 Remove-Item -Recurse 가 멈춘다.
+    # 줄인 이름이면 긴 이름인 %LOCALAPPDATA%\Temp 를 쓴다(그 폴더가 없으면 그대로)
+    if ($temp -match '~' -and $local) {
+        $long = Join-Path $local 'Temp'
+        if (Test-Path -LiteralPath $long) { return $long }
+    }
+    return $temp
+}
+
 # 0. 처음 설치인지 업데이트인지: 프로그램 폴더에 작업실위치.txt 가 있으면 업데이트
 $locationFile = Join-Path $Target '작업실위치.txt'
 $isUpdate = Test-Path -LiteralPath $locationFile
@@ -58,8 +68,9 @@ $before = if ($isUpdate) { Get-ProgramPrint $Target } else { '' }
 
 # 2. 프로그램 받기(GitHub zip). 보존: .venv, 작업실위치.txt, .claude\settings.local.json(데이터 폴더 허용)
 #    자료 폴더($Data)는 여기서 건드리지 않는다
-$zip = Join-Path $env:TEMP 'po-workroom-main.zip'
-$unpack = Join-Path $env:TEMP ('po-workroom-' + [guid]::NewGuid().ToString('N'))
+$workTemp = Get-WorkTemp $env:TEMP $env:LOCALAPPDATA
+$zip = Join-Path $workTemp 'po-workroom-main.zip'
+$unpack = Join-Path $workTemp ('po-workroom-' + [guid]::NewGuid().ToString('N'))
 Write-Host '프로그램을 받는 중입니다...'
 Invoke-WebRequest -Uri $RepoZip -OutFile $zip -UseBasicParsing
 Expand-Archive -LiteralPath $zip -DestinationPath $unpack -Force
@@ -71,9 +82,15 @@ foreach ($old in @('workroom', 'tests', 'pc-setup', (Join-Path '.claude' 'skills
     if (Test-Path -LiteralPath $oldPath) { Remove-Item -LiteralPath $oldPath -Recurse -Force }
 }
 Get-ChildItem -LiteralPath $fresh.FullName -Force | Copy-Item -Destination $Target -Recurse -Force
-Remove-Item -LiteralPath $zip, $unpack -Recurse -Force -ErrorAction SilentlyContinue
+# 임시 파일 지우기는 실패해도 설치를 멈추지 않는다(-ErrorAction SilentlyContinue 로는 경로 오류가 그대로 멈춤)
+try { Remove-Item -LiteralPath $zip, $unpack -Recurse -Force -ErrorAction Stop } catch { }
 
 # 3. 파이썬 패키지 준비
+#    회사 보안 장비가 회사 인증서를 끼워 넣는 PC 에서는 uv 가 "invalid peer certificate: UnknownIssuer" 로 멈춘다.
+#    윈도에 깔린 인증서를 쓰게 한다(새 uv 는 UV_SYSTEM_CERTS, 예전 uv 는 UV_NATIVE_TLS). 이미 정해 둔 값은 그대로 둔다
+if (-not $env:UV_SYSTEM_CERTS) { $env:UV_SYSTEM_CERTS = '1' }
+if (-not $env:UV_NATIVE_TLS) { $env:UV_NATIVE_TLS = '1' }
+#    파이썬은 저장소의 .python-version(3.13)을 uv 가 따른다 — 더 새 판은 부품(pyyaml 등)이 미리 만들어져 있지 않아 멈춘다
 Push-Location -LiteralPath $Target
 try {
     Write-Host '필요한 부품을 준비하는 중입니다(처음은 1~3분)...'

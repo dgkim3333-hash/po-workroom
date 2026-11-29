@@ -81,3 +81,50 @@ def test_program_print_reads_utf8_output_on_windows_powershell(tmp_path):
     got = out.read_text(encoding="utf-8-sig")
     assert got.startswith("[125368512fbe]"), got
     assert got.endswith(before)       # 콘솔 출력 인코딩은 원래대로 되돌린다
+
+
+def test_install_script_uses_system_certs_and_python_313():
+    """11-28 친구 PC: 회사 보안 인증서(UnknownIssuer) · uv 가 고른 3.15 에 pyyaml 꾸러미가 없어 멈춤 — 설치 한 줄만으로 넘어가게."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    sync = text.index("& uv sync")
+    for name in ("UV_SYSTEM_CERTS", "UV_NATIVE_TLS"):          # 새 uv · 예전 uv 의 이름 둘 다
+        assert f"$env:{name} = '1'" in text[:sync], name
+        assert f"if (-not $env:{name})" in text[:sync], name   # 사용자가 이미 정해 둔 값은 건드리지 않는다
+    assert (ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.13"
+    ignored = subprocess.run(["git", "check-ignore", "-q", ".python-version"], cwd=ROOT).returncode
+    assert ignored == 1                                        # git 에 들어가야 zip 으로 받는 PC 에도 간다
+
+
+def test_install_script_cleanup_never_stops_the_install():
+    """11-28 친구 PC: 사용자 이름에 점이 있어 임시 폴더가 줄인 이름(ABCDEF~1.XYZ)이면 Remove-Item -Recurse 가 설치를 멈췄다."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "try { Remove-Item -LiteralPath $zip, $unpack -Recurse -Force -ErrorAction Stop } catch { }" in text
+    assert "Join-Path $env:TEMP" not in text                   # 임시 폴더는 Get-WorkTemp 로만
+    assert text.count("Join-Path $workTemp") == 2
+
+
+@pytest.mark.skipif(shutil.which("powershell") is None, reason="Windows PowerShell 없음")
+def test_work_temp_avoids_short_names(tmp_path):
+    import re
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "function Get-WorkTemp(" in text
+    function = re.search(r"^function Get-WorkTemp.*?^}\n", text, re.S | re.M).group(0)
+    local = tmp_path / "Local"
+    (local / "Temp").mkdir(parents=True)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    out = tmp_path / "out.txt"
+    script = tmp_path / "t.ps1"
+    short = r"C:\Users\ABCDEF~1.XYZ\AppData\Local\Temp"
+    script.write_bytes(("﻿" + function + f"""
+$r = @()
+$r += Get-WorkTemp '{short}' '{local}'
+$r += Get-WorkTemp '{plain}' '{local}'
+$r += Get-WorkTemp '{short}' '{tmp_path / "없는 폴더"}'
+[IO.File]::WriteAllLines('{out}', $r, [Text.Encoding]::UTF8)
+""").encode("utf-8"))
+    result = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    got = out.read_text(encoding="utf-8-sig").splitlines()
+    assert got == [str(local / "Temp"), str(plain), short]     # 줄인 이름이면 긴 이름 폴더로, 그 폴더가 없으면 그대로
