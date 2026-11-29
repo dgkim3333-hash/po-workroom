@@ -180,8 +180,8 @@ def test_load_bad_shape(tmp_path, over, word):
 
 def test_schema_example_loads(tmp_path):
     assert set(FACTORY_SCHEMA_EXAMPLE) == {"원본파일", "원본지문", "읽기상태", "읽지못한이유", "종류", "번호", "날짜", "공장주문번호",
-                                           "숫자표기", "품목", "짐", "합계", "메모", "출발지"}
-    assert set(FACTORY_SCHEMA_EXAMPLE["품목"][0]) == {"공장품목코드", "수량", "출하수량", "남은수량"}
+                                           "숫자표기", "품목", "짐", "합계", "메모", "출발지", "공장주문일"}
+    assert set(FACTORY_SCHEMA_EXAMPLE["품목"][0]) == {"공장품목코드", "사양코드", "수량", "단가", "출하수량", "남은수량"}
     assert set(FACTORY_SCHEMA_EXAMPLE["짐"][0]) == {"짐번호", "설명", "길이", "너비", "높이", "부피", "순중량", "총중량", "적재"}
     assert set(FACTORY_SCHEMA_EXAMPLE["합계"]) == {"짐수", "부피", "순중량", "총중량"}
     data = dict(FACTORY_SCHEMA_EXAMPLE)
@@ -357,7 +357,8 @@ def test_factory_apply_missing_factory_code_makes_nothing(work, capsys, monkeypa
     calls = []
     fake_cidn(monkeypatch, calls)
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(ci_json(data, "3", code="ACMEMODEL9-00000009")[1]))
-    assert out.splitlines()[0] == "결과: 확인필요" and "공장코드표에 없습니다" in out and calls == []
+    assert out.splitlines()[0] == "결과: 확인필요" and "공장코드표에 없는 품목이 있습니다(ACMEMODEL9-00000009)" in out and calls == []
+    assert "후보 없음" in out          # 4줄짜리 PO 에 품목 1가지 — 단서가 맞는 PO 가 없다(설계 25절)
 
 
 def test_factory_pending_skips_done(work, capsys, monkeypatch):

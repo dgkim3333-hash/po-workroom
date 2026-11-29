@@ -1,6 +1,7 @@
 """공장 CI · DN · PL: 공장이 보낸 출하 서류를 읽어 고객 CI · DN 을 만들고 PO누적을 고친다(23.7 · 23.8).
 
-Claude 는 공장 서류 PDF 를 공장 서류 추출 JSON 으로 옮겨 적기만 한다(글자 그대로, 계산 없음, 공장 가격은 옮기지 않음).
+Claude 는 공장 서류 PDF 를 공장 서류 추출 JSON 으로 옮겨 적기만 한다(글자 그대로, 계산 없음). 공장 금액은 옮기지 않고, 공장 CI 의 단가만
+수량이 같은 줄의 짝을 제안하는 데 쓰려고 옮긴다 — 그 단가는 표 · 기록 · 고객 서류 어디에도 적지 않는다(설계 25절).
 번호 이음 · 수량 대조 · PO 찾기 · 고객 서류 만들기 · PO누적 고치기는 모두 여기서 한다.
 고객 PL 은 이 모듈의 Shipment(짐 · 합계)로 customer_pl.make_pl 이 만든다(PL 이 같은 번호로 들어왔을 때, 또는 CI · DN 을 만든 번호의 PL 만 따로 들어왔을 때).
 """
@@ -13,7 +14,8 @@ from pathlib import Path
 
 from workroom.backup import backup_copy
 from workroom.cidn import (
-    HALF, MAX_LINES, SHIP_FILE, UNKNOWN, CidnError, CidnResult, _find_extraction, _round, _ship_rows, half_round_text, make_cidn,
+    HALF, MAX_LINES, SHIP_FILE, UNKNOWN, CidnError, CidnResult, _find_extraction, _round, _ship_rows, half_round_text,
+    load_po_extraction, make_cidn,
     round_file_state, shipped_so_far, sync_hint, unreadable_round_text,
 )
 from workroom.config import CIDN_OUT, FACTORY_IN, data_folder
@@ -35,7 +37,7 @@ REOPEN = "다시 처리"          # 이 서류로 만든 회차를 cidn-cancel �
 FINISHED = (DONE_STATE, HAND)
 KINDS = ("CI", "DN", "PL")
 
-# 스킬 문서(references/factory-rules.md)에 그대로 싣는 예시. 키가 곧 정본 모양이다(가짜 값). 가격 칸은 없다.
+# 스킬 문서(references/factory-rules.md)에 그대로 싣는 예시. 키가 곧 정본 모양이다(가짜 값). 금액 칸은 없다(단가는 CI 에서만, 짝 제안용).
 FACTORY_SCHEMA_EXAMPLE = {
     "원본파일": "ACME_DN_0001.pdf",
     "원본지문": "0" * 64,
@@ -46,8 +48,9 @@ FACTORY_SCHEMA_EXAMPLE = {
     "날짜": "2026-11-13",
     "공장주문번호": "ACME-ORD-1",
     "숫자표기": "1.234,56",
+    "공장주문일": "",
     "품목": [
-        {"공장품목코드": "ACMEMODEL1-00000001", "수량": "", "출하수량": "6", "남은수량": "2"},
+        {"공장품목코드": "ACMEMODEL1-00000001", "사양코드": "ACMEMODEL1/A/B", "수량": "", "단가": "", "출하수량": "6", "남은수량": "2"},
     ],
     "짐": [
         {"짐번호": "1", "설명": "", "길이": "120", "너비": "80", "높이": "60", "부피": "0,576", "순중량": "1950,000",
@@ -75,6 +78,8 @@ class DocLine:
     qty: "Decimal | None"        # CI 수량
     shipped: "Decimal | None"    # DN 출하 수량
     left: "Decimal | None"       # DN 남은 수량
+    spec: str = ""               # 공장 사양 코드(서류에 적힌 그대로, 없으면 빈 글자) — 짝을 배울 때 공장코드표에 함께 넣는다
+    price: "Decimal | None" = None   # 공장 CI 의 단가. 수량이 같은 줄의 짝을 제안할 때만 쓰고 어디에도 적지 않는다(설계 25절)
 
 
 @dataclass
@@ -111,6 +116,7 @@ class FactoryDoc:
     totals: "Totals | None"
     ship_from: str = ""          # 공장 PL 의 SHIP FROM 글자 그대로(옛 추출 파일에는 없음)
     missing: tuple = ()          # 옛 모양 PL 추출 파일에 없는 칸(출발지 · 설명 · 적재). 고객 PL 의 그 칸이 빈다
+    order_date: str = ""         # 공장 주문일(공장 CI 의 Customer PO Date) YYYY-MM-DD. 옛 추출 파일에는 없음
 
 
 @dataclass
@@ -123,6 +129,9 @@ class Shipment:
     date: str = ""               # 마지막 출하일 = 공장 DN 날짜, 없으면 CI 날짜
     ship_from: str = ""          # 공장 PL 의 SHIP FROM(고객 PL 에 그대로)
     old_pl: tuple = ()           # 공장 PL 추출 파일에 없던 칸(옛 모양) — 결과에 알린다
+    specs: dict = field(default_factory=dict)     # 공장 품목코드 열쇠 → 사양 코드
+    prices: dict = field(default_factory=dict)    # 공장 품목코드 열쇠 → 공장 단가(서류마다 같을 때만)
+    order_date: str = ""                          # 공장 주문일(서류마다 같을 때만)
 
 
 @dataclass
@@ -215,13 +224,14 @@ def load_factory_doc(path: Path) -> FactoryDoc:
             if not isinstance(raw, dict):
                 raise FactoryDocError(f"{where} 모양이 틀렸습니다")
             code = _text(raw, "공장품목코드")
+            spec = _text(raw, "사양코드", required=False)
             if kind == "CI":
                 qty = num(raw, "수량", where)
                 if qty == 0:
                     raise FactoryDocError(f"{where}: 수량이 0 입니다")
-                lines.append(DocLine(code, qty, None, None))
+                lines.append(DocLine(code, qty, None, None, spec, _price(raw.get("단가"), style)))
             else:
-                lines.append(DocLine(code, None, num(raw, "출하수량", where), num(raw, "남은수량", where)))
+                lines.append(DocLine(code, None, num(raw, "출하수량", where), num(raw, "남은수량", where), spec))
     else:
         raw_packages = data.get("짐")
         if not isinstance(raw_packages, list) or not raw_packages:
@@ -253,7 +263,23 @@ def load_factory_doc(path: Path) -> FactoryDoc:
         raws = [r for r in (data.get("짐") or []) if isinstance(r, dict)]
         missing = tuple(["출발지"] if "출발지" not in data else []) +             (("설명", "적재") if raws and not any("설명" in r or "적재" in r for r in raws) else ())
     return FactoryDoc(source, print_, kind, number, day, _text(data, "공장주문번호", required=False), lines, packages, totals,
-                      _text(data, "출발지", required=False), missing)
+                      _text(data, "출발지", required=False), missing, _day(data, "공장주문일", required=False))
+
+
+def _price(text, style: str) -> "Decimal | None":
+    """공장 CI 의 단가(짝 제안에만 쓴다). 비었거나 · 읽을 수 없거나 · 표기가 애매하면(「2,461」처럼 구분 글자 하나 뒤에 세 자리) None.
+
+    단가 때문에 서류 읽기가 막히거나 오류 글에 단가가 실리지 않게, 여기서는 아무것도 알리지 않는다.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    text = text.strip()
+    if re.fullmatch(r"\d{1,3}[.,]\d{3}", text):
+        return None
+    try:
+        return parse_amount(text, style)
+    except AmountError:
+        return None
 
 
 def _decimal_clue(texts: list[str], style: str) -> bool:
@@ -265,6 +291,11 @@ def _decimal_clue(texts: list[str], style: str) -> bool:
 # ---- 묶기 ----
 def _key(text: str) -> str:
     return re.sub(r"\s+", "", str(text or "")).casefold()
+
+
+def clean_spec(text: str) -> str:
+    """서류의 사양 코드에서 앞의 역슬래시와 끝의 '/' · 공백만 뗀다(표에 넣을 글자). 글자 · 순서는 그대로."""
+    return re.sub(r"\s+", "", str(text or "")).lstrip("\\").rstrip("/")
 
 
 def docs_by_number(docs: list[FactoryDoc]) -> dict[str, list[FactoryDoc]]:
@@ -327,7 +358,18 @@ def group_number(docs: list[FactoryDoc]) -> Shipment:
                         exact(lambda: sum((t.gross for t in pl_totals), Decimal(0))))
     ship_from = next((d.ship_from for d in docs if d.kind == "PL" and d.ship_from), "")
     old_pl = tuple(dict.fromkeys(k for d in docs if d.kind == "PL" for k in d.missing))
-    return Shipment(number, next(iter(orders.values()), ""), lines, packages, totals, max(days) if days else "", ship_from, old_pl)
+    specs: dict[str, str] = {}
+    seen_prices: dict[str, set] = {}
+    for doc in docs:
+        for line in doc.lines:
+            if line.spec and _key(line.code) not in specs:
+                specs[_key(line.code)] = clean_spec(line.spec)
+            if line.price is not None:
+                seen_prices.setdefault(_key(line.code), set()).add(line.price)
+    prices = {key: next(iter(values)) for key, values in seen_prices.items() if len(values) == 1}
+    order_days = {d.order_date for d in docs if d.order_date}
+    return Shipment(number, next(iter(orders.values()), ""), lines, packages, totals, max(days) if days else "", ship_from, old_pl,
+                    specs, prices, next(iter(order_days)) if len(order_days) == 1 else "")
 
 
 def group_docs(docs: list[FactoryDoc]) -> list[Shipment]:
@@ -538,6 +580,172 @@ def _stamp(now: datetime) -> str:
 
 # ---- factory-apply ----
 @dataclass
+class Proposal:
+    """공장코드표에 없는 품목이 있는 공장 서류 묶음과, 단서로 찾은 PO 후보들(설계 25절)."""
+    numbers: str                 # 공장 번호들
+    factory_order: str
+    order_date: str
+    codes: list[str]             # 표에 없는 공장 품목코드
+    candidates: list            # factory_match.Candidate
+
+
+def _po_prices(data: Path, po_no: str) -> dict[int, Decimal]:
+    """그 PO 의 줄 번호 → 고객 단가(추출 JSON). 못 읽으면 빈 표 — 그때는 단가 순서로 짝을 제안하지 않는다."""
+    try:
+        return {line.no: line.price for line in load_po_extraction(data, po_no).lines}
+    except Exception:
+        return {}
+
+
+def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], ledger: list[LedgerRow], chosen: str,
+                   match: bool, picks: dict[str, int], result: "FactoryResult"):
+    """공장코드표에 없는 품목이 든 출하를 단서로 PO 에 맞춘다(설계 25절).
+
+    돌려주는 것: (이번 실행에 쓸 표 · PO → 배울 짝들 · 이번에 만들지 않을 출하 id → 이유).
+    match 가 아니면 후보만 찾아 result.proposals 에 담고 그 출하는 만들지 않는다(확인 없이는 만들지 않는다).
+    match 면 사용자가 고른 PO(chosen)의 후보를 그대로 써서, 그 짝을 표에 잠깐 더해 뒤의 흐름이 그대로 돌게 한다.
+    """
+    from workroom.factory_match import Unknown, propose
+    from workroom.records import po_key
+    table = dict(factory)
+    learned: dict[str, list] = {}
+    held: dict[int, str] = {}
+    groups: dict[str, list[Shipment]] = {}
+    for shipment, _ in grouped:
+        if all(customers_for(factory, code) for code in shipment.lines):
+            continue
+        groups.setdefault(_key(shipment.factory_order) or "번호:" + _key(shipment.number), []).append(shipment)
+    if match and len(groups) > 1:
+        # 확인은 묶음(공장 주문) 하나에 대한 것이다. 한 번에 여러 묶음에 같은 PO 를 붙이면 다른 PO 의 출하가 섞인다
+        for ships in groups.values():
+            for s in ships:
+                held[id(s)] = ("공장코드표에 없는 품목이 있는 공장 서류 묶음(공장 주문)이 이번에 둘 이상입니다. --match 는 묶음 하나에만 씁니다 — "
+                               "확인받은 묶음의 추출 파일만 넣어 다시 하세요(공장 번호 " + ", ".join(x.number for x in ships) + ")")
+        return table, learned, held
+    for ships in groups.values():
+        numbers = ", ".join(s.number for s in ships)
+        order = next((s.factory_order for s in ships if s.factory_order), "")
+        order_days = {s.order_date for s in ships if s.order_date}
+        order_date = next(iter(order_days)) if len(order_days) == 1 else ""
+        unknowns: dict[str, Unknown] = {}
+        only_pos: "set[str] | None" = None
+        taken: set[tuple[str, int]] = set()
+        for s in ships:
+            for code, qty in s.lines.items():
+                found = customers_for(factory, code)
+                if found:
+                    keys = {item_code(entry.customer) for entry in found}
+                    rows = [row for row in ledger if row.left > 0 and item_code(row.part) in keys]
+                    pos = {row.po_no for row in rows}
+                    only_pos = pos if only_pos is None else only_pos & pos
+                    taken |= {(row.po_no, row.line) for row in rows}
+                    continue
+                key = _key(code)
+                price = s.prices.get(key)
+                old = unknowns.get(key)
+                if old is None:
+                    unknowns[key] = Unknown(code, qty, s.specs.get(key, ""), price)
+                else:
+                    old.qty = exact(lambda: old.qty + qty)
+                    old.spec = old.spec or s.specs.get(key, "")
+                    if old.price != price:
+                        old.price = None
+        items = list(unknowns.values())
+        codes = [item.code for item in items]
+        want = {_key(code): line for code, line in picks.items()}
+        stray = [code for code in picks if _key(code) not in unknowns]
+        candidates = propose(items, ledger, order, order_date, prices=lambda po: _po_prices(data, po),
+                             chosen=chosen, picks={item.code: want[_key(item.code)] for item in items
+                                                   if _key(item.code) in want},
+                             only_pos=only_pos, taken=taken, same_order=lambda a, b: _key(a) == _key(b),
+                             same_po=lambda a, b: po_key(a) == po_key(b))
+        head = f"공장코드표에 없는 품목이 있습니다({', '.join(codes)})"
+
+        def hold(reason: str, ships=ships) -> None:
+            for s in ships:
+                held[id(s)] = reason
+
+        if match and stray:
+            hold(f"{head}. --pair 에 적은 공장 품목코드({', '.join(stray)})가 이 서류의 표에 없는 품목이 아닙니다. 코드를 다시 보세요. "
+                 "만들지 않았습니다")
+            continue
+        if not match:
+            result.proposals.append(Proposal(numbers, order, order_date, codes, candidates))
+            if chosen and not candidates:
+                hold(f"{head}. 고른 PO {chosen} 에는 이 공장 서류의 품목이 들어맞지 않습니다(남은 수량보다 많거나, 공장 주문일이 발주일보다 "
+                     "앞이거나, 이 공장 주문이 다른 PO 에 적혀 있거나, 짝이 없는 남은 줄이 모자랍니다)")
+            elif candidates:
+                hold(f"{head}. 단서(품목 수 · 수량 · 날짜)가 맞는 PO: {', '.join(c.po_no for c in candidates)}. "
+                     "사용자에게 확인받은 뒤 같은 서류로 --po <PO번호> --match 를 붙여 다시 하세요")
+            else:
+                hold(f"{head}. 단서(품목 수 · 수량 · 날짜)가 맞는 PO 를 찾지 못했습니다. 어느 PO 인지 알면 같은 서류로 "
+                     "--po <PO번호> --match 를 붙여 다시 하고, 아니면 cidn 명령으로 손으로 만드세요")
+            continue
+        if not chosen:
+            hold(f"{head}. --match 는 사용자가 확인한 PO 를 --po <PO번호> 로 함께 적어야 합니다")
+            continue
+        if not candidates:
+            hold(f"{head}. 고른 PO {chosen} 에는 이 공장 서류의 품목이 들어맞지 않습니다(남은 수량보다 많거나, 공장 주문일이 발주일보다 "
+                 "앞이거나, 이 공장 주문이 다른 PO 에 적혀 있거나, 짝이 없는 남은 줄이 모자랍니다). 만들지 않았습니다")
+            continue
+        candidate = candidates[0]
+        if candidate.problem:
+            result.proposals.append(Proposal(numbers, order, order_date, codes, [candidate]))
+            hold(f"{head}. {candidate.problem} (같은 서류로 --po \"{candidate.po_no}\" --match --pair 공장품목코드=줄번호 …)")
+            continue
+        clash = []
+        for pair in candidate.pairs:
+            old = table.get(item_code(pair.part))
+            if old is not None and _key(old.factory) != _key(pair.code):
+                clash.append(f"{pair.part} 는 공장코드표에 {old.factory} 로 적혀 있는데 이 서류에서는 {pair.code} 와 짝입니다")
+            elif old is None and len([p for p in candidate.pairs if item_code(p.part) == item_code(pair.part)]) > 1:
+                clash.append(f"PO {candidate.po_no} 에 품목 {pair.part} 가 두 줄 있어 공장 코드 둘과 짝지을 수 없습니다")
+        if clash:
+            hold(f"{head}. " + "; ".join(clash) + ". 표의 값을 덮어쓰지 않고 만들지 않았습니다. 공장코드표를 확인하세요")
+            continue
+        for pair in candidate.pairs:
+            table[item_code(pair.part)] = FactoryCode(pair.part, pair.code, pair.spec)
+        learned.setdefault(candidate.po_no, []).extend((pair, numbers) for pair in candidate.learn)
+    return table, learned, held
+
+
+LEARN_HOW = {"수량": "수량", "수량(남은 수량과 같음)": "수량 · 사용자 확인", "단가 순서": "단가 순서 · 사용자 확인",
+             "사용자가 고름": "사용자가 고름"}
+
+
+def _learn(data: Path, now: datetime, po_no: str, news: list) -> tuple[list[str], dict]:
+    """확인받은 짝을 공장코드표에 넣는다(넣기 전 백업 · 있는 값은 바꾸지 않음). 돌려주는 것: (알림 줄들 · 넣은 품목 열쇠 → 짝).
+
+    짝지은 까닭 · 공장 번호가 같은 것끼리 한 번에 넣는다. 한 묶음이 실패해도 앞서 넣은 것은 그대로 돌려준다(PO누적 · 키인 파일에 채운다).
+    """
+    from workroom.factory_codes import add_codes
+    notes: list[str] = []
+    done: dict[str, object] = {}
+    groups: dict[tuple[str, str], list] = {}
+    for pair, numbers in news:
+        groups.setdefault((LEARN_HOW.get(pair.how, pair.how), numbers), []).append(pair)
+    for (how, numbers), pairs in groups.items():
+        shown = ", ".join(f"{pair.part} → {pair.code}" for pair in pairs)
+        try:
+            report = add_codes(data / FACTORY_FILE, [(pair.part, pair.code, pair.spec) for pair in pairs],
+                               f"공장 서류 {numbers}", now, data / "백업",
+                               note=f"공장 서류로 맞춤(PO {po_no} · {how}) {now:%Y-%m-%d}")
+        except Exception as e:
+            notes.append(f"고객 CI · DN 은 만들었지만 공장코드표에 이 짝을 넣지 못했습니다({e}): {shown}. "
+                         "표를 닫은 뒤 이 짝을 공장코드로 넣으세요(factory-add)")
+            continue
+        for pair in pairs:
+            if pair.part in report.added or pair.part in report.filled or pair.part in report.same:
+                done[part_key(pair.part)] = pair
+        if report.added:
+            notes.append(f"공장코드표에 {len(report.added)}개를 넣었습니다({how}): "
+                         + ", ".join(f"{pair.part} → {pair.code}" for pair in pairs if pair.part in report.added))
+        if report.different:
+            notes.append("공장코드표에 다른 값이 있어 넣지 않았습니다: " + "; ".join(report.different))
+    return notes, done
+
+
+@dataclass
 class MadePo:
     po_no: str
     xlsx: str
@@ -557,6 +765,7 @@ class FactoryResult:
     skipped: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     used: list[str] = field(default_factory=list)                  # 「만듦」으로 기록한 서류의 지문
+    proposals: list["Proposal"] = field(default_factory=list)     # 공장코드표에 없는 품목 — 단서로 찾은 PO 후보(확인받아야 만든다)
 
     @property
     def state(self) -> str:
@@ -699,14 +908,17 @@ def _made_before(data: Path, journal: list[dict], plan: CustomerShipment, prints
     return CidnResult(xlsx, pdf, None, round_no, [note])
 
 
-def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chosen: str = "") -> FactoryResult:
+def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chosen: str = "", match: bool = False,
+                  picks: "dict[str, int] | None" = None) -> FactoryResult:
     """이번에 들어온 공장 서류 추출 JSON 모두로 고객 CI · DN 을 만들고 PO누적을 고친다.
 
     chosen: 품목이 열린 PO 둘 이상에 있어 멈췄을 때 사용자가 고른 PO(그 품목의 후보일 때만 쓴다).
+    match: 공장코드표에 없는 품목을, 사용자가 확인한 PO(chosen)에 단서로 맞춰 만든다(설계 25절). picks 는 공장 품목코드 → PO 줄 번호.
     """
     data = data_folder(repo)
     locked = [name for name, path in ((ACCUM_FILE, ledger_path(data)), (SHIP_FILE, data / SHIP_FILE),
-                                      (FACTORY_RECORD, data / FACTORY_RECORD)) if is_locked(path)]
+                                      (FACTORY_RECORD, data / FACTORY_RECORD))
+              + (((FACTORY_FILE, data / FACTORY_FILE),) if match else ()) if is_locked(path)]
     if locked:
         raise FactoryDocError(f"엑셀에 열려 있어 아무것도 바꾸지 않았습니다: {', '.join(locked)}. 닫고 다시 하세요")
     result = FactoryResult()
@@ -857,10 +1069,19 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chose
     for group in pl_only.values():
         pl_alone(group)
     work: list[tuple[Shipment, list[FactoryDoc], list[_Hit]]] = []
+    grouped: list[tuple[Shipment, list[FactoryDoc]]] = []
     for group in docs_by_number(docs).values():
         try:
-            shipment = group_number(group)
-            work.append((shipment, group, _resolve(shipment, factory, ledger, chosen)))
+            grouped.append((group_number(group), group))
+        except FactoryDocError as e:
+            check(group, str(e))
+    table, learned, held = _match_unknown(data, grouped, factory, ledger, chosen, match, picks or {}, result)
+    for shipment, group in grouped:
+        if id(shipment) in held:
+            check(group, held[id(shipment)])
+            continue
+        try:
+            work.append((shipment, group, _resolve(shipment, table, ledger, chosen)))
         except FactoryDocError as e:
             check(group, str(e))
     while work:                                       # 합쳐 보면 남은 수량 · 10줄을 넘는 PO 는 그 PO 에 걸친 출하를 모두 뺀다
@@ -938,15 +1159,34 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chose
             rounds_by[id(shipment)].append(f"{plan.po_no}:{made.round_no}")
         days = [s.date for s in plan.shipments if s.date]
         orders = [s.factory_order for s in plan.shipments if s.factory_order]
+        learn_notes: list[str] = []
+        taught: dict = {}
+        if learned.get(plan.po_no):                    # 확인받은 짝을 공장코드표에 배워 둔다(설계 25절). 실패해도 만든 서류는 그대로
+            try:
+                learn_notes, taught = _learn(data, now, plan.po_no, learned[plan.po_no])
+            except Exception as e:
+                shown = ", ".join(f"{pair.part} → {pair.code}" for pair, _ in learned[plan.po_no])
+                learn_notes = [f"고객 CI · DN 은 만들었지만 공장코드표에 짝을 넣지 못했습니다({e}): {shown}. 이 짝을 공장코드로 넣으세요(factory-add)"]
 
-        def touch(row: LedgerRow, quantities=plan.quantities, days=days, orders=orders) -> None:
+        def touch(row: LedgerRow, quantities=plan.quantities, days=days, orders=orders, taught=taught) -> None:
             if row.part in quantities:                 # 이번 출하 품목: 마지막 출하 = 공장 DN 날짜, 공장 주문번호
                 if days:
                     row.last_ship = max(days)
                 if orders:
                     row.factory_order = orders[-1]
+            pair = taught.get(part_key(row.part))
+            if pair is not None and not str(row.factory or "").strip():
+                row.factory, row.spec = pair.code, pair.spec
 
-        entry = MadePo(plan.po_no, made.xlsx.name, made.pdf.name, made.round_no, {}, list(made.notes))
+        entry = MadePo(plan.po_no, made.xlsx.name, made.pdf.name, made.round_no, {}, list(made.notes) + learn_notes)
+        if taught:                                     # 키인 파일의 「공장코드 없음」 칸도 채운다
+            try:
+                from workroom.keyin import fill_factory
+                from workroom.process import keyin_path
+                if keyin_path(data, plan.po_no).exists():
+                    fill_factory(keyin_path(data, plan.po_no), load_factory(data / FACTORY_FILE), data / "백업", now)
+            except Exception as e:
+                entry.notes.append(f"키인 파일의 공장코드 칸은 채우지 못했습니다({e})")
         try:      # 출하 · 남은 수량 · 상태는 출하기록(정본)대로 다시 계산한다
             rows = resync_po(data, now, plan.po_no, touch=touch)
             entry.left = {row.part: row.left for row in rows if row.left > 0}

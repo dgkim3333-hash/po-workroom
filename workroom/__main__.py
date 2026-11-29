@@ -157,6 +157,8 @@ def _parser() -> argparse.ArgumentParser:
     fa = sub.add_parser("factory-apply")
     fa.add_argument("extractions", nargs="+")
     fa.add_argument("--po", default="")     # PO 가 둘 이상이라 멈춘 서류를 사용자가 고른 PO 로 다시
+    fa.add_argument("--match", action="store_true")   # 공장코드표에 없는 품목을, 사용자가 확인한 PO(--po)에 단서로 맞춰 만든다(설계 25절)
+    fa.add_argument("--pair", action="append", default=[], metavar="공장품목코드=줄번호")
     fd = sub.add_parser("factory-done")
     fd.add_argument("paths", nargs="+")
     fd.add_argument("--note", default="")
@@ -594,7 +596,15 @@ def _run(args) -> int:
         return 0
     if args.command == "factory-apply":
         from workroom.factory_docs import apply_factory
-        result = apply_factory(repo, [Path(p) for p in args.extractions], now, chosen=args.po.strip())
+        picks: dict[str, int] = {}
+        for text in args.pair:
+            code, sep, line = text.rpartition("=")
+            if not sep or not code.strip() or not line.strip().isdigit():
+                print(f"--pair 는 공장품목코드=줄번호 모양이어야 합니다: '{text}'")
+                return 1
+            picks[code.strip()] = int(line.strip())
+        result = apply_factory(repo, [Path(p) for p in args.extractions], now, chosen=args.po.strip(), match=args.match,
+                               picks=picks)
         print(f"결과: {result.state}")
         for made in result.made:
             print(f"PO번호: {made.po_no}")
@@ -612,6 +622,23 @@ def _run(args) -> int:
                 print(f"알림: {note}")
         for what, reason in result.checks:
             print(f"확인필요: {what} — {reason}")
+        for proposal in result.proposals:
+            about = " · ".join(part for part in (f"공장 주문번호 {proposal.factory_order}" if proposal.factory_order else "",
+                                                 f"공장 주문일 {proposal.order_date}" if proposal.order_date else "") if part)
+            print(f"제안: 공장 번호 {proposal.numbers}" + (f" ({about})" if about else "")
+                  + f" — 공장코드표에 없는 품목 {len(proposal.codes)}가지")
+            if not proposal.candidates:
+                print("  후보 없음: 품목 수 · 수량 · 날짜가 모두 맞는 PO 가 없습니다")
+            for number, one in enumerate(proposal.candidates, start=1):
+                print(f"  후보 {number}: PO {one.po_no} | 발주일 {str(one.po_date)[:10] if one.po_date else '모름'} | {' · '.join(one.why)}")
+                for pair in one.pairs:
+                    print(f"    짝: {pair.code} | 수량 {format(pair.qty, 'f')} | {pair.line}번 {pair.part} | 남은 수량 "
+                          f"{format(pair.left, 'f')} | {pair.how}")
+                if one.problem:
+                    print(f"    줄을 정해야 함: {one.problem}")
+                    print(f"    사용자가 줄을 정하면: 같은 추출 파일들 + --po \"{one.po_no}\" --match --pair 공장품목코드=줄번호 …")
+                else:
+                    print(f"    사용자가 확인하면: 같은 추출 파일들 + --po \"{one.po_no}\" --match")
         for name in result.skipped:
             print(f"건너뜀: {name} (이미 만든 서류)")
         for note in result.notes:

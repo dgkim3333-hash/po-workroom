@@ -203,8 +203,10 @@ def _locked(path: Path) -> bool:
 
 
 def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now: datetime,
-              backup_dir: Path) -> AddReport:
+              backup_dir: Path, note: "str | None" = None) -> AddReport:
     """공장코드표에 없는 품목만 새 줄로 넣는다. 이미 있는 값은 바꾸지 않는다(다르면 different 로 알림). 넣기 전에 백업한다.
+
+    note: 「확인」 칸에 적을 글. 없으면 「자동 입력(출처) 날짜, 확인 필요」. 사용자가 확인한 짝(공장 서류로 맞춤)은 그 글을 준다.
 
     공장 코드가 같고 표의 사양 코드 칸만 비어 있으면 그 빈 칸을 채운다(filled — 사양 코드가 비면 TP 를 맞춰 볼 수 없다).
 
@@ -263,7 +265,7 @@ def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now:
             row_no = last + offset
             for column, value in ((CUSTOMER_COLUMN, customer), (FACTORY_COLUMN, factory), (SPEC_COLUMN, spec or None),
                                   (SOURCE_COLUMN, source), (DATE_COLUMN, f"{now:%Y-%m-%d}"),
-                                  (NOTE_COLUMN, f"자동 입력({source}) {now:%Y-%m-%d}, 확인 필요")):
+                                  (NOTE_COLUMN, note if note is not None else f"자동 입력({source}) {now:%Y-%m-%d}, 확인 필요")):
                 cell = ws.cell(row_no, at[column], value)
                 if column in (CUSTOMER_COLUMN, FACTORY_COLUMN, SPEC_COLUMN):
                     cell.number_format = "@"          # 글자 칸: 앞자리 0 이 지켜진다
