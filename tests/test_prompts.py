@@ -27,7 +27,7 @@ def test_every_skill_has_a_prompt():
 def test_daily_and_setup_prompts_are_there():
     text = _text()
     for word in ("PO 정리해 줘", "새 TP 왔어", "공장 CI 왔어", "공장코드 사이트에서 찾아 줘", "사이트 시험해 줘",
-                 "크롬 확장 안 됨으로 기록해 줘", "지금 어떤 방식 써", "https://www.naver.com", "<PO번호>"):
+                 "크롬 확장 안 됨으로 기록해 줘", "지금 어떤 방식 써", "https://www.wikipedia.org", "<PO번호>"):
         assert word in text, word
 
 

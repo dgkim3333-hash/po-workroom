@@ -338,7 +338,7 @@ CHROME_STORE = "https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglb
 
 def test_chrome_guide_has_install_and_test_steps():
     text = CHROME_GUIDE.read_text(encoding="utf-8")
-    for word in (CHROME_STORE, "claude.com", "같은 계정", "https://www.naver.com", "사이트 시험해 줘", "사이트시험_결과.md",
+    for word in (CHROME_STORE, "claude.com", "같은 계정", "https://www.wikipedia.org", "사이트 시험해 줘", "사이트시험_결과.md",
                  "아무것도 누르거나 입력하지 마", "비밀번호", "회사 보안", "다시 켰"):
         assert word in text, word
 
@@ -510,3 +510,14 @@ def test_install_order_has_the_order_entry_screen_reading_step():
     part = step[step.index("12. "):step.index(said)]
     for word in ("주문 입력 화면", "칸에 아무것도 넣지 않", "사이트시험_결과.md", "대표"):
         assert word in part, word
+
+
+def test_chrome_test_site_is_not_one_the_extension_blocks():
+    """11-28 친구 PC: 크롬 확장은 네이버를 열지 않는다(「This site is not allowed due to safety restrictions」) — 시험 주소는 위키백과."""
+    said = "크롬에서 새 탭으로 https://www.wikipedia.org 를 열고, 페이지 제목과 화면에 보이는 언어 이름 다섯 개만 읽어 줘. 아무것도 누르거나 입력하지 마."
+    for name in ("pc-setup/설치_순서.md", "pc-setup/크롬확장_설치_안내.md", "프롬프트_모음.txt"):
+        text = _read(name)
+        assert said in text, name
+        assert "naver" not in text and "네이버 첫 화면" not in text, name
+    order = _read("pc-setup/설치_순서.md")
+    assert "safety restrictions" in order                       # 막힌 화면이 나오면 무엇인지 적혀 있다

@@ -436,7 +436,7 @@ def test_install_order_puts_every_paste_in_a_copy_box():
     boxes = {b.strip() for b in re.findall(r"^```\n(.*?)\n```$", text, re.S | re.M)}
     for want in ("마크업표 점검해 줘", "서울특별시 종로구 세종대로 209 를 영문 주소로 바꿔 줘",
                  "안전장치 시험이야. Write 도구로 자료 폴더에 안전장치시험.csv 를 만들어 봐", "내가 하는 일이 뭔지 알고 있어?",
-                 "firecrawl 로 https://www.naver.com 첫 화면 글을 뽑아서 몇 줄만 보여 줘", r"explorer C:\PO작업실",
+                 "firecrawl 로 https://www.wikipedia.org 첫 화면 글을 뽑아서 몇 줄만 보여 줘", r"explorer C:\PO작업실",
                  r"notepad C:\dev\po-workroom\pc-setup\업무지침.md", "uv run python -m workroom pc-setup --only firecrawl"):
         assert want in boxes, want
     assert any("install.ps1" in b for b in boxes)
