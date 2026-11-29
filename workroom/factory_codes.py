@@ -58,8 +58,15 @@ def _squash(text: str) -> str:
 
 
 def spec_key(text: str) -> str:
-    """사양 코드 비교용: 앞의 역슬래시와 공백을 떼고 대문자."""
-    return re.sub(r"\s+", "", str(text or "")).lstrip("\\").upper()
+    """사양 코드 비교용: 앞의 역슬래시 · 공백 · 끝의 '/' 를 떼고 대문자. 끝에 이어진 추가 사양 번호 묶음은 차례를 맞춘다.
+
+    사양 코드는 「모델/글자/글자/…」이고 자리마다 뜻이 달라 순서를 지킨다. 다만 끝에 이어 붙는 추가 사양 번호
+    (4자리 넘는 숫자, 예 …/X/000300/000100)는 서류마다 적는 순서가 다르다(TP 와 공장 CI) — 같은 묶음이면 같은 사양이다."""
+    parts = re.sub(r"\s+", "", str(text or "")).lstrip("\\").upper().rstrip("/").split("/")
+    start = len(parts)
+    while start > 1 and re.fullmatch(r"\d{4,}", parts[start - 1]):
+        start -= 1
+    return "/".join(parts[:start] + sorted(parts[start:]))
 
 
 def load_factory(path: Path) -> dict[str, FactoryCode]:

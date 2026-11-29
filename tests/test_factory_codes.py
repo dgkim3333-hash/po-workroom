@@ -177,3 +177,14 @@ def test_add_codes_locked_writes_nothing(tmp_path, monkeypatch):
     with pytest.raises(FactoryError, match="열려 있습니다"):
         add_codes(path, [("01234567", "A-1", "")], "캡처", ADD_NOW, tmp_path / "백업")
     assert path.read_bytes() == before and not (tmp_path / "백업").exists()
+
+
+def test_spec_key_ignores_option_number_order_and_trailing_slash():
+    """11-29 실제 서류: TP 와 공장 CI 가 끝의 추가 사양 번호를 다른 순서로 적고, CI 는 끝에 '/' 를 붙이기도 한다."""
+    assert spec_key("ACME1/A/B/X/000300/000100/000200") == spec_key("\\ACME1/A/B/X/000100/000200/000300/")
+    assert spec_key("ACME1/A/B/") == "ACME1/A/B"
+    assert spec_key("ACME1/B/A") != spec_key("ACME1/A/B")              # 자리마다 뜻이 다른 글자는 순서를 지킨다
+    assert spec_key("ACME1/3/1") != spec_key("ACME1/1/3")              # 한 자리 숫자도 자리 글자다
+    assert spec_key("ACME1/A/000200/B/000100") == "ACME1/A/000200/B/000100"   # 끝에 이어진 번호 묶음만 차례를 맞춘다
+    assert spec_key("000200/000100") == "000200/000100"                # 맨 앞은 모델 이름
+    assert spec_key("") == "" and spec_key(None) == ""
