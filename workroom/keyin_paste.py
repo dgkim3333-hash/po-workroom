@@ -1,0 +1,94 @@
+"""keyin-paste: 키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 한 줄씩 적어 낸다.
+
+회사 주문 화면에 사용자가 손으로 붙여 넣을 값이다. Claude 는 이 출력의 값을 글자 그대로 복사 상자에 옮긴다(스킬 keyin-paste).
+키인 파일은 읽기만 한다(고치지 않고, 잠금 · 사본도 만들지 않는다).
+"""
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+
+from workroom.excel_out import FEE_DESC
+from workroom.keyin import (DESC, FACTORY, FIRST_ROW, KEYIN_SHEET, MISSING, PART, QTY, SPEC, TOTAL_LABEL, KeyinError,
+                            _columns, _load)
+
+NONE = "없음"
+HOW_TO_FIND = "「공장코드 사이트에서 찾아 줘」 · 「공장코드 캡처로 찾을게」"
+
+
+@dataclass
+class PasteLine:
+    no: str
+    part: str
+    factory: str   # 공장코드 없음이면 빈 글자
+    spec: str
+    desc: str
+    qty: str
+
+
+@dataclass
+class PasteFile:
+    name: str
+    po_no: str
+    customer: str
+    lines: list[PasteLine]
+
+
+def _text(value) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _qty(value) -> str:
+    try:
+        return format(Decimal(str(value)).normalize(), "f")
+    except Exception:
+        return _text(value)
+
+
+def read_paste(path: Path) -> PasteFile:
+    """키인 파일에서 PO번호 · 고객 · 품목 줄(줄 번호 · 세 코드 · 품명 · 수량)을 읽는다."""
+    wb = _load(path, KeyinError, data_only=True)
+    try:
+        ws = wb[KEYIN_SHEET]
+        at = _columns(ws, path)
+        lines: list[PasteLine] = []
+        r = FIRST_ROW
+        while ws.cell(r, 1).value not in (FEE_DESC, TOTAL_LABEL, None):
+            factory = _text(ws.cell(r, at[FACTORY]).value)
+            lines.append(PasteLine(_text(ws.cell(r, 1).value), _text(ws.cell(r, at[PART]).value),
+                                   "" if factory == MISSING else factory, _text(ws.cell(r, at[SPEC]).value),
+                                   _text(ws.cell(r, at[DESC]).value), _qty(ws.cell(r, at[QTY]).value)))
+            r += 1
+        return PasteFile(Path(path).name, _text(ws["B2"].value), _text(ws["B3"].value), lines)
+    finally:
+        wb.close()
+
+
+def keyin_files(folder: Path) -> list[PasteFile]:
+    """폴더의 키인 파일을 새것부터. 읽을 수 없는 파일은 건너뛴다."""
+    paths = sorted(folder.glob("키인_*.xlsx"), key=lambda p: (-p.stat().st_mtime_ns, p.name)) if folder.is_dir() else []
+    found: list[PasteFile] = []
+    for path in paths:
+        try:
+            found.append(read_paste(path))
+        except Exception:
+            continue
+    return found
+
+
+def paste_lines(shown: PasteFile, others: list[str]) -> list[str]:
+    """사용자에게 보일 줄들. 품목마다 머리 한 줄 + 값 세 줄(값이 없으면 「없음」)."""
+    out = [f"키인 파일: {shown.name} | PO번호 {shown.po_no} | 고객 {shown.customer} | 품목 {len(shown.lines)}줄"]
+    missing: list[str] = []
+    for line in shown.lines:
+        out.append(f"{line.no}번 | 수량 {line.qty} | {line.desc}")
+        out.append(f"{PART}: {line.part or NONE}")
+        out.append(f"{FACTORY}: {line.factory or NONE}")
+        out.append(f"{SPEC}: {line.spec or NONE}")
+        if not line.factory:
+            missing.append(f"{line.no}번 {line.part}")
+    if missing:
+        out.append(f"알림: 공장코드가 없는 품목 {len(missing)}줄({' · '.join(missing)}). 주문은 공장 품목코드로 넣습니다 — "
+                   f"먼저 공장코드를 찾아 넣으세요({HOW_TO_FIND}).")
+    if others:
+        out.append(f"다른 키인 파일: {', '.join(others)} (보려면 keyin-paste <PO번호>)")
+    return out

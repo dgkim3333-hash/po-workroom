@@ -29,6 +29,7 @@
   freight-code <고객명> [코드]   그 고객이 고른 운임 코드와 마크업표의 운송 코드 목록 / 코드를 주면 고객메모에 기억
   customers-import <CIDN파일> [--short "영문 상호=약칭" ...] [--write]   CIDN 숨은 시트(Sheet1)로 고객표 만들기·더하기(--write 없으면 미리보기)
   customer-address <고객명>  그 고객의 영문 주소가 이미 있는지(주소 있음 … / 비슷한 이름 …(일부만 맞음 · 확인) / 주소 없음)
+  keyin-paste [PO번호]       키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 적어 냄(읽기만 · 복사 상자용. PO번호가 없으면 가장 새 파일)
   keyin-customer [--write]   이미 만든 키인 파일의 「고객」 칸을 같은 PO 의 T&C 묶음 고객 이름과 견줌(--write 면 다른 것만 백업 후 고침)
   customers-list          고객표의 약칭 · 영문 상호 · 주소 1 목록(처음 보는 고객이 이미 있는 회사인지 볼 때)
   customer-link <약칭> <고객명>   그 고객명을 고객표의 그 약칭 줄에 잇기(백업 후)
@@ -238,6 +239,8 @@ def _parser() -> argparse.ArgumentParser:
     address = sub.add_parser("customer-address")
     address.add_argument("customer")
     sub.add_parser("customers-list")
+    kp = sub.add_parser("keyin-paste")
+    kp.add_argument("po_no", nargs="?", metavar="PO번호")
     kc = sub.add_parser("keyin-customer")
     kc.add_argument("--write", action="store_true")
     link = sub.add_parser("customer-link")
@@ -288,6 +291,26 @@ def _factory_missing(repo: Path) -> int:
     print(f"공장코드 없음 {len(found)}개")
     for shown, pos in found.values():
         print(f"{shown} | PO {', '.join(pos)}")
+    return 0
+
+
+def _keyin_paste(repo: Path, po_no: "str | None") -> int:
+    """키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 적어 낸다(읽기만 — 복사 상자용)."""
+    from workroom.config import KEYIN_OUT
+    from workroom.keyin_paste import keyin_files, paste_lines
+    files = keyin_files(data_folder(repo) / KEYIN_OUT)
+    if not files:
+        print(f"키인 파일이 없습니다({KEYIN_OUT} 폴더). 먼저 「PO 정리해 줘」로 PO 를 정리하세요.")
+        return 1
+    shown = files[0]
+    if po_no:
+        want = po_no.strip().casefold()
+        shown = next((f for f in files if f.po_no.casefold() == want), None)
+        if shown is None:
+            print(f"PO번호 {po_no.strip()} 의 키인 파일이 없습니다. 있는 PO: {', '.join(f.po_no for f in files)}")
+            return 1
+    for line in paste_lines(shown, [f.po_no for f in files if f is not shown]):
+        print(line)
     return 0
 
 
@@ -1016,6 +1039,8 @@ def _run(args) -> int:
         for line in sm.report(data):
             print(line)
         return 0
+    if args.command == "keyin-paste":
+        return _keyin_paste(repo, args.po_no)
     if args.command == "keyin-customer":
         from workroom.keyin_sync import sync_customers
         rows = sync_customers(data_folder(repo), now, write=args.write)
