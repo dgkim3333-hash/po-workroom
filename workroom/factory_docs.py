@@ -706,7 +706,7 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
                      "사용자에게 확인받은 뒤 같은 서류로 --po <PO번호> --match 를 붙여 다시 하세요")
             else:
                 hold(f"{head}. 단서(품목 수 · 수량 · 날짜)가 맞는 PO 를 찾지 못했습니다. 어느 PO 인지 알면 같은 서류로 "
-                     "--po <PO번호> --match 를 붙여 다시 하고, 아니면 cidn 명령으로 손으로 만드세요")
+                     "--po <PO번호> 만 붙여 다시 해 짝을 먼저 보고(만들지 않습니다), 아니면 cidn 명령으로 손으로 만드세요")
             continue
         if not chosen:
             hold(f"{head}. --match 는 사용자가 확인한 PO 를 --po <PO번호> 로 함께 적어야 합니다")

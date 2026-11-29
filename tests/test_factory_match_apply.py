@@ -91,6 +91,7 @@ def test_next_shipment_of_learned_items_needs_no_confirmation(po, capsys, monkey
     js = ci(data, first)
     code, out = run(capsys, "--repo", str(repo), "factory-apply", js, "--po", "PO-1001", "--match")
     assert out.splitlines()[0] == "결과: 확인필요" and "줄을 정해야 함" in out and calls == []     # 4개가 1번인지 2번인지 가릴 수 없다
+    assert "들어갈 수 있는 줄: 1번 VTS-CDU-300(남은 수량 10) · 2번 VTS-MFD-12(남은 수량 4)" in out   # 사용자에게 보여 줄 줄(스킬이 따로 찾지 않게)
     code, out = run(capsys, "--repo", str(repo), "factory-apply", js, "--po", "PO-1001", "--match",
                     "--pair", f"{A}=1", "--pair", f"{B}=2")
     assert out.splitlines()[0] == "결과: 만듦", out
@@ -150,6 +151,7 @@ def test_match_refuses_a_po_that_does_not_fit(po, capsys, monkeypatch):
     js = ci(data, [(A, "11", ""), (B, "4", ""), (C, "6", ""), (D, "1", "")])      # 11개는 어느 줄에도 안 들어간다
     code, out = run(capsys, "--repo", str(repo), "factory-apply", js)
     assert "후보 없음" in out and calls == []
+    assert "--po <PO번호> 만 붙여" in out and "--po <PO번호> --match 를 붙여" not in out     # 짝을 먼저 보고 확인받는다(스킬 5번과 같은 말)
     code, out = run(capsys, "--repo", str(repo), "factory-apply", js, "--po", "PO-1001", "--match")
     assert out.splitlines()[0] == "결과: 확인필요" and "들어맞지 않습니다" in out and calls == []
     code, out = run(capsys, "--repo", str(repo), "factory-apply", ci(data, FOUR, name="c3.pdf", number="DN-0003"), "--match")

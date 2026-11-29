@@ -221,7 +221,9 @@ def propose(unknowns: list[Unknown], ledger: list[LedgerRow], factory_order: str
                 if not same_group:
                     names = ", ".join(item.code for item in loose)
                     problem = (f"수량만으로는 어느 줄인지 가릴 수 없는 품목이 있습니다({names}). "
-                               "품목마다 PO 의 줄 번호를 정해 주세요")
+                               "품목마다 PO 의 줄 번호를 정해 주세요. 들어갈 수 있는 줄: "
+                               + " · ".join(f"{row.line}번 {row.part}(남은 수량 {format(row.left, 'f')})"
+                                            for row in sorted(spare, key=lambda row: row.line)))
         pairs = [Pair(item.code, item.qty, item.spec, fixed[item.code][0].line, fixed[item.code][0].part,
                       fixed[item.code][0].left, fixed[item.code][1]) for item in unknowns]
         found.append(Candidate(po_no, po_date, pairs, why, problem, by_order))
