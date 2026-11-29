@@ -154,3 +154,10 @@ def test_one_pick_can_settle_the_other_line():
     one = propose([unknown("ACMEA-00000001", "4"), unknown("ACMEB-00000002", "4")], ledger, picks={"ACMEA-00000001": 2})[0]
     assert {p.code: (p.line, p.how) for p in one.pairs} == {"ACMEA-00000001": (2, HOW_PICK), "ACMEB-00000002": (1, HOW_QTY)}
     assert one.problem == ""
+
+
+def test_candidate_that_cannot_be_made_teaches_nothing():
+    """무작위 대조(11-29)에서 나온 것: 줄을 정해야 하는 후보에 수량으로 정해진 짝이 섞여 있어도 배울 짝은 없다."""
+    ledger = [row(line=1, left="12"), row(line=2, part="01230002", left="12"), row(line=3, part="01230003", left="1")]
+    one = propose([unknown("ACMEA-00000001", "4"), unknown("ACMEB-00000002", "4"), unknown("ACMEC-00000003", "1")], ledger)[0]
+    assert one.problem and HOW_QTY in {p.how for p in one.pairs} and one.learn == []

@@ -50,6 +50,9 @@ class Candidate:
 
     @property
     def learn(self) -> list[Pair]:
+        """공장코드표에 배울 짝. 이대로는 만들 수 없는 후보(problem)는 하나도 배우지 않는다."""
+        if self.problem:
+            return []
         return [pair for pair in self.pairs if pair.how in LEARNABLE]
 
 
