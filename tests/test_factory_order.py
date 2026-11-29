@@ -116,3 +116,13 @@ def test_wrong_number_written_means_no_silent_match(po, capsys, monkeypatch):
     fake_cidn(monkeypatch, calls)
     code, out = run(capsys, "--repo", str(repo), "factory-apply", ci(data, FOUR))        # 서류의 번호는 ACME-ORD-7
     assert out.splitlines()[0] == "결과: 확인필요" and "후보 없음" in out and calls == []
+
+
+def test_written_order_number_does_not_override_a_line_the_user_picked_wrongly(po, capsys, monkeypatch):
+    """번호가 맞아도, 사용자가 들어갈 수 없는 줄을 정했으면 묻지 않고 만들지 않는다."""
+    repo, data = po
+    run(capsys, "--repo", str(repo), "factory-order", "PO-1001", "ACME-ORD-7")
+    calls = []
+    fake_cidn(monkeypatch, calls)
+    code, out = run(capsys, "--repo", str(repo), "factory-apply", ci(data, FOUR), "--pair", f"{A}=9")
+    assert out.splitlines()[0] == "결과: 확인필요" and calls == [] and "들어갈 수 없습니다" in out
