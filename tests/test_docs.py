@@ -160,8 +160,14 @@ def test_factory_rules_example_matches_schema():
 def test_factory_cidn_skill_rules():
     _, body = frontmatter(SKILLS / "factory-cidn" / "SKILL.md")
     for word in ("factory-pending", "factory-apply", "읽을파일", "추출파일", "계산하지", "반올림", "factory-rules.md",
-                 "공장 CI 왔어", "공장 서류 왔어", "가격", "한꺼번에"):
-        assert word in body
+                 "공장 CI 왔어", "공장 서류 왔어", "금액", "한꺼번에",
+                 # 설계 25절: 공장코드표에 없는 품목은 제안 → 확인 → --match. 확인 없이 붙이지 않고, 공장 단가는 말하지 않는다
+                 "제안이 나왔을 때", "--match", "--pair", "확인 없이 `--match` 를 붙이지 않는다", "후보가 하나여도 묻는다",
+                 "대화에서 공장 단가를 말하지 않는다", "단가 순서", "가릴 수 없음", "후보 없음", "덮어쓰지 않는다"):
+        assert word in body, word
+    rules = (SKILLS / "factory-cidn" / "references" / "factory-rules.md").read_text(encoding="utf-8")
+    for word in ("`공장주문일`", "Customer PO Date", "`사양코드`", "`단가`", "줄 금액 · 합계 금액을 옮기지 않는다"):
+        assert word in rules, word
     _, cidn_body = frontmatter(SKILLS / "cidn-make" / "SKILL.md")
     assert "factory-cidn" in cidn_body and "공장 서류를 읽을 수 없을 때" in cidn_body
 
