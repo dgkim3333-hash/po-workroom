@@ -31,6 +31,7 @@ from workroom.extraction import SHORT_KEY, Extraction, Unreadable, load_extracti
 from workroom.juso import has_hangul, two_lines
 from workroom.markup import item_code, part_key
 from workroom.numbers import EXCEL_DIGITS, exact, significant_digits
+from workroom.earlier import EarlierError, earlier
 from workroom.po_ledger import ACCUM_FILE, ledger_path, resync_po
 from workroom.records import append_record_csv, broken_record, read_record_csv, rewrite_record_csv, safe_name, success_by_po
 
@@ -154,7 +155,7 @@ def build_plan(ex: Extraction, shipped: dict[str, Decimal], quantities: dict[str
                                 f"(PO 수량 {_show(line.qty)}, 이미 출하 {_show(shipped.get(key, Decimal(0)))})")
         lines.append(CidnLine(len(lines) + 1, line.part, line.desc, qty, line.price, exact(lambda: qty * line.price)))
     if not lines:
-        raise CidnError(f"PO {ex.po_no} 는 이미 모두 출하했습니다(출하기록 기준)")
+        raise CidnError(f"PO {ex.po_no} 는 이미 모두 출하했습니다(출하기록과 보관 서류로 넣은 예전 출하 기준)")
     if len(lines) > MAX_LINES:
         raise CidnError(f"품목이 {len(lines)}줄인데 CI · DN 양식은 {MAX_LINES}줄까지입니다. 나눠서 만들거나 대표에게 알려 주세요")
     subtotal = exact(lambda: sum((l.amount for l in lines), Decimal(0)))
@@ -720,6 +721,14 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
     if bad:
         raise CidnError(ship_mismatch_text(bad))
     shipped, rounds = shipped_so_far(data, po_no)
+    before = earlier(data, po_no)          # 보관 서류 읽기가 넣은 PO: 출하기록에 없는 예전 출하분도 이미 나간 것이다(설계 26.3)
+    try:
+        before.check(po_no, [line.part for line in ex.lines])
+    except EarlierError as e:
+        raise CidnError(str(e)) from None
+    for key, part in {part_key(line.part): line.part for line in ex.lines}.items():
+        if before.qty(part) > 0:
+            shipped[key] = exact(lambda: shipped.get(key, Decimal(0)) + before.qty(part))
     if sync_ledger and not rounds:
         _need_ledger_rows(data, ex.po_no)
     if sync_ledger and rounds:                          # 같은 말을 다시 했는데 앞 실행이 중간에 꺼졌으면 새로 만들지 않고 마무리

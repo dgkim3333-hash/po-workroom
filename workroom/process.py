@@ -27,7 +27,9 @@ from workroom.records import (
     fingerprint, latest_by_fingerprint, po_key, safe_name, success_by_po, success_like_po,
 )
 from workroom.keyin import KEYIN_NAME, write_keyin
-from workroom.po_ledger import ACCUM_FILE, LedgerError as AccumError, ledger_path, read_ledger, rows_for_po, update_ledger
+from workroom.earlier import EarlierError, earlier
+from workroom.po_ledger import (ACCUM_FILE, LedgerError as AccumError, carry_earlier, ledger_path, read_ledger, rows_for_po,
+                                update_ledger)
 from workroom.tc_block import write_tc_block
 from workroom.tp import TP_RECORD, USED, record as record_tp, reset_used_tps, use_waiting_tp
 
@@ -374,6 +376,11 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
                        ex.source, ex.fingerprint, ex.customer)
     if has_shipments(data, ex.po_no):   # 성공 기록 없이 출하 기록만 있는 PO 는 PO누적 줄을 바꾸지 않는다
         return _finish(data, now, Outcome(CHECK, ex.po_no, [SHIPPED_REFUSAL]), ex.source, ex.fingerprint, ex.customer)
+    before = earlier(data, ex.po_no)    # 보관 서류 읽기가 넣은 PO 면 예전 출하분을 새 줄에 이어 적는다(설계 26.3)
+    try:
+        before.check(ex.po_no, [d.line.part for d in result.deducted])
+    except EarlierError as e:
+        return _finish(data, now, Outcome(CHECK, ex.po_no, [str(e)]), ex.source, ex.fingerprint, ex.customer)
     if extras:
         locked = [p.name for p in (ledger_po, ledger_markup) if is_locked(p)]
         if locked:
@@ -443,11 +450,19 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
 
         def add(old):   # 성공 기록 없는 같은 PO번호 줄(멈춘 정리가 남긴 것)은 새 줄로 바꾼다 — 같은 품목이 두 벌이 되지 않게
             nonlocal stale
-            kept = [r for r in old if r.po_no != ex.po_no]
-            stale = len(old) - len(kept)
+            mine = [r for r in old if r.po_no == ex.po_no or (before.known and po_key(r.po_no) == po_key(ex.po_no))]
+            kept = [r for r in old if not any(r is m for m in mine)]
+            if before.known:
+                moved[:] = carry_earlier(new_rows, mine, before)
+            else:
+                stale = len(mine)
             return kept + new_rows
+        moved: list[str] = []
         update_ledger(data, now, add)   # PO누적은 맨 마지막 쓰기: 앞에서 실패하면 쓰지 않는다
         notes.append(f"{ACCUM_FILE} 에 이 PO 의 품목 {len(new_rows)}줄을 더했습니다")
+        if before.known:
+            notes.append(f"보관 서류로 {ACCUM_FILE} 에 넣었던 PO 입니다. 그 줄을 이 PO 의 줄로 바꾸고 공장 주문번호 · 공장 코드를 지켰습니다"
+                         + (f". 예전 출하({', '.join(moved)})를 이어 적었습니다 — 이미 나간 수량은 CI · DN 에 다시 넣지 않습니다" if moved else ""))
         if stale:
             notes.append(f"{ACCUM_FILE} 에 남아 있던 이 PO 의 옛 줄 {stale}줄은 빼고 넣었습니다(백업: 백업 폴더)")
     except Exception as e:  # 어떤 실패든 반쯤 쓴 것을 되돌린다

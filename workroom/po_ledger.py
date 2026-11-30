@@ -203,17 +203,25 @@ def resync_po(data: Path, now: datetime, po_no: str, refresh: "set[str] | frozen
               touch: "Callable[[LedgerRow], None] | None" = None, ship_rows: "list[dict] | None" = None) -> list[LedgerRow]:
     """그 PO 의 출하 수량 · 남은 수량 · 상태를 출하기록(정본)대로 다시 계산한다. 몇 번 해도 같다.
 
+    보관 서류 읽기가 넣은 PO 는 그 프로그램이 남긴 예전 출하분(출하기록에 없는 출하, 설계 26.3)을 더한다.
+
     마지막 출하: 출하 0 이면 비우고, 비어 있거나 refresh(파트넘버 열쇠)에 든 품목이면 출하기록의 마지막 날짜로.
     touch 는 다시 계산한 뒤 그 PO 의 줄마다 부른다(공장 DN 날짜 · 공장 주문번호를 넣을 때).
     PO누적이 없거나 그 PO 의 줄이 없으면 아무것도 쓰지 않고 빈 목록. 엑셀에 열려 있으면 LedgerError.
     ship_rows: 출하기록 대신 쓸 줄들(cidn-cancel 이 출하기록을 고치기 전에 뺀 회차 없이 맞출 때).
     """
     from workroom.cidn import _ship_rows, ship_mismatch, ship_mismatch_text   # cidn 이 이 모듈을 부르므로 여기서 읽는다
+    from workroom.earlier import EarlierError, earlier
     from workroom.markup import part_key
     path = ledger_path(data)
     have = [row for row in _read(path) if row.po_no == po_no] if path.exists() else []
     if not have:
         return []
+    before = earlier(data, po_no)
+    try:
+        before.check(po_no, [row.part for row in have])
+    except EarlierError as e:
+        raise LedgerError(str(e)) from None
     records = _ship_rows(data) if ship_rows is None else ship_rows
     bad = ship_mismatch(records, po_no, {part_key(row.part) for row in have})
     if bad:
@@ -236,20 +244,50 @@ def resync_po(data: Path, now: datetime, po_no: str, refresh: "set[str] | frozen
             if row.po_no != po_no:
                 continue
             key = part_key(row.part)
-            done = shipped.get(key, Decimal(0))
+            done = exact(lambda: shipped.get(key, Decimal(0)) + before.qty(row.part))
             row.shipped = done
             row.left = exact(lambda: row.ordered - done)
             row.status = DONE if row.left <= 0 else OPEN
             if done == 0:
                 row.last_ship = ""
             elif not row.last_ship or key in refresh:
-                row.last_ship = last.get(key, row.last_ship)
+                row.last_ship = last.get(key) or before.last_of(row.part)   # 출하기록에 없으면 예전 출하의 날짜(모르면 비움)
             if touch is not None:
                 touch(row)
             mine.append(row)
         return rows
     update_ledger(data, now, change)
     return list(mine)
+
+
+def carry_earlier(new_rows: list[LedgerRow], old_rows: list[LedgerRow], before) -> list[str]:
+    """PO 를 정리해 새로 만든 줄(new_rows)에, 보관 서류 읽기가 넣었던 그 PO 의 예전 출하분을 옮겨 적는다(설계 26.3).
+
+    old_rows: PO누적에 있던 그 PO 의 줄(보관 서류 읽기가 넣은 것). 없으면 기록(before)에 남은 값만 쓴다.
+    출하 · 남은 수량 · 상태는 기록대로, 공장 코드 · 마지막 출하 · 공장 주문번호는 있던 줄 것을 지킨다(서류로 확인된 값).
+    돌려주는 것: 옮겨 적은 「품목 수량」 글들.
+    """
+    from workroom.markup import item_code
+    old = {item_code(row.part): row for row in old_rows}
+    order = next((row.factory_order.strip() for row in old_rows if row.factory_order.strip()), "") or before.order
+    moved = []
+    for row in new_rows:
+        done = before.qty(row.part)
+        row.shipped = done
+        row.left = exact(lambda: row.ordered - done)
+        row.status = DONE if row.left <= 0 else OPEN
+        was = old.get(item_code(row.part))
+        if was is not None and was.factory.strip():
+            same = "".join(was.factory.split()).casefold() == "".join(row.factory.split()).casefold()
+            row.factory, row.spec = was.factory, (was.spec or (row.spec if same else ""))
+        elif not row.factory.strip() and before.factory_of(row.part):
+            row.factory = before.factory_of(row.part)
+        row.last_ship = ((was.last_ship if was is not None else "") or before.last_of(row.part)) if done > 0 else ""
+        if not row.factory_order.strip():
+            row.factory_order = order
+        if done > 0:
+            moved.append(f"{row.part} {format(done.normalize(), 'f') if done == done.to_integral() else format(done, 'f')}")
+    return moved
 
 
 def rows_for_po(result: Result, factory: dict[str, FactoryCode], keyin_name: str, customer: str = "") -> list[LedgerRow]:
