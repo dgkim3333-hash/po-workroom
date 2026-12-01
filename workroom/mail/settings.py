@@ -266,3 +266,13 @@ def ensure_mail_folders(data: Path) -> None:
     path = _settings_path(data)
     if not path.exists():
         path.write_text(render_settings(MailSettings()), encoding="utf-8")
+
+
+def ensure_inbox(data: Path, settings: bool = True) -> None:
+    """메일입력 폴더와 기본 설정 파일만 만든다(읽고 설명만 하는 방식 — 메일함 · 이슈 · 오늘의업무 폴더는 만들지 않는다, 2026-12-02).
+    자료 폴더가 없거나 작업실 자료 폴더로 보이지 않으면 아무것도 만들지 않고 DataFolderError."""
+    require_data_folder(data)
+    (mail_root(data) / INBOX).mkdir(parents=True, exist_ok=True)
+    path = _settings_path(data)
+    if settings and not path.exists():      # 읽기만 하는 명령은 설정 파일도 만들지 않는다(settings=False)
+        path.write_text(render_settings(MailSettings()), encoding="utf-8")

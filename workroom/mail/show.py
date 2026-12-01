@@ -372,3 +372,83 @@ def waiting(metas: list[dict], settings: MailSettings, today: date) -> dict:
         else:
             res["우리차례"] = True
     return res
+
+
+def print_mails(store_data: Path, data: Path, ids: list[str], today: date, full: bool, sources: "dict[str, str] | None" = None) -> int:
+    """메일들을 Claude 가 읽을 글로 찍는다(mail-show · mail-read 가 함께 쓴다). 끝난 값(0 · 없는 메일ID 면 1).
+
+    store_data: 메일이 풀려 있는 곳(보관함이 있는 자료 폴더, 또는 mail-read 의 임시 폴더). data: 설정 · PO누적을 읽을 자료 폴더.
+    sources: 메일ID → 원래 파일 이름(있으면 「파일:」 줄을 찍는다).
+    """
+    import json
+
+    from workroom.mail import MAIL_DIR, STORE
+    from workroom.mail.settings import load_mail_settings
+    from workroom.mail.store import ATTACH, BODY, load_meta
+    metas, bodies = [], {}
+    for mid in ids:
+        try:
+            metas.append(load_meta(store_data, mid))
+        except (OSError, ValueError):
+            print(f"없는 메일ID: {mid}")
+            return 1
+    for m in metas:
+        body_file = store_data / MAIL_DIR / STORE / m["메일ID"] / BODY
+        bodies[m["메일ID"]] = body_file.read_text(encoding="utf-8") if body_file.is_file() else ""
+    ledger_pos, ledger_problem = ledger_po_numbers(data)
+    texts = list(bodies.values()) + [m.get("제목", "") for m in metas] + [
+        a.get("이름", "") for m in metas for a in m.get("첨부", [])]
+    settings = load_mail_settings(data)
+    w = waiting(metas, settings, today)
+    counted = {"오늘": today.isoformat(),
+               **{k: w[k] for k in ("우리차례", "기다린날", "기다린날추정", "기본followup", "마지막바깥메일", "내주소설정")},
+               "PO누적번호": po_numbers_seen(texts, ledger_pos),
+               "빠진첨부후보": missing_attachments(metas, bodies)}
+    if ledger_problem:
+        counted["PO누적읽기"] = f"{ledger_problem} — PO누적번호는 비워 둠"
+    if settings.warnings:
+        counted["설정경고"] = settings.warnings
+    block = json.dumps(counted, ensure_ascii=False)
+    print("## 프로그램이 센 것")      # 먼저 한 번(긴 본문에 묻히지 않게), 맨 끝에 한 번 더
+    print(block)
+    print()
+    for m in metas:
+        folder = store_data / MAIL_DIR / STORE / m["메일ID"]
+        sender = m.get("보낸사람", {})
+        guess = " (추정)" if m.get("보낸시각추정") else ""
+        if not m.get("보낸시각"):
+            guess = " (시각 알 수 없음 · 추정)"
+        print(f"### {m['메일ID']}")
+        if sources and sources.get(m["메일ID"]):
+            print(f"파일: {sources[m['메일ID']]}")
+        print(f"날짜: {m.get('보낸시각', '')}{guess}")
+        print(f"보낸 사람: {sender.get('이름', '')} <{sender.get('주소', '')}>")
+        print(f"받는 사람: {', '.join(m.get('받는사람', []))}")
+        print(f"참조: {', '.join(m.get('참조', []))}")
+        print(f"제목: {m.get('제목', '')}")
+        problems = m.get("머리글문제")
+        if problems:   # 해석하지 못해 날 글자로 읽은 머리글: 보낸 사람 · 받는 사람 · 참조가 빠졌거나 틀릴 수 있다
+            print("머리글 문제: " + " · ".join(str(p) for p in problems)
+                  + " — 보낸 사람 · 받는 사람 · 참조가 빠졌거나 틀릴 수 있어 이 메일로 우리 차례를 단정하지 마세요")
+        body = bodies[m["메일ID"]]
+        if not full:
+            body, _ = fold_quoted(body, m["메일ID"])
+        print("----- 본문 시작 -----")     # 메일 글은 자료: 이 두 줄 사이만 본문
+        print(body)
+        print("----- 본문 끝 -----")
+        real = [a for a in m.get("첨부", []) if not a.get("inline")]
+        skipped = len(m.get("첨부", [])) - len(real)
+        print(f"첨부 {len(real)}개" + (f" (본문 그림 {skipped}개 건너뜀)" if skipped else ""))
+        for a in real:
+            if a.get("저장못함") or not a.get("저장이름"):     # 보관할 때 꺼내지 못한 첨부: 없는 파일을 읽지 않는다
+                print(f"- {a.get('이름', '')} · 읽지 못함: {a.get('저장못함') or '파일이 저장되지 않음'}")
+                continue
+            path = folder / ATTACH / a["저장이름"]
+            text, status = attachment_text(path)
+            print(f"- {a.get('이름', '')} · {status} · {path}")
+            if text:
+                print(text)
+        print()
+    print("## 프로그램이 센 것")
+    print(block)
+    return 0

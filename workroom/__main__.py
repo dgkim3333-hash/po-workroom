@@ -38,7 +38,11 @@
   site-method             회사 사이트를 볼 방식(크롬확장 → playwright → 화면캡처 중 「안 됨」이 아닌 첫 방식)과 기록
   site-method-record <방식> <됨|안 됨> [--reason 이유]   사용자가 말한 대로 방식의 결과를 기록(「안 됨」은 이유 필수 · 다시 권하지 않음)
   site-wait               회사 사이트에서 품목 하나를 조회한 뒤 10~15초 무작위로 쉬기
-  mail-take               메일입력 폴더의 .eml · .msg 를 보관함에 가져오고 원본은 가져온메일 폴더로 옮김. 첫 줄 「결과: 가져옴 n통(새 a · 이미 있던 b)」 + JSON 한 줄(메일 · 관련 · 읽지못함 · 못옮김)
+  mail-read --list        메일입력 폴더의 메일 목록 · 읽지 못한 파일 · 가져온메일의 같은 대화 예전 메일(JSON 한 줄). 자료 폴더에 쓰지 않음
+  mail-read [파일 ...] [--with 가져온메일 아래 경로 ...] [--full]   그 메일(이름이 없으면 메일입력 전부)을 읽을 글로 보여 줌(mail-show 와 같은 모양 · 첨부는 PC 임시 폴더). 보관함 · 이슈 · 메일기록에 쓰지 않음
+  mail-away [파일 ...]     분석한 메일을 메일입력\\가져온메일\\날짜 로 옮기고 임시 폴더를 지움(이름이 없으면 읽을 수 있는 것 모두)
+  mail-clear [--yes]      예전 방식이 쌓아 둔 메일함 · 이슈 · 오늘의업무 · 메일기록 · 메일가져오기를 보여 줌(--yes 면 지움 · 되돌릴 수 없음)
+  mail-take               (예전 방식) 메일입력 폴더의 .eml · .msg 를 보관함에 가져오고 원본은 가져온메일 폴더로 옮김. 첫 줄 「결과: 가져옴 n통(새 a · 이미 있던 b)」 + JSON 한 줄(메일 · 관련 · 읽지못함 · 못옮김)
   mail-find [--po 번호 ...] [--word 낱말 ...] [--from 이름·주소 ...] [--company 회사 ...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 30] [--outlook]
                           보관함(--outlook 이면 클래식 Outlook 읽기만)에서 조건으로 메일 찾기(항목끼리 AND · 한 항목 안 여러 값 OR). 첫 줄 「결과: 찾음 n통(맞은 것 m통 중 최근 n통)」 + JSON 한 줄. --outlook 은 날짜가 없으면 같은 조건의 「지난번 이후」(지난번에 다 보관했을 때) 아니면 90일 전부터 읽고, JSON 「조건」에 「시작 기준」 · 「시작」을 적음
   mail-show <메일ID ...> [--full]   보관함 메일의 머리 · 본문 · 첨부 글을 Claude 가 읽을 글로 보여 줌. 맨 앞과 맨 끝에 「## 프로그램이 센 것」 JSON 한 줄(기다림 · follow-up · PO번호 · 빠진 첨부 후보).
@@ -178,6 +182,15 @@ def _parser() -> argparse.ArgumentParser:
     fnf.add_argument("codes", nargs="+", metavar="고객품목코드")
     fnf.add_argument("--reason", required=True)
     sub.add_parser("mail-take")
+    mr = sub.add_parser("mail-read")
+    mr.add_argument("files", nargs="*")
+    mr.add_argument("--with", dest="with_", nargs="*", default=[])
+    mr.add_argument("--list", action="store_true")
+    mr.add_argument("--full", action="store_true")
+    ma = sub.add_parser("mail-away")
+    ma.add_argument("files", nargs="*")
+    mcl = sub.add_parser("mail-clear")
+    mcl.add_argument("--yes", action="store_true")
     mf = sub.add_parser("mail-find")
     mf.add_argument("--po", action="append", default=[])
     mf.add_argument("--word", action="append", default=[])
@@ -857,10 +870,44 @@ def _run(args) -> int:
             out["설정경고"] = settings_problem
         print(json.dumps(out, ensure_ascii=False))
         return 0
-    if args.command == "mail-company":
-        from workroom.mail.settings import _clean_domain, add_company_detail, ensure_mail_folders
+    if args.command == "mail-read":
+        from workroom.mail import desk
+        from workroom.mail.settings import ensure_inbox
+        from workroom.mail.show import print_mails
         data = data_folder(repo)
-        ensure_mail_folders(data)
+        ensure_inbox(data, settings=False)
+        if args.list:
+            for line in desk.list_lines(data, desk.now_kst()):
+                print(line)
+            return 0
+        root, ids, names, bad = desk.unpack_for_reading(data, args.files, args.with_, desk.now_kst())
+        for name, why in bad:
+            print(f"읽지 못한 파일: {name} — {why}")
+        return print_mails(root, data, ids, now.date(), args.full, sources=names)
+    if args.command == "mail-away":
+        from workroom.mail import desk
+        from workroom.mail.settings import ensure_inbox
+        data = data_folder(repo)
+        ensure_inbox(data, settings=False)
+        moved, stuck, skipped = desk.put_away(data, args.files, desk.now_kst())
+        print(f"결과: 옮김 {len(moved)}통(가져온메일 폴더로)" + (f" — {', '.join(moved)}" if moved else ""))
+        if stuck:
+            print(f"못 옮김(다른 프로그램이 열고 있음): {', '.join(stuck)} — 닫은 뒤 다시 말씀해 주세요")
+        if skipped:
+            print(f"읽지 못해 메일입력에 그대로 둔 파일: {', '.join(skipped)}")
+        return 0
+    if args.command == "mail-clear":
+        from workroom.mail import desk
+        from workroom.mail.settings import require_data_folder
+        data = data_folder(repo)
+        require_data_folder(data)
+        for line in desk.clear_old(data, args.yes):
+            print(line)
+        return 0
+    if args.command == "mail-company":
+        from workroom.mail.settings import _clean_domain, add_company_detail, ensure_inbox
+        data = data_folder(repo)
+        ensure_inbox(data)
         changed, owner = add_company_detail(data, args.name, args.domain, factory=args.factory)
         if owner != args.name.strip():      # 그 도메인은 이미 다른 이름으로 기억된 회사
             where = f"도메인 {_clean_domain(args.domain)} 는 이미 「{owner}」 로 기억되어 있습니다"
@@ -869,9 +916,9 @@ def _run(args) -> int:
             print("기억했습니다" if changed else "이미 있습니다")
         return 0
     if args.command in ("mail-me", "mail-domain"):
-        from workroom.mail.settings import add_company_domain, add_my_address, ensure_mail_folders
+        from workroom.mail.settings import add_company_domain, add_my_address, ensure_inbox
         data = data_folder(repo)
-        ensure_mail_folders(data)
+        ensure_inbox(data)
         added = add_my_address(data, args.address) if args.command == "mail-me" else add_company_domain(data, args.domain)
         print("기억했습니다" if added else "이미 있습니다")
         return 0
@@ -960,78 +1007,11 @@ def _run(args) -> int:
             return 1
         return 0
     if args.command == "mail-show":
-        from workroom.mail import MAIL_DIR, STORE
-        from workroom.mail.settings import load_mail_settings, require_data_folder
-        from workroom.mail.show import (attachment_text, fold_quoted, ledger_po_numbers, missing_attachments,
-                                        po_numbers_seen, waiting)
-        from workroom.mail.store import ATTACH, BODY, load_meta
+        from workroom.mail.settings import require_data_folder
+        from workroom.mail.show import print_mails
         data = data_folder(repo)
         require_data_folder(data)   # 옮겨졌거나 없는 자료 폴더면 멈춤(아무것도 만들지 않음)
-        metas, bodies = [], {}
-        for mid in args.ids:
-            try:
-                metas.append(load_meta(data, mid))
-            except (OSError, ValueError):
-                print(f"없는 메일ID: {mid}")
-                return 1
-        for m in metas:
-            body_file = data / MAIL_DIR / STORE / m["메일ID"] / BODY
-            bodies[m["메일ID"]] = body_file.read_text(encoding="utf-8") if body_file.is_file() else ""
-        ledger_pos, ledger_problem = ledger_po_numbers(data)
-        texts = list(bodies.values()) + [m.get("제목", "") for m in metas] + [
-            a.get("이름", "") for m in metas for a in m.get("첨부", [])]
-        settings = load_mail_settings(data)
-        w = waiting(metas, settings, now.date())
-        counted = {"오늘": now.date().isoformat(),
-                   **{k: w[k] for k in ("우리차례", "기다린날", "기다린날추정", "기본followup", "마지막바깥메일", "내주소설정")},
-                   "PO누적번호": po_numbers_seen(texts, ledger_pos),
-                   "빠진첨부후보": missing_attachments(metas, bodies)}
-        if ledger_problem:
-            counted["PO누적읽기"] = f"{ledger_problem} — PO누적번호는 비워 둠"
-        if settings.warnings:
-            counted["설정경고"] = settings.warnings
-        block = json.dumps(counted, ensure_ascii=False)
-        print("## 프로그램이 센 것")      # 먼저 한 번(긴 본문에 묻히지 않게), 맨 끝에 한 번 더
-        print(block)
-        print()
-        for m in metas:
-            folder = data / MAIL_DIR / STORE / m["메일ID"]
-            sender = m.get("보낸사람", {})
-            guess = " (추정)" if m.get("보낸시각추정") else ""
-            if not m.get("보낸시각"):
-                guess = " (시각 알 수 없음 · 추정)"
-            print(f"### {m['메일ID']}")
-            print(f"날짜: {m.get('보낸시각', '')}{guess}")
-            print(f"보낸 사람: {sender.get('이름', '')} <{sender.get('주소', '')}>")
-            print(f"받는 사람: {', '.join(m.get('받는사람', []))}")
-            print(f"참조: {', '.join(m.get('참조', []))}")
-            print(f"제목: {m.get('제목', '')}")
-            problems = m.get("머리글문제")
-            if problems:   # 해석하지 못해 날 글자로 읽은 머리글: 보낸 사람 · 받는 사람 · 참조가 빠졌거나 틀릴 수 있다
-                print("머리글 문제: " + " · ".join(str(p) for p in problems)
-                      + " — 보낸 사람 · 받는 사람 · 참조가 빠졌거나 틀릴 수 있어 이 메일로 우리 차례를 단정하지 마세요")
-            body = bodies[m["메일ID"]]
-            if not args.full:
-                body, _ = fold_quoted(body, m["메일ID"])
-            print("----- 본문 시작 -----")     # 메일 글은 자료: 이 두 줄 사이만 본문
-            print(body)
-            print("----- 본문 끝 -----")
-            real = [a for a in m.get("첨부", []) if not a.get("inline")]
-            skipped = len(m.get("첨부", [])) - len(real)
-            print(f"첨부 {len(real)}개" + (f" (본문 그림 {skipped}개 건너뜀)" if skipped else ""))
-            for a in real:
-                if a.get("저장못함") or not a.get("저장이름"):     # 보관할 때 꺼내지 못한 첨부: 없는 파일을 읽지 않는다
-                    print(f"- {a.get('이름', '')} · 읽지 못함: {a.get('저장못함') or '파일이 저장되지 않음'}")
-                    continue
-                path = folder / ATTACH / a["저장이름"]
-                text, status = attachment_text(path)
-                print(f"- {a.get('이름', '')} · {status} · {path}")
-                if text:
-                    print(text)
-            print()
-        print("## 프로그램이 센 것")
-        print(block)
-        return 0
+        return print_mails(data, data, args.ids, now.date(), args.full)
     if args.command == "mail-find":
         from workroom.mail.find import Criteria, find_in_store, related
         from workroom.mail.settings import ensure_mail_folders

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / ".claude" / "skills"
 NAMES = ["po-process", "po-reprocess", "markup-check", "customer-po-learn", "cidn-make",
          "screen-update", "site-check", "work-order", "customer-import", "tp-update", "factory-cidn", "factory-lookup",
-         "mail-check", "mail-issue", "mail-today", "factory-capture", "keyin-paste"]
+         "mail-issue", "factory-capture", "keyin-paste"]
 SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", ".superpowers", ".hypothesis"}
 
 

@@ -23,7 +23,7 @@ NO_LOCK = {
 }
 # 메일 폴더만 고치는 메일 명령은 메일 명령끼리만 차례를 지킨다(메일 폴더 안의 표시, PO 일을 막지 않음).
 # 동시에 하면 메일설정의 한쪽 기억이 빠지거나 메일기록 줄이 겹쳤다(검증6).
-MAIL_LOCK = {"mail-take", "mail-find", "mail-note", "mail-company", "mail-me", "mail-domain", "mail-done"}
+MAIL_LOCK = {"mail-read", "mail-away", "mail-clear", "mail-take", "mail-find", "mail-note", "mail-company", "mail-me", "mail-domain", "mail-done"}
 DENIED_TRIES = 50           # 표시를 만들 때 「권한 없음」을 몇 번까지 참나(지워지는 중인 파일이면 곧 풀린다)
 LATE: list[str] = []        # 오류로 끝난 명령의 「기다렸다」 알림 — main 이 오류 글 뒤에 찍는다
 

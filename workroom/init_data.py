@@ -5,7 +5,7 @@ from pathlib import Path
 from workroom.config import DEFAULT_SETTINGS_YAML, LOCATION_FILE, SETTINGS_FILE, SUBFOLDERS, check_data_folder
 from workroom.customers import CUSTOMER_FILE, write_example_customers
 from workroom.factory_codes import FACTORY_FILE, write_example_factory
-from workroom.mail.settings import ensure_mail_folders
+from workroom.mail.settings import ensure_inbox
 from workroom.markup import MARKUP_FILE, write_example_markup
 
 LOCAL_SETTINGS = Path(".claude") / "settings.local.json"
@@ -50,7 +50,7 @@ def init_workroom(repo: Path, data: Path) -> str:
     if not (data / FACTORY_FILE).exists():
         write_example_factory(data / FACTORY_FILE)
         notes.append(f"{FACTORY_FILE} 를 가짜 예시로 만들었습니다. 고객 품목코드 · 공장 품목코드를 직접 채우세요: {data / FACTORY_FILE}")
-    ensure_mail_folders(data)
+    ensure_inbox(data)
     (repo / LOCATION_FILE).write_text(str(data) + "\n", encoding="utf-8")
     _allow_folder(repo, data)
     return "\n".join([f"작업실 준비: {data}"] + notes)
