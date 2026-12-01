@@ -4,7 +4,7 @@
 """
 from pathlib import Path
 
-from workroom.config import ACCUM_DIR, CIDN_OUT, KEYIN_OUT, SETTINGS_FILE, TC_OUT
+from workroom.config import ACCUM_DIR, CIDN_LEGACY, CIDN_OUT, KEYIN_OUT, SETTINGS_FILE, TC_OUT
 from workroom.excel_out import ReadOnlyFileError, is_locked
 
 OPEN_PREFIX = "열린 파일:"
@@ -15,7 +15,7 @@ WATCH = {
            "TP기록.csv", f"{TC_OUT}/누적장부_PO값.xlsx", f"{TC_OUT}/누적장부_마크업값.xlsx"],
     "tp": ["TP기록.csv", f"{ACCUM_DIR}/PO누적.xlsx", f"{KEYIN_OUT}/*.xlsx"],
     "factory": ["공장서류기록.csv", "출하기록.csv", "처리기록.csv", f"{ACCUM_DIR}/PO누적.xlsx", "고객표.xlsx", "CIDN양식.xlsx",
-                SETTINGS_FILE, f"{CIDN_OUT}/*.xlsx"],
+                SETTINGS_FILE, f"{CIDN_OUT}/*.xlsx", f"{CIDN_LEGACY}/*.xlsx"],
 }
 
 

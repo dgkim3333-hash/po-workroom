@@ -29,7 +29,7 @@ TABLE_SUFFIXES = {".xlsx", ".xlsm", ".xls", ".csv"}          # 자료 폴더 어
 DATA_FOLDERS = {                                               # 자료 폴더 안 폴더(이 아래 전부)
     ("po입력",): ORIGINAL, ("approved tp",): ORIGINAL, ("factory cidn",): ORIGINAL, ("t&c이력",): ORIGINAL,
     ("메일", "메일입력"): ORIGINAL, ("메일", "가져온메일"): ORIGINAL,
-    ("t&c출력",): TABLE, ("키인파일출력",): TABLE, ("cidn출력",): TABLE, ("po누적",): TABLE, ("메일", "오늘의업무"): TABLE,
+    ("t&c출력",): TABLE, ("키인파일출력",): TABLE, ("cidn출력",): TABLE, ("factory cidn출력",): TABLE, ("고객po기반 cidn출력",): TABLE, ("po누적",): TABLE, ("메일", "오늘의업무"): TABLE,
     ("확인필요",): PROGRAM, ("백업",): PROGRAM, ("추출", "읽기용"): PROGRAM, ("추출", "처리중"): PROGRAM,
     ("메일", "메일함"): PROGRAM, ("메일", "이슈"): PROGRAM,
 }

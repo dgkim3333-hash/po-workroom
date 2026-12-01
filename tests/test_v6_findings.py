@@ -117,11 +117,11 @@ def test_cidn_stops_when_the_shipment_record_lost_a_parts_leading_zero(tmp_path,
     from workroom.po_ledger import read_ledger
     repo, data, main, resave = _zero_world(tmp_path, capsys, monkeypatch)
     resave(lambda r: dict(r, 파트넘버=bad))
-    before = sorted(p.name for p in (data / "CIDN출력").iterdir())
+    before = sorted(p.name for p in (data / "Factory CIDN출력").iterdir())
     assert main(["--repo", str(repo), "cidn", "0045001"]) == 1
     out = capsys.readouterr().out
     assert "출하기록.csv" in out and bad in out and "0" in out, out
-    assert sorted(p.name for p in (data / "CIDN출력").iterdir()) == before
+    assert sorted(p.name for p in (data / "Factory CIDN출력").iterdir()) == before
     assert {r.part: r.shipped for r in read_ledger(data)}["001234"] == 3
 
 

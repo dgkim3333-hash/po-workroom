@@ -18,7 +18,7 @@ from workroom.cidn import (
     load_po_extraction, make_cidn,
     round_file_state, shipped_so_far, sync_hint, unreadable_round_text,
 )
-from workroom.config import CIDN_OUT, FACTORY_IN, data_folder
+from workroom.config import CIDN_OUT, FACTORY_IN, data_folder, made_path
 from workroom.customer_pl import PL_NAME, PlError, make_pl
 from workroom.excel_out import is_locked
 from workroom.extraction import STATE_READ, STATE_UNREADABLE, STYLES, ExtractionError, _check_ambiguous
@@ -957,12 +957,12 @@ def _made_before(data: Path, journal: list[dict], plan: CustomerShipment, prints
         if state == HALF:
             raise CidnError(half_round_text(plan.po_no, round_no, tail=tail))
         if state == UNKNOWN:     # PO누적은 보지 않는 판단이라 ledger-sync 로는 풀리지 않는다 — 취소 뒤 다시 넣기만 안내(J-I1)
-            raise CidnError(unreadable_round_text(plan.po_no, round_no, data / CIDN_OUT / (rows[0].get("파일", "") or "?")))
+            raise CidnError(unreadable_round_text(plan.po_no, round_no, made_path(data, rows[0].get("파일", "") or "?")))
     if not set(core) <= tags or done != want:
         raise CidnError(f"이 공장 서류로 앞서 만들다 멈춘 {where} 가 이번 서류와 맞지 않습니다(서류나 수량이 다름). "
                         "다시 만들지 않았습니다. 대표에게 알려 주세요")
     name = rows[0].get("파일", "")
-    xlsx = data / CIDN_OUT / name
+    xlsx = made_path(data, name)
     pdf = xlsx.with_suffix(".pdf")
     missing = [p.name for p in (xlsx, pdf) if not name or not p.exists()]
     if missing:

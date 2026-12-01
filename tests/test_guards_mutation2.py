@@ -326,7 +326,7 @@ def test_leftover_file_that_is_open_is_not_moved(tmp_path, capsys, monkeypatch):
     from tests.test_cli import run
     from tests.test_crash_safety import _golden, rounds_of
     repo, data = _golden(tmp_path, capsys, monkeypatch)
-    left = data / "CIDN출력" / "CIDN_PO-1001_2.xlsx"
+    left = data / "Factory CIDN출력" / "CIDN_PO-1001_2.xlsx"
     left.write_bytes(b"half")
     monkeypatch.setattr("workroom.cidn.is_locked", lambda p: p.name == left.name)
     code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
@@ -353,14 +353,14 @@ def test_factory_apply_recovery_reuses_the_customer_pl_already_made(tmp_path, ca
         with pytest.raises(Crash):
             run(capsys, "--repo", str(repo), "factory-apply", str(ci), str(pl))
     capsys.readouterr()
-    made = sorted(p.name for p in (data / "CIDN출력").glob("PL_*"))
+    made = sorted(p.name for p in (data / "Factory CIDN출력").glob("PL_*"))
     assert len(made) == 2, made
     calls = []
     real = fd.make_pl
     monkeypatch.setattr(fd, "make_pl", lambda *a, **k: calls.append(a) or real(*a, **k))
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(ci), str(pl))
     assert out.splitlines()[0] == "결과: 만듦" and "이미 만든 서류" in out, out
-    assert calls == [] and sorted(p.name for p in (data / "CIDN출력").glob("PL_*")) == made
+    assert calls == [] and sorted(p.name for p in (data / "Factory CIDN출력").glob("PL_*")) == made
     assert not list((data / "백업").glob("PL_*"))
 
 
@@ -558,7 +558,7 @@ def test_factory_apply_recovery_backs_up_a_half_made_customer_pl(tmp_path, capsy
     _, ci = put_ci(data)
     _, pl = put_pl(data)
     _crash_before_factory_record(repo, capsys, ci, pl)
-    pdfs = list((data / "CIDN출력").glob("PL_*.pdf"))
+    pdfs = list((data / "Factory CIDN출력").glob("PL_*.pdf"))
     assert len(pdfs) == 1
     pdfs[0].unlink()                                               # PL 의 PDF 를 만들기 전에 꺼진 것처럼
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(ci), str(pl))

@@ -12,12 +12,22 @@ TP_IN = "Approved TP"      # 공장 approved TP PDF
 FACTORY_IN = "Factory CIDN"  # 공장 CI · DN · PL PDF
 TC_OUT = "T&C출력"          # T&C 묶음 (추가결과를 켜면 파일 1 · 2 · 누적장부도 여기)
 KEYIN_OUT = "키인파일출력"
-CIDN_OUT = "CIDN출력"      # 고객 CI · DN (엑셀 + PDF)
+CIDN_OUT = "Factory CIDN출력"      # 공식 고객 CI · DN · PL(공장 서류로 · 손으로) + Factory CIDN누적(설계 「두 폴더」 2026-12-02)
+PO_CIDN_OUT = "고객PO기반 CIDN출력"   # 고객 PO 만으로 만든, 회사 안에서 쓰는 고객 CI · DN + 고객PO기반 CIDN누적
+CIDN_LEGACY = "CIDN출력"           # 2026-12-02 전에 만든 고객 CI · DN. 새로 쓰지 않고 찾을 때만 본다
 ACCUM_DIR = "PO누적"
 OLD_IN = "입력"            # 옛 폴더. 만들지도 지우지도 않는다
 OLD_OUT = "출력"           # 옛 폴더. 새 결과는 쓰지 않고, 옛 결과를 찾을 때만 본다
-SUBFOLDERS = [PO_IN, TP_IN, FACTORY_IN, TC_OUT, KEYIN_OUT, CIDN_OUT, ACCUM_DIR, "확인필요", "추출", "고객메모", "백업",
+SUBFOLDERS = [PO_IN, TP_IN, FACTORY_IN, TC_OUT, KEYIN_OUT, CIDN_OUT, PO_CIDN_OUT, ACCUM_DIR, "확인필요", "추출", "고객메모", "백업",
               "T&C이력"]   # T&C이력: 친구가 복사해 둔 T&C 이력 파일(예전 PO 찾기, 읽기만)
+
+
+def made_path(data: Path, name: str) -> Path:
+    """이미 만든 공식 고객 CI · DN · PL 파일의 자리: Factory CIDN출력 에 있으면 그곳, 없고 예전 CIDN출력 에 있으면 그곳.
+    어디에도 없으면 Factory CIDN출력 의 자리(새로 만들 자리)."""
+    new = Path(data) / CIDN_OUT / name
+    old = Path(data) / CIDN_LEGACY / name
+    return old if (not new.exists() and old.exists()) else new
 
 
 def with_old_copy(path: Path, data: Path) -> list[Path]:

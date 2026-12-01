@@ -327,7 +327,7 @@ def plan_rows(shipment: "Shipment") -> tuple[list[PlRow], "Totals"]:
 
 def make_pl(repo: Path, customer_shipment: "CustomerShipment", factory: dict[str, FactoryCode], round_no: int,
             today: "date | None" = None) -> list[tuple[Path, Path]]:
-    """공장 PL 한 장마다 고객 PL 엑셀과 PDF 를 CIDN출력 에 만든다. 이름은 PL_<PO번호>_<번호>.
+    """공장 PL 한 장마다 고객 PL 엑셀과 PDF 를 Factory CIDN출력 에 만든다. 이름은 PL_<PO번호>_<번호>.
 
     하나라도 못 만들면 PlError(이번에 만든 파일은 모두 지움). round_no · factory 는 부르는 쪽 모양을 지키려고 받는다.
     """

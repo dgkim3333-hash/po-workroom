@@ -25,7 +25,7 @@ def work(tmp_path):
 
 
 def outputs(data):
-    return sorted(p.name for folder in ("T&C출력", "CIDN출력") for p in (data / folder).iterdir())
+    return sorted(p.name for folder in ("T&C출력", "Factory CIDN출력") for p in (data / folder).iterdir())
 
 
 def set_option(data, old, new):
@@ -81,7 +81,7 @@ def test_run_one_makes_no_cidn(work):
     make_template(data / "CIDN양식.xlsx")
     _, js = put_po(data)
     flow = run_one(repo, js, NOW)
-    assert flow.outcome.status == "성공" and not list((data / "CIDN출력").iterdir())
+    assert flow.outcome.status == "성공" and not list((data / "Factory CIDN출력").iterdir())
     assert outputs(data) == ["T&C_PO-1001.xlsx"]
     assert not (data / "확인필요" / "CIDN_PO-1001.txt").exists()
     assert pending(data, NOW.date()) == []
@@ -114,7 +114,7 @@ def _shipped(data):
         "﻿일시,PO번호,회차,파트넘버,수량,파일\r\n2026-11-15 16:00:05,PO-1001,1,VTS-CDU-300,10,CIDN_PO-1001.xlsx\r\n"
         "2026-11-15 16:00:05,PO-7,1,B-1,9,CIDN_PO-7.xlsx\r\n".encode("utf-8"))
     for name in ("CIDN_PO-1001.xlsx", "CIDN_PO-1001.pdf", "CIDN_PO-7.xlsx"):
-        (data / "CIDN출력" / name).write_bytes(b"x")
+        (data / "Factory CIDN출력" / name).write_bytes(b"x")
 
 
 def test_reprocess_refuses_a_po_that_already_shipped_and_changes_nothing(work):
@@ -130,7 +130,7 @@ def test_reprocess_refuses_a_po_that_already_shipped_and_changes_nothing(work):
     assert message == ("이 PO 는 이미 출하 서류(CI · DN)가 있습니다. 먼저 「CI DN 취소해 줘」(cidn-cancel)로 회차를 모두 취소한 뒤 "
                        "다시 처리하세요")
     assert {p: p.read_bytes() for p in before} == before
-    assert sorted(p.name for p in (data / "CIDN출력").iterdir()) == ["CIDN_PO-1001.pdf", "CIDN_PO-1001.xlsx", "CIDN_PO-7.xlsx"]
+    assert sorted(p.name for p in (data / "Factory CIDN출력").iterdir()) == ["CIDN_PO-1001.pdf", "CIDN_PO-1001.xlsx", "CIDN_PO-7.xlsx"]
     assert "T&C_PO-1001.xlsx" in [p.name for p in (data / "T&C출력").iterdir()]
     assert (data / "키인파일출력" / "키인_PO-1001.xlsx").exists() and pending(data, NOW.date()) == []
     assert not (data / "백업").exists() or not any(p.name.startswith("출하기록_") for p in (data / "백업").iterdir())

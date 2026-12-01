@@ -230,7 +230,7 @@ def test_docs_have_no_scheduled_run():
             assert word not in text, f"{path.name}: {word}"
 
 
-NEW_FOLDERS = ("PO입력", "Approved TP", "Factory CIDN", "T&C출력", "키인파일출력", "CIDN출력", "PO누적")
+NEW_FOLDERS = ("PO입력", "Approved TP", "Factory CIDN", "T&C출력", "키인파일출력", "Factory CIDN출력", "PO누적")
 OLD_TERM = "공장 item" + " code"      # 옛 이름(설계 22절의 제안 단계에서만 쓰였다). 공장코드 로 바꿨다
 
 

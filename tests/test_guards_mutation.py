@@ -202,7 +202,7 @@ def test_manual_cidn_refuses_while_ship_record_is_open(work, monkeypatch):
     monkeypatch.setattr("workroom.cidn.is_locked", lambda p: Path(p).name == SHIP_FILE)
     with pytest.raises(CidnError, match="열려"):
         make_cidn(repo, "PO-1001", {"VTS-CDU-300": D(6)}, SYNC_NOW)
-    assert not (data / SHIP_FILE).exists() and list((data / "CIDN출력").iterdir()) == []
+    assert not (data / SHIP_FILE).exists() and list((data / "Factory CIDN출력").iterdir()) == []
 
 
 # D04: 같은 공장 서류(같은 지문)가 한 번에 두 번 들어와도 한 번만 센다. 두 번 세면 같은 번호의 CI 두 장으로 보고

@@ -53,7 +53,7 @@ def ask(guard, repo, tool, path, cwd=None):
 
 @pytest.mark.parametrize("rel", [
     "마크업표.xlsx", "공장코드.xlsx", "고객표.xlsx", "CIDN양식.xlsx",
-    "PO누적/PO누적.xlsx", "T&C출력/T&C_PO-1001.xlsx", "키인파일출력/키인_PO-1001.xlsx", "CIDN출력/CI_PO-1001.xlsx",
+    "PO누적/PO누적.xlsx", "T&C출력/T&C_PO-1001.xlsx", "키인파일출력/키인_PO-1001.xlsx", "Factory CIDN출력/CI_PO-1001.xlsx",
     "처리기록.csv", "출하기록.csv", "TP기록.csv", "공장서류기록.csv", "사이트방식기록.csv", "메일/메일기록.csv",
     "작업실설정.yaml", "실행기록.txt", "안전장치기록.txt",
     "메일/메일설정.yaml", "메일/메일가져오기.json", "메일/이슈/ISSUE-1.json", "메일/메일함/m1/body.txt",

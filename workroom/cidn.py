@@ -21,7 +21,7 @@ from pathlib import Path
 import openpyxl
 
 from workroom.backup import backup_copy
-from workroom.config import CIDN_OUT, OLD_OUT, data_folder, load_settings
+from workroom.config import CIDN_LEGACY, CIDN_OUT, OLD_OUT, data_folder, load_settings, made_path
 from workroom.customers import (
     CUSTOMER_FILE, CustomerError, NoEnglishShort, ShortTaken, SimilarName, find_address, load_customers, plain_name, save_address, short_from_english,
     short_name, similar_name, similar_note,
@@ -31,6 +31,7 @@ from workroom.extraction import SHORT_KEY, Extraction, Unreadable, load_extracti
 from workroom.juso import has_hangul, two_lines
 from workroom.markup import item_code, part_key
 from workroom.numbers import EXCEL_DIGITS, exact, significant_digits
+from workroom.cidn_accum import FACTORY, AccumError, AccumRow, add_rows, check_writable, remove_rows
 from workroom.earlier import EarlierError, earlier
 from workroom.po_ledger import ACCUM_FILE, ledger_path, resync_po
 from workroom.records import append_record_csv, broken_record, read_record_csv, rewrite_record_csv, safe_name, success_by_po
@@ -613,7 +614,7 @@ def round_file_state(data: Path, rows: list[dict]) -> str:
     for r in rows:
         key = part_key(r.get("파트넘버", ""))
         recorded[key] = exact(lambda: recorded.get(key, Decimal(0)) + Decimal(r.get("수량", "0") or "0"))
-    in_file = round_lines_in_file(Path(data) / CIDN_OUT / next(iter(names)))
+    in_file = round_lines_in_file(made_path(Path(data), next(iter(names))))
     if not in_file:
         return UNKNOWN
     if in_file == recorded:
@@ -668,12 +669,12 @@ def _set_aside_orphans(data: Path, now: datetime, paths: list[Path]) -> list[str
 def _finish_round(data: Path, now: datetime, ex: Extraction, plan: CidnPlan, round_no: int, file_name: str) -> CidnResult:
     """앞 실행이 출하기록까지 쓰고 꺼진 회차를 마무리한다(PO누적만 다시 맞춤). 새 회차는 만들지 않는다."""
     stem = round_stem(file_name, ex.po_no, round_no)
-    xlsx, pdf = data / CIDN_OUT / f"{stem}.xlsx", data / CIDN_OUT / f"{stem}.pdf"
+    xlsx, pdf = made_path(data, f"{stem}.xlsx"), made_path(data, f"{stem}.pdf")
     notes = [f"앞서 같은 출하로 만들다 중간에 멈춘 {round_no}회차가 있어 새로 만들지 않고 그 회차를 마무리했습니다"
              f"({ACCUM_FILE} 출하 · 남은 수량을 출하기록대로 맞춤). 정말 한 번 더 출하했으면 다시 말해 주세요"]
     missing = [p.name for p in (xlsx, pdf) if not p.exists()]
     if missing:
-        notes.append(f"그 회차 파일 {', '.join(missing)} 이 CIDN출력 폴더에 없습니다. 「CI DN 취소해 줘」 뒤 다시 만드세요")
+        notes.append(f"그 회차 파일 {', '.join(missing)} 이 Factory CIDN출력 폴더에 없습니다. 「CI DN 취소해 줘」 뒤 다시 만드세요")
     try:
         resync_po(data, now, ex.po_no, refresh={part_key(line.part) for line in plan.lines})
     except Exception as e:
@@ -709,6 +710,10 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
     data = data_folder(repo)
     if sync_ledger and is_locked(ledger_path(data)):
         raise CidnError(f"{ACCUM_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 하세요(아무것도 만들지 않았습니다)")
+    try:                                # 누적 파일이 열려 있으면 서류도 만들지 않는다(누적과 서류가 늘 맞게 — 대표 결정 2026-12-02)
+        check_writable(data, FACTORY)
+    except AccumError as e:
+        raise CidnError(f"{e}(아무것도 만들지 않았습니다)") from None
     settings = load_settings(data)
     ex = load_po_extraction(data, po_no, extraction)
     template = data / settings.cidn.template
@@ -749,7 +754,36 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
     if moved:
         notes.append(f"앞서 중간에 멈춰 출하기록 없이 남은 파일({', '.join(moved)})을 백업 폴더로 옮기고 다시 만들었습니다")
 
-    (data / CIDN_OUT).mkdir(exist_ok=True)
+    render(template, xlsx, pdf, plan, ex, address, notes)
+    try:                                # 누적 → 출하기록 순서: 사이에 꺼져도 다시 만들면 같은 회차의 줄을 바꿔 쓴다
+        rows = accum_rows(data, ex, plan, round_no, xlsx.name, now)
+        add_rows(data, FACTORY, now, rows)
+    except AccumError as e:
+        for path in (xlsx, pdf):
+            path.unlink(missing_ok=True)
+        raise CidnError(f"{e}(만든 CI · DN 파일을 지웠습니다. 아무것도 남기지 않았습니다)") from None
+    notes.append(f"{FACTORY.file} 에 {len(rows)}줄을 더했습니다")
+    if (money := currency_note(ex)):
+        notes.append(money)
+    _append_shipments(data, now, ex.po_no, round_no, plan, xlsx.name, factory_prints)
+    try:     # 서류와 출하기록은 이미 남았다. 실행기록을 못 써도 실패로 하지 않는다(실패로 알리면 다시 만들어 회차가 겹친다)
+        with open(data / RUN_LOG, "ab") as f:
+            new = f.tell() == 0
+            f.write((b"\xef\xbb\xbf" if new else b"")
+                    + f"{now:%Y-%m-%d %H:%M:%S} CIDN {ex.po_no} {round_no}회차 {xlsx.name}\r\n".encode("utf-8"))
+    except OSError as e:
+        notes.append(f"CI · DN 은 만들고 출하기록에도 남겼지만 {RUN_LOG} 에 적지 못했습니다({e}). 이 회차를 다시 만들지 마세요")
+    if sync_ledger:
+        try:
+            resync_po(data, now, ex.po_no, refresh={part_key(line.part) for line in plan.lines})
+        except Exception as e:      # 서류와 출하기록은 이미 남았다. PO누적만 나중에 다시 맞추면 된다
+            notes.append(f"CI · DN 은 만들었지만 {ACCUM_FILE} 의 출하 · 남은 수량을 고치지 못했습니다({e}). {sync_hint(ex.po_no)}")
+    return CidnResult(xlsx, pdf, plan, round_no, notes)
+
+
+def render(template: Path, xlsx: Path, pdf: Path, plan: CidnPlan, ex: Extraction, address: "str | None", notes: list[str]) -> None:
+    """회사 양식을 복사해 엑셀로 채우고 PDF 를 만든다. 계산이 맞지 않거나 실패하면 만든 파일을 지우고 CidnError. 알림은 notes 에 더한다."""
+    xlsx.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(template, xlsx)
     job = {"xlsx": str(xlsx), "pdf": str(pdf), "pdf_sheets": [CI_SHEET, DN_SHEET],
            "ops": fill_operations(plan, ex.po_no, address)}
@@ -780,20 +814,25 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
             raise CidnError(f"엑셀로 양식을 채우지 못했습니다: {detail}")
         raise CidnError("엑셀이 계산한 값이 프로그램 계산과 달라 파일을 지웠습니다(양식이 바뀌었을 수 있음): "
                         + (", ".join(problems) or "PDF 가 만들어지지 않음"))
-    _append_shipments(data, now, ex.po_no, round_no, plan, xlsx.name, factory_prints)
-    try:     # 서류와 출하기록은 이미 남았다. 실행기록을 못 써도 실패로 하지 않는다(실패로 알리면 다시 만들어 회차가 겹친다)
-        with open(data / RUN_LOG, "ab") as f:
-            new = f.tell() == 0
-            f.write((b"\xef\xbb\xbf" if new else b"")
-                    + f"{now:%Y-%m-%d %H:%M:%S} CIDN {ex.po_no} {round_no}회차 {xlsx.name}\r\n".encode("utf-8"))
-    except OSError as e:
-        notes.append(f"CI · DN 은 만들고 출하기록에도 남겼지만 {RUN_LOG} 에 적지 못했습니다({e}). 이 회차를 다시 만들지 마세요")
-    if sync_ledger:
-        try:
-            resync_po(data, now, ex.po_no, refresh={part_key(line.part) for line in plan.lines})
-        except Exception as e:      # 서류와 출하기록은 이미 남았다. PO누적만 나중에 다시 맞추면 된다
-            notes.append(f"CI · DN 은 만들었지만 {ACCUM_FILE} 의 출하 · 남은 수량을 고치지 못했습니다({e}). {sync_hint(ex.po_no)}")
-    return CidnResult(xlsx, pdf, plan, round_no, notes)
+
+
+def accum_rows(data: Path, ex: Extraction, plan: CidnPlan, round_no: "int | None", file_name: str, now: datetime) -> list[AccumRow]:
+    """만든 서류의 품목마다 누적 파일 한 줄. 고객은 고객표의 약칭(없으면 PO 의 고객 이름), 날짜는 만든 날."""
+    from workroom.customers import CUSTOMER_FILE, load_customers, short_name
+    try:
+        short = short_name(load_customers(Path(data) / CUSTOMER_FILE), ex.customer)
+    except Exception:
+        short = None
+    return [AccumRow(now.date(), short or ex.customer, ex.po_no, round_no, line.part, line.desc, line.qty, line.price, line.amount, file_name)
+            for line in plan.lines]
+
+
+def currency_note(ex: Extraction) -> "str | None":
+    """고객 통화는 원화가 기본이다. 다른 통화의 PO 면 누적 파일의 금액을 원화와 섞어 더하지 않게 알린다."""
+    code = (ex.currency or "").strip().upper()
+    if code and code not in ("KRW", "WON", "원", "₩"):
+        return f"이 PO 의 통화는 {ex.currency} 입니다(원화가 아님). 누적 파일의 금액을 원화 금액과 섞어 더하지 마세요"
+    return None
 
 
 def _ship_rows(data: Path) -> list[dict]:
@@ -817,15 +856,16 @@ def _files_of(data: Path, rows: list[dict]) -> list[Path]:
         name = row.get("파일", "")
         if not name:
             continue
-        for folder in (CIDN_OUT, OLD_OUT):   # 새 폴더 먼저, 옛 출력 폴더에 만든 옛 결과도 찾는다
+        for folder in (CIDN_OUT, CIDN_LEGACY, OLD_OUT):   # 새 폴더 먼저, 예전 CIDN출력 · 옛 출력 폴더에 만든 옛 결과도 찾는다
             for path in (Path(data) / folder / name, Path(data) / folder / (Path(name).stem + ".pdf")):
                 if path not in files and (folder == CIDN_OUT or path.exists()):
                     files.append(path)
         if name.startswith("CIDN_"):                  # 같은 회차의 고객 PL(PL_… 엑셀과 PDF)이 있으면 함께
             for suffix in (".xlsx", ".pdf"):
-                pl = Path(data) / CIDN_OUT / ("PL_" + Path(name).stem[len("CIDN_"):] + suffix)
-                if pl.exists() and pl not in files:
-                    files.append(pl)
+                for folder in (CIDN_OUT, CIDN_LEGACY):
+                    pl = Path(data) / folder / ("PL_" + Path(name).stem[len("CIDN_"):] + suffix)
+                    if pl.exists() and pl not in files:
+                        files.append(pl)
     return files
 
 
@@ -877,17 +917,25 @@ def cancel_last_cidn(repo: Path, po_no: str, now: datetime) -> str:
     for rec in read_records(data):                 # 이 회차를 만든 공장 PL 마다의 고객 PL(PL_<PO>_<번호>, 24.11)
         if rec.get("종류") == "PL" and rec.get("번호") and tag in [t.strip() for t in rec.get("회차", "").split(",")]:
             for suffix in (".xlsx", ".pdf"):
-                pl = data / CIDN_OUT / f"PL_{safe_name(po_no)}_{safe_name(rec['번호'])}{suffix}"
-                if pl.exists():
-                    files.add(pl)
+                for folder in (CIDN_OUT, CIDN_LEGACY):
+                    pl = data / folder / f"PL_{safe_name(po_no)}_{safe_name(rec['번호'])}{suffix}"
+                    if pl.exists():
+                        files.add(pl)
     locked = [p.name for p in list(files) + [path, ledger_path(data), data / FACTORY_RECORD] if is_locked(p)]
     if locked:
         raise CidnError(f"열려 있는 파일이 있어 취소하지 못했습니다: {', '.join(sorted(locked))}. 닫고 다시 하세요")
+    try:
+        check_writable(data, FACTORY)
+    except AccumError as e:
+        raise CidnError(f"{e}(취소하지 않았습니다)") from None
     backup_copy(path, data / "백업", now)
     for file in sorted(files):
         file.unlink(missing_ok=True)
+    taken = remove_rows(data, FACTORY, now, po_no, last)      # 예전에 만든 회차는 누적에 없다(뺄 것이 없으면 0)
     lines = [f"PO {po_no} 의 {last}회차 CI · DN 을 취소했습니다(파일을 지우고 출하기록에서 뺌, 출하기록 백업: 백업 폴더). "
              "이제 다시 만들 수 있습니다"]
+    if taken:
+        lines.append(f"{FACTORY.file} 에서 {taken}줄을 뺐습니다")
     try:     # 출하기록은 아직 그대로이므로 이 회차를 뺀 출하로 맞춘다
         if resync_po(data, now, po_no, refresh={part_key(r.get("파트넘버", "")) for r in gone}, ship_rows=kept_rows):
             lines.append(f"{ACCUM_FILE} 의 출하 · 남은 수량도 출하기록대로 고쳤습니다")

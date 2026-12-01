@@ -262,4 +262,4 @@ def test_manual_cidn_stops_when_the_earlier_item_is_not_on_the_po(work, monkeypa
     log(data, rec("PO-1001", "VTS-CDU-300", "6"), rec("PO-1001", "VTS-OTHER-9", "2", line="2"))
     with pytest.raises(CidnError, match="VTS-OTHER-9"):
         make_cidn(repo, "PO-1001", None, NOW)
-    assert not (data / SHIP_FILE).exists() and list((data / "CIDN출력").iterdir()) == []
+    assert not (data / SHIP_FILE).exists() and list((data / "Factory CIDN출력").iterdir()) == []

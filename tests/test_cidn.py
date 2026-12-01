@@ -171,7 +171,7 @@ def test_make_cidn_with_real_excel(tmp_path):
     assert (dn["B15"].value, dn["J15"].value, dn["B16"].value, dn["J16"].value) == ("VTS-CDU-300", 6, "VTS-SENS-LEAK", 1)
     assert po["B11"].value is None and po["C2"].value == "PO-1001"
     assert "ACME COOLING CO., LTD" in ci["G10"].value
-    assert result.notes == []
+    assert [n for n in result.notes if "누적" not in n] == []      # 누적 파일에 더했다는 알림 · 통화 알림만
     assert "Sheet1" not in openpyxl.load_workbook(result.xlsx).sheetnames     # 숨은 시트는 보내는 엑셀에 없다
 
     second = make_cidn(repo, "PO-1001", None, NOW)             # 남은 수량 전부
@@ -204,7 +204,7 @@ def _ship_setup(tmp_path):
         "﻿일시,PO번호,회차,파트넘버,수량,파일\r\n2026-11-15 10:00:00,PO-1,1,A-1,6,CIDN_PO-1.xlsx\r\n"
         "2026-11-16 10:00:00,PO-2,1,B-1,9,CIDN_PO-2.xlsx\r\n2026-11-16 11:00:00,PO-1,2,A-1,2,CIDN_PO-1_2.xlsx\r\n".encode("utf-8"))
     for name in ("CIDN_PO-1.xlsx", "CIDN_PO-1.pdf", "CIDN_PO-1_2.xlsx", "CIDN_PO-1_2.pdf", "CIDN_PO-2.xlsx"):
-        (data / "CIDN출력" / name).write_bytes(b"x")
+        (data / "Factory CIDN출력" / name).write_bytes(b"x")
     return repo, data
 
 
@@ -213,7 +213,7 @@ def test_cancel_last_round_only(tmp_path):
     repo, data = _ship_setup(tmp_path)
     message = cancel_last_cidn(repo, "PO-1", NOW)
     assert "2회차" in message
-    names = sorted(p.name for p in (data / "CIDN출력").iterdir())
+    names = sorted(p.name for p in (data / "Factory CIDN출력").iterdir())
     assert names == ["CIDN_PO-1.pdf", "CIDN_PO-1.xlsx", "CIDN_PO-2.xlsx"]
     shipped, rounds = shipped_so_far(data, "PO-1")
     assert shipped == {"a-1": D("6")} and rounds == 1
@@ -233,7 +233,7 @@ def test_cancel_without_records(tmp_path):
 def test_cancel_locked_file_does_nothing(tmp_path):
     from workroom.cidn import cancel_last_cidn
     repo, data = _ship_setup(tmp_path)
-    with open(data / "CIDN출력" / "CIDN_PO-1_2.xlsx", "rb"):
+    with open(data / "Factory CIDN출력" / "CIDN_PO-1_2.xlsx", "rb"):
         with pytest.raises(CidnError, match="열려"):
             cancel_last_cidn(repo, "PO-1", NOW)
     assert shipped_so_far(data, "PO-1")[1] == 2
@@ -284,7 +284,7 @@ def test_old_output_cidn_files_are_found_and_cancelled(tmp_path):
     repo, data = _ship_setup(tmp_path)
     for name in ("CIDN_PO-1.xlsx", "CIDN_PO-1.pdf", "CIDN_PO-1_2.xlsx", "CIDN_PO-1_2.pdf"):
         (data / "출력").mkdir(exist_ok=True)
-        (data / "CIDN출력" / name).replace(data / "출력" / name)    # 옛 출력 폴더에 만든 옛 결과
+        (data / "Factory CIDN출력" / name).replace(data / "출력" / name)    # 옛 출력 폴더에 만든 옛 결과
     found = {p for p in shipment_files(data, "PO-1") if p.exists()}
     assert found == {data / "출력" / n for n in ("CIDN_PO-1.xlsx", "CIDN_PO-1.pdf", "CIDN_PO-1_2.xlsx", "CIDN_PO-1_2.pdf")}
     cancel_last_cidn(repo, "PO-1", NOW)
@@ -428,7 +428,7 @@ def test_half_made_file_held_by_a_stuck_excel_gives_a_plain_message(tmp_path, ca
     real_unlink = Path.unlink
 
     def held(self, missing_ok=False):
-        if self.suffix == ".xlsx" and self.parent.name == "CIDN출력":
+        if self.suffix == ".xlsx" and self.parent.name == "Factory CIDN출력":
             raise PermissionError(32, "다른 프로세스가 사용 중")
         return real_unlink(self, missing_ok=missing_ok)
     monkeypatch.setattr(Path, "unlink", held)

@@ -120,7 +120,7 @@ def test_manual_cidn_refuses_when_ledger_is_open_and_makes_nothing(work, monkeyp
     monkeypatch.setattr("workroom.cidn.is_locked", lambda p: Path(p) == ledger)
     with pytest.raises(CidnError, match="PO누적.*열려"):
         make_cidn(repo, "PO-1001", {"VTS-CDU-300": D(6)}, NOW)
-    assert not (data / SHIP_FILE).exists() and list((data / "CIDN출력").iterdir()) == []
+    assert not (data / SHIP_FILE).exists() and list((data / "Factory CIDN출력").iterdir()) == []
 
 
 def test_cancel_refuses_when_ledger_is_open_and_changes_nothing(work, monkeypatch):
@@ -132,7 +132,7 @@ def test_cancel_refuses_when_ledger_is_open_and_changes_nothing(work, monkeypatc
     monkeypatch.setattr("workroom.cidn.is_locked", lambda p: Path(p) == ledger)
     with pytest.raises(CidnError, match="PO누적"):
         cancel_last_cidn(repo, "PO-1001", NOW)
-    assert (data / SHIP_FILE).read_bytes() == before and (data / "CIDN출력" / "CIDN_PO-1001.xlsx").exists()
+    assert (data / SHIP_FILE).read_bytes() == before and (data / "Factory CIDN출력" / "CIDN_PO-1001.xlsx").exists()
 
 
 def test_resync_failure_after_documents_is_reported_and_fixed_by_ledger_sync(work, capsys, monkeypatch):
@@ -195,7 +195,7 @@ def test_cancel_of_factory_round_reopens_its_docs_and_refeeding_remakes(work, ca
 
     def make_pl(repo_, plan, factory, round_no):
         pl_calls.append(round_no)
-        out = data / "CIDN출력"
+        out = data / "Factory CIDN출력"
         made = []
         for shipment in plan.shipments:                              # 공장 PL 한 장마다 PL_<PO>_<번호>(24.11)
             stem = f"PL_{plan.po_no}_{shipment.number}"
@@ -214,13 +214,13 @@ def test_cancel_of_factory_round_reopens_its_docs_and_refeeding_remakes(work, ca
     assert by_part(data)["VTS-CDU-300"].shipped == D(4)
     code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")
     assert code == 0 and "다시" in out and "공장 서류" in out, out
-    assert not (data / "CIDN출력" / "PL_PO-1001_DN-0001.xlsx").exists() and not (data / "CIDN출력" / "PL_PO-1001_DN-0001.pdf").exists()
+    assert not (data / "Factory CIDN출력" / "PL_PO-1001_DN-0001.xlsx").exists() and not (data / "Factory CIDN출력" / "PL_PO-1001_DN-0001.pdf").exists()
     assert by_part(data)["VTS-CDU-300"].shipped == D(0)
     code, out = run(capsys, "--repo", str(repo), "factory-pending")
     assert "ci.pdf" in out and "pl.pdf" in out and out.strip().splitlines()[-1] == "대기 2건", out
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(ci), str(pl))
     assert out.splitlines()[0] == "결과: 만듦" and pl_calls == [1, 1], out
-    assert (data / "CIDN출력" / "PL_PO-1001_DN-0001.xlsx").exists() and by_part(data)["VTS-CDU-300"].shipped == D(4)
+    assert (data / "Factory CIDN출력" / "PL_PO-1001_DN-0001.xlsx").exists() and by_part(data)["VTS-CDU-300"].shipped == D(4)
 
 
 def test_cancel_of_manual_round_does_not_reopen_factory_docs(work, capsys, monkeypatch):
@@ -261,8 +261,8 @@ def test_late_pl_gets_the_round_of_its_number_and_survives_other_round_cancel(wo
         for shipment in plan.shipments:
             stem = f"PL_{plan.po_no}_{shipment.number}"
             for suffix in (".xlsx", ".pdf"):
-                (data / "CIDN출력" / (stem + suffix)).write_bytes(b"pl")
-            made.append((data / "CIDN출력" / f"{stem}.xlsx", data / "CIDN출력" / f"{stem}.pdf"))
+                (data / "Factory CIDN출력" / (stem + suffix)).write_bytes(b"pl")
+            made.append((data / "Factory CIDN출력" / f"{stem}.xlsx", data / "Factory CIDN출력" / f"{stem}.pdf"))
         return made
     monkeypatch.setattr("workroom.factory_docs.make_pl", make_pl)
     run(capsys, "--repo", str(repo), "factory-apply", str(ci_json(data, "4")[1]))                                   # 1회차 DN-0001
@@ -275,7 +275,7 @@ def test_late_pl_gets_the_round_of_its_number_and_survives_other_round_cancel(wo
     assert [r["회차"] for r in records(data) if r["종류"] == "PL"] == ["PO-1001:1"]
     code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")                                         # 2회차 취소
     assert code == 0 and "2회차" in out, out
-    assert (data / "CIDN출력" / "PL_PO-1001_DN-0001.xlsx").exists() and (data / "CIDN출력" / "PL_PO-1001_DN-0001.pdf").exists()
+    assert (data / "Factory CIDN출력" / "PL_PO-1001_DN-0001.xlsx").exists() and (data / "Factory CIDN출력" / "PL_PO-1001_DN-0001.pdf").exists()
 
 
 # ---- 최종 고침 C2-2: 출하기록을 남긴 뒤의 실행기록 쓰기는 실패해도 CI · DN 을 실패로 하지 않는다 ----

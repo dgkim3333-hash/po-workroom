@@ -152,7 +152,7 @@ def test_init_makes_new_folders(tmp_path):
     from workroom.init_data import init_workroom
     (tmp_path / "repo").mkdir()
     init_workroom(tmp_path / "repo", tmp_path / "data")
-    for name in ("PO입력", "Approved TP", "Factory CIDN", "T&C출력", "키인파일출력", "CIDN출력", "PO누적"):
+    for name in ("PO입력", "Approved TP", "Factory CIDN", "T&C출력", "키인파일출력", "Factory CIDN출력", "PO누적"):
         assert (tmp_path / "data" / name).is_dir()
     assert not (tmp_path / "data" / "입력").exists() and not (tmp_path / "data" / "출력").exists()
 

@@ -151,13 +151,13 @@ def ship_sums(data):
 
 
 def assert_books_agree(data):
-    """PO누적 출하 = 출하기록 합, 남은 = 주문 − 출하, 출하기록의 파일이 CIDN출력에 있다."""
+    """PO누적 출하 = 출하기록 합, 남은 = 주문 − 출하, 출하기록의 파일이 Factory CIDN출력에 있다."""
     sums = ship_sums(data)
     for row in read_ledger(data):
         assert row.shipped == sums.get((row.po_no, part_key(row.part)), Decimal(0)), (row.po_no, row.part, row.shipped)
         assert row.left == row.ordered - row.shipped
     for r in _ship_rows(data):
-        assert (data / "CIDN출력" / r["파일"]).exists(), r["파일"]
+        assert (data / "Factory CIDN출력" / r["파일"]).exists(), r["파일"]
 
 
 def rounds_of(data, po_no):
@@ -182,7 +182,7 @@ def _multi_ok(data, js):
     assert len(made) == 1 and set(made[0]["PO번호"].split(", ")) == {"PO-2001", "PO-2002"}, read_records(data)
     assert set(made[0]["회차"].split(", ")) == {"PO-2001:1", "PO-2002:1"}
     assert pending_factory(data) == []
-    names = sorted(p.name for p in (data / "CIDN출력").iterdir())
+    names = sorted(p.name for p in (data / "Factory CIDN출력").iterdir() if p.name.startswith("CIDN_"))
     assert names == ["CIDN_PO-2001.pdf", "CIDN_PO-2001.xlsx", "CIDN_PO-2002.pdf", "CIDN_PO-2002.xlsx"]
     rows = {r.po_no: r for r in read_ledger(data)}
     assert rows["PO-2001"].left == Decimal(5) and rows["PO-2002"].left == Decimal(0)
@@ -248,7 +248,7 @@ def test_factory_apply_half_cancelled_round_is_not_made_again(tmp_path, capsys, 
             run(capsys, "--repo", str(repo), "factory-apply", str(js))
     capsys.readouterr()
     for name in ("CIDN_PO-2001.xlsx", "CIDN_PO-2001.pdf"):
-        (data / "CIDN출력" / name).unlink()
+        (data / "Factory CIDN출력" / name).unlink()
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
     assert out.splitlines()[0] == "결과: 확인필요" and "취소해 줘" in out, out
     assert rounds_of(data, "PO-2001") == ["1"]
@@ -300,7 +300,7 @@ def test_cidn_crash_at_every_write_point_then_same_command(tmp_path, capsys, mon
         code, out = run(capsys, "--repo", str(repo), *args)
         assert code == 0, (n, inj.ops[-1], out)
         assert rounds_of(data, "PO-1001") == ["1", "2"], (n, inj.ops[-1], out)
-        assert (data / "CIDN출력" / "CIDN_PO-1001_2.xlsx").exists() and (data / "CIDN출력" / "CIDN_PO-1001_2.pdf").exists()
+        assert (data / "Factory CIDN출력" / "CIDN_PO-1001_2.xlsx").exists() and (data / "Factory CIDN출력" / "CIDN_PO-1001_2.pdf").exists()
         assert_books_agree(data)
 
 
@@ -321,7 +321,7 @@ def test_cidn_same_command_after_crash_before_ledger_finishes_round(tmp_path, ca
 
 def test_cidn_leftover_file_without_record_is_moved_to_backup(tmp_path, capsys, monkeypatch):
     repo, data = _golden(tmp_path, capsys, monkeypatch)
-    (data / "CIDN출력" / "CIDN_PO-1001_2.xlsx").write_bytes(b"half")       # 앞 실행이 엑셀 작업 뒤 기록 전에 꺼져 남은 것
+    (data / "Factory CIDN출력" / "CIDN_PO-1001_2.xlsx").write_bytes(b"half")       # 앞 실행이 엑셀 작업 뒤 기록 전에 꺼져 남은 것
     code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1")
     assert code == 0 and "(2회차)" in out and "백업 폴더로 옮기고" in out, out
     assert [p.read_bytes() for p in (data / "백업").glob("CIDN_PO-1001_2_*.xlsx")] == [b"half"]
@@ -330,7 +330,7 @@ def test_cidn_leftover_file_without_record_is_moved_to_backup(tmp_path, capsys, 
 # ---- F4 · F5 cidn-cancel ----
 def _cancel_ok(data):
     assert rounds_of(data, "PO-1001") == []
-    assert not list((data / "CIDN출력").glob("CIDN_PO-1001*"))
+    assert not list((data / "Factory CIDN출력").glob("CIDN_PO-1001*"))
     assert_books_agree(data)
     latest = latest_records(data)
     assert [r["상태"] for r in latest.values()] == ["다시 처리"]
@@ -667,7 +667,7 @@ def test_orphan_name_used_by_another_po_record_is_refused(tmp_path, capsys, monk
     """safe_name 이 같은 다른 PO(「PO-1.」 · 「PO-1」)의 출하기록 파일은 옮기지 않고 멈춘다."""
     from workroom.cidn import _set_aside_orphans
     repo, data = _golden(tmp_path, capsys, monkeypatch)
-    target = data / "CIDN출력" / "CIDN_PO-1001_2.xlsx"
+    target = data / "Factory CIDN출력" / "CIDN_PO-1001_2.xlsx"
     target.write_bytes(b"other po")
     append_record_csv(data / SHIP_FILE, ["일시", "PO번호", "회차", "파트넘버", "수량", "파일", "공장서류"],
                       ["일시", "PO번호", "회차", "파트넘버", "수량"],
@@ -686,7 +686,7 @@ def test_half_written_multi_item_round_is_not_made_again(tmp_path, capsys, monke
                       [{"일시": "2026-11-16 10:30:00", "PO번호": "PO-1001", "회차": "2", "파트넘버": "VTS-MFD-12",
                         "수량": "1", "파일": "CIDN_PO-1001_2.xlsx"}])
     for suffix in (".xlsx", ".pdf"):
-        (data / "CIDN출력" / f"CIDN_PO-1001_2{suffix}").write_bytes(b"x")
+        (data / "Factory CIDN출력" / f"CIDN_PO-1001_2{suffix}").write_bytes(b"x")
     code, out = run(capsys, "--repo", str(repo), "cidn", "PO-1001", "--qty", "VTS-MFD-12=1", "VTS-QD-DN25=2")
     assert code == 1 and "2회차" in out and "CI DN 취소해 줘" in out, out     # H1-3: 안내는 취소 뒤 전체 다시
     assert rounds_of(data, "PO-1001") == ["1", "2"]
@@ -731,9 +731,9 @@ def _half_round(data, readable=True):
                       [{"일시": "2026-11-16 10:30:00", "PO번호": "PO-1001", "회차": "2", "파트넘버": "VTS-MFD-12",
                         "수량": "1", "파일": "CIDN_PO-1001_2.xlsx"}])
     for suffix in (".xlsx", ".pdf"):
-        (data / "CIDN출력" / f"CIDN_PO-1001_2{suffix}").write_bytes(b"x")
+        (data / "Factory CIDN출력" / f"CIDN_PO-1001_2{suffix}").write_bytes(b"x")
     if readable:
-        _round_xlsx(data / "CIDN출력" / "CIDN_PO-1001_2.xlsx", [("VTS-MFD-12", 1), ("VTS-QD-DN25", 2)])
+        _round_xlsx(data / "Factory CIDN출력" / "CIDN_PO-1001_2.xlsx", [("VTS-MFD-12", 1), ("VTS-QD-DN25", 2)])
 
 
 def test_half_round_guidance_is_cancel_then_whole_shipment(tmp_path, capsys, monkeypatch):
@@ -746,7 +746,7 @@ def test_half_round_guidance_is_cancel_then_whole_shipment(tmp_path, capsys, mon
     code, out = run(capsys, "--repo", str(repo), "cidn-cancel", "PO-1001")      # 안내대로: 반쪽 회차를 지운다
     assert code == 0 and "2회차" in out, out
     assert rounds_of(data, "PO-1001") == ["1"]
-    assert not (data / "CIDN출력" / "CIDN_PO-1001_2.xlsx").exists() and not (data / "CIDN출력" / "CIDN_PO-1001_2.pdf").exists()
+    assert not (data / "Factory CIDN출력" / "CIDN_PO-1001_2.xlsx").exists() and not (data / "Factory CIDN출력" / "CIDN_PO-1001_2.pdf").exists()
     assert_books_agree(data)
     code, out = run(capsys, "--repo", str(repo), *args)                         # 이번 출하 전체를 다시
     assert code == 0 and "(2회차)" in out, out
@@ -766,14 +766,14 @@ def test_factory_half_round_guidance_is_cancel(tmp_path, capsys, monkeypatch):
                       [{"일시": "2026-11-16 10:30:00", "PO번호": "PO-1001", "회차": "1", "파트넘버": "VTS-CDU-300",
                         "수량": "5", "파일": "CIDN_PO-1001.xlsx", "공장서류": pdf_print}])
     for suffix in (".xlsx", ".pdf"):
-        (data / "CIDN출력" / f"CIDN_PO-1001{suffix}").write_bytes(b"x")
+        (data / "Factory CIDN출력" / f"CIDN_PO-1001{suffix}").write_bytes(b"x")
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))      # 파일을 읽을 수 없으면 취소 뒤 다시 넣기(J-I1)
     assert out.splitlines()[0] == "결과: 확인필요" and "CI 파일" in out and "읽지 못해" in out and "CI DN 취소해 줘" in out, out
     assert "ledger-sync" not in out and "아직 들어가지 않았는데" not in out, out
     code, sync = run(capsys, "--repo", str(repo), "ledger-sync", "PO-1001")        # ledger-sync 로는 풀리지 않는다 — 안내에서 뺐다
     code, again = run(capsys, "--repo", str(repo), "factory-apply", str(js))
     assert again.splitlines()[0] == "결과: 확인필요" and "CI DN 취소해 줘" in again and "ledger-sync" not in again, again
-    _round_xlsx(data / "CIDN출력" / "CIDN_PO-1001.xlsx", [("VTS-CDU-300", 5), ("VTS-MFD-12", 2)])
+    _round_xlsx(data / "Factory CIDN출력" / "CIDN_PO-1001.xlsx", [("VTS-CDU-300", 5), ("VTS-MFD-12", 2)])
     code, out = run(capsys, "--repo", str(repo), "factory-apply", str(js))
     assert out.splitlines()[0] == "결과: 확인필요" and "서류와 기록이 맞지 않습니다" in out and "CI DN 취소해 줘" in out, out
     assert "공장 서류를 다시 넣어" in out, out
@@ -788,7 +788,7 @@ def test_factory_half_round_guidance_is_cancel(tmp_path, capsys, monkeypatch):
 def test_orphan_name_clash_says_which_po_and_file(tmp_path, capsys, monkeypatch):
     from workroom.cidn import _set_aside_orphans
     repo, data = _golden(tmp_path, capsys, monkeypatch)
-    target = data / "CIDN출력" / "CIDN_PO-1001_2.xlsx"
+    target = data / "Factory CIDN출력" / "CIDN_PO-1001_2.xlsx"
     target.write_bytes(b"other po")
     append_record_csv(data / SHIP_FILE, ["일시", "PO번호", "회차", "파트넘버", "수량", "파일", "공장서류"],
                       ["일시", "PO번호", "회차", "파트넘버", "수량"],

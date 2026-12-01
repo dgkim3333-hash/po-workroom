@@ -160,7 +160,7 @@ def test_make_pl_one_file_per_factory_pl_and_customer_fields(work, monkeypatch):
     made = make_pl(repo, plan, FACTORY, 1, today=date(2026, 11, 17))
     assert [(x.name, p.name) for x, p in made] == [("PL_PO-1001_DN-0001.xlsx", "PL_PO-1001_DN-0001.pdf"),
                                                   ("PL_PO-1001_DN-0002.xlsx", "PL_PO-1001_DN-0002.pdf")]
-    assert made[0][0].parent.name == "CIDN출력" and [c["pdf_sheets"] for c in calls] == [["PL"], ["PL"]]
+    assert made[0][0].parent.name == "Factory CIDN출력" and [c["pdf_sheets"] for c in calls] == [["PL"], ["PL"]]
     ws = openpyxl.load_workbook(made[1][0])["PL"]
     assert ws["C4"].value == "DN-0002" and ws["C7"].value == "PO-1001" and ws["F10"].value == SHIP_FROM
     assert "ACME-ORD-1" not in all_text(ws)
@@ -177,7 +177,7 @@ def test_make_pl_refuses_to_overwrite_and_cleans_up_on_failure(work, monkeypatch
     plan3 = CustomerShipment("PO-1001", {"VTS-CDU-300": D("4")}, [shipment({F1: D("4")}, number="DN-0003")])
     with pytest.raises(PlError, match="엑셀"):
         make_pl(repo, plan3, FACTORY, 2)
-    assert not (data / "CIDN출력" / "PL_PO-1001_DN-0003.xlsx").exists() and not (data / "CIDN출력" / "PL_PO-1001_DN-0003.pdf").exists()
+    assert not (data / "Factory CIDN출력" / "PL_PO-1001_DN-0003.xlsx").exists() and not (data / "Factory CIDN출력" / "PL_PO-1001_DN-0003.pdf").exists()
 
 
 def test_make_pl_total_mismatch_makes_no_file(work, monkeypatch):
@@ -186,7 +186,7 @@ def test_make_pl_total_mismatch_makes_no_file(work, monkeypatch):
     bad = shipment({F1: D("4")}, totals=Totals(2, D("1.152"), D("3900.000"), D("1")))
     with pytest.raises(PlError, match="합계"):
         make_pl(repo, CustomerShipment("PO-1001", {"VTS-CDU-300": D("4")}, [bad]), FACTORY, 1)
-    assert not list((data / "CIDN출력").glob("PL_*"))
+    assert not list((data / "Factory CIDN출력").glob("PL_*"))
 
 
 @pytest.mark.skipif(not excel_available(), reason="엑셀이 없는 PC")
@@ -360,7 +360,7 @@ def test_make_pl_removes_leftovers_when_something_unexpected_raises(work, monkey
     plan = CustomerShipment("PO-1001", {"VTS-CDU-300": D("4")}, [shipment({F1: D("4")})])
     with pytest.raises(OSError):
         make_pl(repo, plan, FACTORY, 1)
-    assert not list((data / "CIDN출력").glob("PL_*"))
+    assert not list((data / "Factory CIDN출력").glob("PL_*"))
 
 
 # ---- 49: 공장 PL 을 읽지 못해도 같은 번호의 고객 CI · DN 은 만든다 ----
