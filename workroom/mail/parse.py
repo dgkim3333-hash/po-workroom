@@ -326,7 +326,10 @@ def _read_eml(path: Path) -> Mail:
 
 
 def _open_msg(path: Path):
-    """코드 페이지 정보가 없는 옛 .msg 는 한글(cp949)로 다시 연다."""
+    """코드 페이지 정보가 없는 옛(유니코드가 아닌) .msg 는 한글(cp949)로 다시 연다.
+
+    유니코드 .msg 는 코드 페이지 표시가 없어도 그대로 쓴다 — cp949 로 다시 열면 글자가 깨져 메일 종류조차 읽지 못한다(12-02).
+    """
     import extract_msg
 
     m = extract_msg.openMsg(str(path))
@@ -334,7 +337,11 @@ def _open_msg(path: Path):
         has_cp = m.getPropertyVal("3FFD0003") is not None
     except Exception:
         has_cp = True
-    if has_cp:
+    try:
+        is_unicode = bool(m.areStringsUnicode)
+    except Exception:
+        is_unicode = True
+    if has_cp or is_unicode:
         return m
     m.close()
     return extract_msg.openMsg(str(path), overrideEncoding="cp949")

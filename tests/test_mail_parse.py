@@ -422,3 +422,52 @@ def test_eml_forwarded_mail_wrapped_in_base64_is_decoded(tmp_path):
     assert str(back["Subject"]) == "Inner Q"
     assert b"Subject: Inner Q" in mail.attachments[0].data
     assert "please confirm delivery" in back.get_body().get_content()
+
+
+# ---- 코드 페이지 표시가 없는 .msg: 유니코드 파일은 한글(cp949)로 다시 열지 않는다(12-02 — 끌어다 넣은 메일을 읽지 못함) ----
+class _CodepageMsg:
+    def __init__(self, unicode_, codepage):
+        self.areStringsUnicode, self.codepage, self.closed = unicode_, codepage, False
+
+    def getPropertyVal(self, name):
+        assert name == "3FFD0003"
+        return self.codepage
+
+    def close(self):
+        self.closed = True
+
+
+def _parse():
+    from workroom.mail import parse
+    return parse
+
+
+def _fake_open(monkeypatch, first):
+    import extract_msg
+    calls = []
+
+    def open_msg(path, **kw):
+        calls.append(kw)
+        return first if not kw else _CodepageMsg(False, None)
+    monkeypatch.setattr(extract_msg, "openMsg", open_msg)
+    return calls
+
+
+def test_unicode_msg_without_codepage_is_not_reopened_as_cp949(tmp_path, monkeypatch):
+    first = _CodepageMsg(True, None)
+    calls = _fake_open(monkeypatch, first)
+    assert _parse()._open_msg(tmp_path / "a.msg") is first
+    assert calls == [{}] and not first.closed
+
+
+def test_old_msg_without_codepage_is_reopened_as_cp949(tmp_path, monkeypatch):
+    first = _CodepageMsg(False, None)
+    calls = _fake_open(monkeypatch, first)
+    assert _parse()._open_msg(tmp_path / "a.msg") is not first
+    assert calls == [{}, {"overrideEncoding": "cp949"}] and first.closed
+
+
+def test_msg_with_codepage_is_opened_once(tmp_path, monkeypatch):
+    first = _CodepageMsg(False, 949)
+    calls = _fake_open(monkeypatch, first)
+    assert _parse()._open_msg(tmp_path / "a.msg") is first and calls == [{}]
