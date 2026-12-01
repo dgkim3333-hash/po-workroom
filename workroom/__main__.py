@@ -19,6 +19,9 @@
   factory-missing         키인 파일 · PO누적에서 「공장코드 없음」인 고객 품목코드 목록(품목마다 한 줄 · 어느 PO 인지)
   factory-history [--count 10] [--odd]   T&C이력 파일의 고객 품목코드 중 공장코드표에 없는 것(최근 PO 순 · 이번 묶음). --odd 면 모양이 애매해 뺀 것
   factory-notfound <고객품목코드> ... --reason 이유   회사 시스템에 없다고 사용자가 말한 코드를 공장코드못찾음.csv 에 기록(factory-history 에서 뺌)
+  po-cidn-pending         PO입력 의 PDF 가운데 아직 고객PO기반 CI · DN 을 만들지 않은 것(JSON: 읽을파일 · 추출파일 · 읽은내용있음) + 「대기 n건」
+  po-cidn <추출JSON> [--again]   고객 PO 만으로 고객 CI · DN 을 만듦(회사 안에서 쓰는 서류 · PO 전체 수량 · 고객PO기반 CIDN출력 + 고객PO기반 CIDN누적). 첫 줄 「결과: 만듦|건너뜀|확인필요|보류」. PO누적 · 출하기록은 건드리지 않음
+  po-cidn-cancel <PO번호>  그 PO 의 고객PO기반 CI · DN 을 취소(파일은 백업 폴더로 · 누적의 줄을 뺌)
   cidn-cancel <PO번호>     마지막 회차 CI · DN 취소(주소 등을 고쳐 다시 만들 때)
   tc-fill <PO번호> [--eopf 값] [--osc 값] [--sales 값] [--replace]   T&C 묶음의 빈칸 채우기(주문을 등록한 뒤)
   about                   프로그램 정보(어느 판인지 · 자료 폴더 · 설정). 작업지시서에 붙인다
@@ -233,6 +236,12 @@ def _parser() -> argparse.ArgumentParser:
     cidn = sub.add_parser("cidn")
     cidn.add_argument("po_no")
     cidn.add_argument("--qty", nargs="*", default=None, metavar="품목코드=수량")
+    sub.add_parser("po-cidn-pending")
+    pc = sub.add_parser("po-cidn")
+    pc.add_argument("extraction")
+    pc.add_argument("--again", action="store_true")
+    pcc = sub.add_parser("po-cidn-cancel")
+    pcc.add_argument("po_no")
     cancel = sub.add_parser("cidn-cancel")
     cancel.add_argument("po_no")
     fill = sub.add_parser("tc-fill")
@@ -803,6 +812,25 @@ def _run(args) -> int:
         if report.kept:
             print("이미 다른 값이 있어 바꾸지 않았습니다: " + ", ".join(f"{k}(지금 값 {v})" for k, v in report.kept.items())
                   + ". 바꾸려면 같은 명령 끝에 --replace 를 붙이세요")
+        return 0
+    if args.command == "po-cidn-pending":
+        from workroom.po_cidn import pending as po_cidn_pending
+        rows = po_cidn_pending(data_folder(repo))
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        print(f"대기 {len(rows)}건")
+        return 0
+    if args.command == "po-cidn":
+        from workroom.po_cidn import make as po_cidn_make
+        outcome = po_cidn_make(repo, Path(args.extraction), now, again=args.again)
+        print(f"결과: {outcome.status}")
+        if outcome.po_no:
+            print(f"PO번호: {outcome.po_no}")
+        for line in outcome.lines:
+            print(line)
+        return 0
+    if args.command == "po-cidn-cancel":
+        from workroom.po_cidn import cancel as po_cidn_cancel
+        print(po_cidn_cancel(repo, args.po_no, now))
         return 0
     if args.command == "cidn-cancel":
         from workroom.cidn import cancel_last_cidn
