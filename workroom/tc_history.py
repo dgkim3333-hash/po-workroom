@@ -271,6 +271,42 @@ def find_candidates(pos: list[HistoryPo], needs: dict, registered: set[str]) -> 
     return hits     # 품목코드 칸이 숫자인 PO 의 알림은 zero_warning(hits) 로 명령 쪽에서 찍는다
 
 
+def guess_candidates(pos: list[HistoryPo], lines: dict, known: dict, order_date: str, registered: set[str]) -> list[HistoryPo]:
+    """공장코드표에 없는 공장코드가 섞인 공장 서류에 **수량으로** 들어맞는 PO 들(설계 「T&C 이력으로 추정」). 가장 그럴듯한 것이 맨 앞.
+
+    lines: 공장코드 → 이번 출하 수량(같은 공장코드는 이미 더한 것). known: 공장코드표에 있는 공장코드 → 그 품목코드들(하나만 맞으면 됨).
+    후보는 모두 맞아야 한다: ① registered(po_key)에 없다 ② 품목 가짓수 = PO 의 줄 수이고 수량들을 늘어놓으면 꼭 같다(일부 출하는
+    추정하지 않는다 — 대표 결정) ③ 표에 있는 공장코드는 그 품목코드 · 수량의 줄이 PO 에 있다 ④ PO 날짜와 공장 주문일을 둘 다 알면
+    PO 날짜가 공장 주문일과 같거나 앞이다(order_date — 부르는 쪽이 공장 주문일을 모르면 출하일을 준다: 출하한 뒤에 받은 PO 일 수는 없다).
+    차례: 날짜가 있는 PO 를 늦은 날짜부터(공장 주문일에 가장 가까운 앞 날짜가 맨 앞), 날짜 모르는 PO 는 뒤. 같으면 PO번호 순.
+    """
+    want = sorted(lines.values())
+    ordered = _day(order_date) if order_date else None
+    if ordered is None and order_date:
+        try:
+            ordered = date.fromisoformat(str(order_date).strip()[:10])
+        except ValueError:
+            ordered = None
+    sure = [(tuple(item_code(c) for c in codes), lines[code]) for code, codes in known.items() if code in lines]
+    lengths = {len(k) for keys, _ in sure for k in keys if k.isdigit()}
+    hits = []
+    for po in pos:
+        if po_key(po.po_no) in registered or len(po.lines) != len(want) or sorted(line.qty for line in po.lines) != want:
+            continue
+        if ordered is not None and po.date is not None and po.date > ordered:
+            continue
+        free = list(po.lines)                          # 표가 아는 품목마다 서로 다른 줄 하나씩
+        for keys, qty in sure:
+            found = next((line for line in free if line.qty == qty and _keys(line.part, line.numeric, lengths) & set(keys)), None)
+            if found is None:
+                break
+            free.remove(found)
+        else:
+            hits.append(po)
+    hits.sort(key=lambda p: (p.date is None, -(p.date.toordinal()) if p.date else 0, p.po_no))
+    return hits
+
+
 def registered_keys(data: Path) -> set[str]:
     """PO누적 · 처리기록(성공)에 이미 있는 PO 의 po_key."""
     keys = {po_key(row.po_no) for row in read_ledger(data)}

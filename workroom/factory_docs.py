@@ -783,7 +783,12 @@ def _learn(data: Path, now: datetime, po_no: str, news: list) -> tuple[list[str]
 
     짝지은 까닭 · 공장 번호가 같은 것끼리 한 번에 넣는다. 한 묶음이 실패해도 앞서 넣은 것은 그대로 돌려준다(PO누적 · 키인 파일에 채운다).
     """
-    from workroom.factory_codes import add_codes
+    from workroom.factory_codes import UNCONFIRMED, add_codes
+    from workroom.records import success_by_po
+    from workroom.tc_history import SOURCE_PREFIX
+    # T&C 이력에서 올린 PO(고객 PO 원본이 없다 · 수량으로 추정했을 수 있다)에 맞춘 짝은 「확인 필요」를 남긴다(설계 「T&C 이력으로 추정」 대표 결정 3)
+    guessed = any(str(row.get("원본파일", "")).startswith(SOURCE_PREFIX) for row in success_by_po(data, po_no))
+    tail = f", {UNCONFIRMED}" if guessed else ""
     notes: list[str] = []
     done: dict[str, object] = {}
     groups: dict[tuple[str, str], list] = {}
@@ -794,7 +799,7 @@ def _learn(data: Path, now: datetime, po_no: str, news: list) -> tuple[list[str]
         try:
             report = add_codes(data / FACTORY_FILE, [(pair.part, pair.code, pair.spec) for pair in pairs],
                                f"공장 서류 {numbers}", now, data / "백업",
-                               note=f"공장 서류로 맞춤(PO {po_no} · {how}) {now:%Y-%m-%d}")
+                               note=f"공장 서류로 맞춤(PO {po_no} · {how}) {now:%Y-%m-%d}{tail}")
         except Exception as e:
             notes.append(f"고객 CI · DN 은 만들었지만 공장코드표에 이 짝을 넣지 못했습니다({e}): {shown}. "
                          "표를 닫은 뒤 이 짝을 공장코드로 넣으세요(factory-add)")

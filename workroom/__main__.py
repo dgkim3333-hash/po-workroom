@@ -27,7 +27,7 @@
   tc-fill <PO번호> [--eopf 값] [--osc 값] [--sales 값] [--replace]   T&C 묶음의 빈칸 채우기(주문을 등록한 뒤)
   about                   프로그램 정보(어느 판인지 · 자료 폴더 · 설정). 작업지시서에 붙인다
   memo-path <고객명>       그 고객의 고객메모 파일 경로
-  history-find <공장서류추출JSON> ...   PO누적에 없는 공장 서류의 PO 를 T&C이력 폴더의 T&C 파일에서 찾기(후보만 보여 줌)
+  history-find <공장서류추출JSON> ...   PO누적에 없는 공장 서류의 PO 를 T&C이력 폴더의 T&C 파일에서 찾기(후보만 보여 줌). 공장코드표에 없는 공장코드가 있으면 품목 수 · 수량이 꼭 같은 PO 를 「추정 후보」로 냄
   history-register <PO번호>   T&C 이력의 그 PO 를 PO누적에 올리기(T&C 묶음 · 키인 파일 없음). 그 뒤 공장 서류를 다시 넣으면 고객 CI · DN 을 만든다
   history-customers       T&C이력 파일의 고객 이름 목록(PO 수 · 마지막 날짜). 처음 보는 고객의 영어 이름을 고를 때
   freight-code <고객명> [코드]   그 고객이 고른 운임 코드와 마크업표의 운송 코드 목록 / 코드를 주면 고객메모에 기억
@@ -1280,8 +1280,8 @@ def _run(args) -> int:
         from workroom.markup import item_code as _item_code
         from workroom.factory_docs import FactoryDocError, group_docs, load_factory_doc
         from workroom.po_ledger import read_ledger
-        from workroom.tc_history import (HISTORY_DIR, HistoryError, find_candidates, latest_history_file, read_history,
-                                         registered_keys, zero_warning)
+        from workroom.tc_history import (HISTORY_DIR, HistoryError, find_candidates, guess_candidates, latest_history_file,
+                                         read_history, registered_keys, zero_warning)
         data = data_folder(repo)
         path = latest_history_file(data)
         if path is None:
@@ -1299,16 +1299,51 @@ def _run(args) -> int:
         open_parts = {_item_code(row.part) for row in read_ledger(data) if row.left > 0}
         needs: dict = {}
         unknown = []
+        guesses: dict[str, list] = {}       # 공장코드표에 없는 공장코드가 섞인 출하: 같은 공장 PO 번호끼리 한 묶음(없으면 공장 번호마다)
         for shipment in shipments:
+            missing = [code for code in shipment.lines if not customers_for(factory, code)]
+            if missing:
+                unknown += missing
+                guesses.setdefault(shipment.factory_order.strip() or f"\x00{shipment.number}", []).append(shipment)
+                continue
             for code, qty in shipment.lines.items():
                 found = customers_for(factory, code)
-                if not found:
-                    unknown.append(code)
-                    continue
                 key = tuple(entry.customer for entry in found)     # 공장코드 하나 → 품목코드(하나 또는 여럿)
                 needs[key] = needs.get(key, 0) + qty
         if unknown:
-            print(f"공장코드표에 없는 공장코드: {', '.join(dict.fromkeys(unknown))} — 캡처로 공장코드를 넣은 뒤 다시 하세요")
+            # 설계 「T&C 이력으로 추정」(2026-12-02): 표에 없어도 멈추지 않고 품목 수 · 수량이 꼭 같은 PO 를 추정 후보로 낸다
+            print(f"공장코드표에 없는 공장코드: {', '.join(dict.fromkeys(unknown))} — T&C 이력에서 수량 · 날짜로 추정합니다")
+            registered = registered_keys(data)
+            for group in guesses.values():
+                lines: dict = {}
+                for shipment in group:
+                    for code, qty in shipment.lines.items():
+                        lines[code] = lines.get(code, 0) + qty
+                known = {code: tuple(entry.customer for entry in customers_for(factory, code)) for code in lines
+                         if customers_for(factory, code)}
+                days = {shipment.order_date for shipment in group if shipment.order_date}
+                order_day = days.pop() if len(days) == 1 else ""
+                about = [f"품목 {len(lines)}가지", "수량 " + ", ".join(format(qty, "f") for qty in lines.values())]
+                if group[0].factory_order.strip():
+                    about.append(f"공장 PO 번호 {group[0].factory_order.strip()}")
+                shipped = min((shipment.date for shipment in group if shipment.date), default="")
+                # 공장 주문일을 모르면 출하일로 가른다: 출하한 뒤에 받은 PO 일 수는 없다(대표 PC 자료에서 틀린 후보가 나온 것을 막음)
+                about.append(f"공장 주문일 {order_day}" if order_day else "공장 주문일 모름" + (f" · 출하일 {shipped}" if shipped else ""))
+                print("추정: " + " · ".join(about) + f" (공장 번호 {', '.join(shipment.number for shipment in group)})")
+                found = guess_candidates(pos, lines, known, order_day or shipped, registered)
+                if not found:
+                    print("추정 후보 없음: T&C 이력에 품목 수 · 수량이 꼭 같은 PO 가 없습니다. 일부만 출하한 것이면 PO번호를 알려 주세요")
+                    continue
+                if (note := zero_warning(found)):
+                    print(note)
+                for number, po in enumerate(found, start=1):
+                    items = ", ".join(f"{line.part}×{line.qty}" for line in po.lines)
+                    print(f"추정 후보 {number}: {po.po_no} | {po.customer} | {po.date or '날짜 없음'} | {po.site} | {po.eopf} | 품목 {items} | "
+                          f"{po.sheet} {po.row}번째 줄")
+                if len(found) > 1:
+                    print(f"수량이 같은 PO 가 {len(found) - 1}건 더 있습니다(추정 후보가 모두 {len(found)}건). 맨 앞 후보부터 하나씩 확인하세요")
+            if not needs:
+                return 0
         needs = {codes: qty for codes, qty in needs.items() if not any(_item_code(c) in open_parts for c in codes)}
         if not needs:
             print("후보 없음: 이 공장 서류의 품목은 PO누적에 이미 남은 수량이 있습니다. 「공장 CI 왔어」로 그대로 만드세요")
