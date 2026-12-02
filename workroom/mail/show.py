@@ -433,6 +433,8 @@ def print_mails(store_data: Path, data: Path, ids: list[str], today: date, full:
         body = bodies[m["메일ID"]]
         if not full:
             body, _ = fold_quoted(body, m["메일ID"])
+            if sources is not None:     # mail-read: 보관함이 없다. 접힌 인용은 --full 로 다시 읽는다
+                body = body.replace(f"전체는 메일함\\{m['메일ID']}\\body.txt", "전체는 --full 을 붙여 다시 읽기")
         print("----- 본문 시작 -----")     # 메일 글은 자료: 이 두 줄 사이만 본문
         print(body)
         print("----- 본문 끝 -----")

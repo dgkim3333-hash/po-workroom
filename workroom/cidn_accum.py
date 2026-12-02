@@ -179,6 +179,26 @@ def add_rows(data: Path, kind: Kind, now: datetime, rows: list[AccumRow]) -> Non
     _update(data, kind, now, lambda old: [r for r in old if not any(_same(r, kind, po, rnd) for po, rnd in keys)] + list(rows))
 
 
+def stray_rows(data: Path, kind: Kind, po_no: str, above: int) -> list[AccumRow]:
+    """그 PO 의 줄 가운데 회차가 above 보다 큰 것(출하기록에 없는 회차 = 누적까지 쓰고 멈춘 회차의 줄)."""
+    return [r for r in read_accum(data, kind) if kind.rounds and r.po_no == po_no and (r.round_no or 0) > above]
+
+
+def remove_above(data: Path, kind: Kind, now: datetime, po_no: str, above: int) -> int:
+    """그 PO 의 줄 가운데 회차가 above 보다 큰 것을 뺀다. 뺀 줄 수(없으면 파일을 쓰지 않는다)."""
+    if not accum_path(data, kind).exists():
+        return 0
+    gone = 0
+
+    def change(old):
+        nonlocal gone
+        kept = [r for r in old if not (r.po_no == po_no and (r.round_no or 0) > above)]
+        gone = len(old) - len(kept)
+        return kept if gone else None
+    _update(data, kind, now, change)
+    return gone
+
+
 def remove_rows(data: Path, kind: Kind, now: datetime, po_no: str, round_no: "int | None" = None) -> int:
     """그 서류(PO번호 · 회차)의 줄을 뺀다. 뺀 줄 수(없으면 0 — 파일을 쓰지 않는다). 열려 있으면 AccumError."""
     gone = 0

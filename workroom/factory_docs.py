@@ -925,7 +925,7 @@ def _add_back(ledger: list[LedgerRow], journal: list[dict]) -> None:
 
 def _pl_paths(data: Path, po_no: str, number: str) -> tuple[Path, Path]:
     stem = Path(PL_NAME.format(PO번호=safe_name(po_no), 번호=safe_name(number))).stem
-    return data / CIDN_OUT / f"{stem}.xlsx", data / CIDN_OUT / f"{stem}.pdf"
+    return made_path(data, f"{stem}.xlsx"), made_path(data, f"{stem}.pdf")
 
 
 def _made_before(data: Path, journal: list[dict], plan: CustomerShipment, prints: list[str],

@@ -69,6 +69,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+from workroom.cidn_accum import AccumError
 from workroom.config import ConfigError, data_folder
 from workroom.cidn import CidnError
 from workroom.customers import CustomerError
@@ -187,7 +188,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("mail-take")
     mr = sub.add_parser("mail-read")
     mr.add_argument("files", nargs="*")
-    mr.add_argument("--with", dest="with_", nargs="*", default=[])
+    mr.add_argument("--with", dest="with_", nargs="*", action="extend", default=[])   # 여러 번 써도 모두 읽는다
     mr.add_argument("--list", action="store_true")
     mr.add_argument("--full", action="store_true")
     ma = sub.add_parser("mail-away")
@@ -486,6 +487,19 @@ def _factory_add(repo: Path, args, now: datetime) -> int:
     return 0
 
 
+def _already_read(target: Path, p) -> bool:
+    """한 번도 정리하지 않은 PO 인데 추출 JSON 이 이미 있고 쓸 수 있는가(「새 PO 로 CIDN 만들어 줘」 때 읽어 둔 것 — 다시 읽지 않아도 된다).
+    확인필요 · 다시 처리 등으로 다시 나온 PO 는 늘 False(처음부터 다시 읽는다)."""
+    from workroom.extraction import ExtractionError, Unreadable, load_extraction
+    if p.previous or not Path(target).is_file():
+        return False
+    try:
+        ex = load_extraction(target)
+    except ExtractionError:
+        return False
+    return not isinstance(ex, Unreadable) and ex.fingerprint == p.fingerprint
+
+
 def _run(args) -> int:
     repo = Path(args.repo)
     now = datetime.now().replace(microsecond=0)
@@ -505,7 +519,7 @@ def _run(args) -> int:
         for p in pending(data, now.date()):
             copy, target = prepare_reading(data, p.path, p.fingerprint)   # 읽기 쉬운 이름의 사본과 추출 JSON 자리
             rows.append({"파일": str(p.path), "원본파일": p.path.name, "지문": p.fingerprint, "이전상태": p.previous,
-                         "읽을파일": str(copy), "추출파일": str(target)})
+                         "읽을파일": str(copy), "추출파일": str(target), "읽은내용있음": _already_read(target, p)})
         items = rows
         print(json.dumps(rows, ensure_ascii=False, indent=1))
         if not (data / PO_IN).is_dir():
@@ -814,8 +828,11 @@ def _run(args) -> int:
                   + ". 바꾸려면 같은 명령 끝에 --replace 를 붙이세요")
         return 0
     if args.command == "po-cidn-pending":
-        from workroom.po_cidn import pending as po_cidn_pending
-        rows = po_cidn_pending(data_folder(repo))
+        from workroom import po_cidn
+        from workroom.locks import open_files_line
+        if (line := open_files_line(data_folder(repo), "po-cidn")):
+            print(line)
+        rows = po_cidn.pending(data_folder(repo))
         print(json.dumps(rows, ensure_ascii=False, indent=1))
         print(f"대기 {len(rows)}건")
         return 0
@@ -908,21 +925,29 @@ def _run(args) -> int:
             for line in desk.list_lines(data, desk.now_kst()):
                 print(line)
             return 0
-        root, ids, names, bad = desk.unpack_for_reading(data, args.files, args.with_, desk.now_kst())
+        root, ids, names, bad, same = desk.unpack_for_reading(data, args.files, args.with_, desk.now_kst())
         for name, why in bad:
             print(f"읽지 못한 파일: {name} — {why}")
+        for name in same:
+            print(f"같은 메일로 보고 건너뜀: {name} — 다른 메일이면 그 파일 이름을 정해 따로 읽으세요")
         return print_mails(root, data, ids, now.date(), args.full, sources=names)
     if args.command == "mail-away":
         from workroom.mail import desk
         from workroom.mail.settings import ensure_inbox
         data = data_folder(repo)
         ensure_inbox(data, settings=False)
-        moved, stuck, skipped = desk.put_away(data, args.files, desk.now_kst())
+        done = desk.put_away(data, args.files, desk.now_kst())
+        moved = done["옮김"]
         print(f"결과: 옮김 {len(moved)}통(가져온메일 폴더로)" + (f" — {', '.join(moved)}" if moved else ""))
-        if stuck:
-            print(f"못 옮김(다른 프로그램이 열고 있음): {', '.join(stuck)} — 닫은 뒤 다시 말씀해 주세요")
-        if skipped:
-            print(f"읽지 못해 메일입력에 그대로 둔 파일: {', '.join(skipped)}")
+        if done["못옮김"]:
+            print(f"못 옮김(다른 프로그램이 열고 있음): {', '.join(done['못옮김'])} — 닫은 뒤 다시 말씀해 주세요")
+        if done["읽지못함"]:
+            print(f"읽지 못해 메일입력에 그대로 둔 파일: {', '.join(done['읽지못함'])}")
+        if done["같은메일"]:
+            print(f"같은 메일로 보여 읽지 않은 파일은 메일입력에 그대로 두었습니다: {', '.join(done['같은메일'])} — "
+                  "다른 메일이면 그 파일 이름을 정해 따로 읽으세요")
+        if done["임시남음"]:
+            print("임시 폴더를 다 지우지 못했습니다(꺼내 둔 첨부가 다른 프로그램에 열려 있음). 그 첨부를 닫으면 다음에 메일을 읽을 때 지워집니다")
         return 0
     if args.command == "mail-clear":
         from workroom.mail import desk
@@ -1359,7 +1384,7 @@ def _main_errors(args) -> int:
         print(str(e))
         return 1
     except (ConfigError, MarkupError, FactoryError, FactoryDocError, LedgerError, CustomerError, CidnError, TcFillError, TpError,
-            KeyinError, StoreError, TodayError, MailSettingsError, IssueError,
+            KeyinError, StoreError, TodayError, MailSettingsError, IssueError, AccumError,
             ExtractionError,        # 추출 파일 오류
             BookLedgerError) as e:  # 장부(파일 1 · 2 쪽) 오류
         print(str(e))

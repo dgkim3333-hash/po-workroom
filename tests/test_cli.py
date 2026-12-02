@@ -41,7 +41,7 @@ def test_cli_pending_outputs_json(tmp_path, capsys):
     items = json.loads("\n".join(lines[:-1]))
     assert len(items) == 1
     assert items[0]["파일"] == str(pdf) and items[0]["원본파일"] == pdf.name and items[0]["이전상태"] == ""
-    assert set(items[0]) == {"파일", "원본파일", "지문", "이전상태", "읽을파일", "추출파일"}
+    assert set(items[0]) == {"파일", "원본파일", "지문", "이전상태", "읽을파일", "추출파일", "읽은내용있음"}
 
 
 def test_cli_process_first_line(tmp_path, capsys):

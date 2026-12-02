@@ -5,6 +5,7 @@
 - 「뺌」 뒤에는 없다. 「빈 칸 채움」은 출하분이 아니다(이미 이 프로그램이 가진 PO 의 빈 칸만 채운 기록).
 출하기록(이 프로그램이 만든 회차)과 겹치지 않는다: 그 프로그램은 출하기록에 있는 PO 의 수량을 고치지 않는다.
 """
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -14,6 +15,7 @@ from workroom.numbers import exact
 from workroom.records import broken_record, po_key, read_record_csv
 
 EARLIER_DIR, EARLIER_FILE = "보관서류", "기록.csv"
+_SCIENTIFIC = re.compile(r"\d(\.\d+)?[Ee]\+\d+")
 REQUIRED = ["일시", "PO번호", "고객 품목코드", "출하 수량", "한 일"]
 NEW, CHANGED, REMOVED = "새 줄", "새 서류대로 고침", "뺌"
 
@@ -75,7 +77,12 @@ def earlier(data: Path, po_no: str) -> Earlier:
     path = earlier_path(data)
     key = po_key(po_no)
     found, batch = Earlier(), None
-    for row in read_record_csv(path, REQUIRED):
+    rows = read_record_csv(path, REQUIRED)
+    for row in rows:                    # 엑셀로 열어 저장하면 긴 번호가 4.50012E+11 처럼 바뀐다 — 그 PO 를 못 찾아 0 으로 세지 않게 멈춘다
+        for name in ("PO번호", "공장 주문번호"):
+            if _SCIENTIFIC.fullmatch((row.get(name) or "").strip()):
+                raise broken_record(path, f"{name} 칸이 「{row.get(name)}」로 바뀌었습니다 — 엑셀로 열어 저장한 것 같습니다")
+    for row in rows:
         if not key or po_key(row.get("PO번호", "")) != key:
             continue
         what = (row.get("한 일") or "").strip()

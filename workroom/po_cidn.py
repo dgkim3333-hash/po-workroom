@@ -79,18 +79,32 @@ def pending(data: Path) -> list[dict]:
     return rows
 
 
-def _put_aside(data: Path, now: datetime, po_no: str) -> list[str]:
-    """그 PO 의 예전 고객PO기반 CI · DN 파일을 백업 폴더로 옮긴다. 옮긴 이름들. 열려 있으면 CidnError."""
+def _put_aside(data: Path, now: datetime, po_no: str) -> list[tuple[Path, Path]]:
+    """그 PO 의 예전 고객PO기반 CI · DN 파일을 백업 폴더로 옮긴다. (백업 사본, 원래 자리)들.
+    하나라도 열려 있으면 아무것도 옮기지 않고 CidnError."""
+    files = [path for path in _paths(data, po_no) if path.exists()]
+    held = [path.name for path in files if is_locked(path)]
+    if held:
+        raise cidn.CidnError(f"{', '.join(held)} 가 열려 있습니다. 닫고 다시 말씀해 주세요(아무것도 바꾸지 않았습니다)")
     moved = []
-    for path in _paths(data, po_no):
-        if not path.exists():
-            continue
-        if is_locked(path):
-            raise cidn.CidnError(f"{path.name} 가 열려 있습니다. 닫고 다시 말씀해 주세요")
-        backup_copy(path, Path(data) / "백업", now)
+    for path in files:
+        copy = backup_copy(path, Path(data) / "백업", now)
         path.unlink()
-        moved.append(path.name)
+        moved.append((copy, path))
     return moved
+
+
+def _put_back(moved: list[tuple[Path, Path]]) -> None:
+    """옮겼던 예전 파일을 제자리에 되돌린다(다시 만들다 실패했을 때)."""
+    import shutil
+    for copy, path in moved:
+        path.unlink(missing_ok=True)
+        shutil.copy2(copy, path)
+        copy.unlink(missing_ok=True)
+
+
+def _names(moved: list[tuple[Path, Path]]) -> str:
+    return ", ".join(path.name for _, path in moved)
 
 
 def make(repo: Path, extraction: Path, now: datetime, again: bool = False) -> Outcome:
@@ -112,6 +126,12 @@ def make(repo: Path, extraction: Path, now: datetime, again: bool = False) -> Ou
         return Outcome(SKIP, ex.po_no, [f"이미 만들었습니다: {mine.get('파일', xlsx.name)} ({mine.get('일시', '')[:10]}). "
                                         f"다시 만들려면 「PO번호 {ex.po_no} 고객PO기반 CIDN 다시 만들어 줘」라고 하세요"])
     others = [r for fp, r in latest.items() if fp != ex.fingerprint and r.get("상태") == MADE and r.get("PO번호") == ex.po_no]
+    clash = [r for r in latest.values() if r.get("상태") == MADE and r.get("PO번호") != ex.po_no and r.get("파일") == xlsx.name
+             and r.get("원본지문") != ex.fingerprint]
+    if clash:      # 파일 이름에 못 쓰는 글자를 바꾸면 이름이 같아지는 다른 PO번호(A/1 · A:1): 서로의 서류를 밀어내지 않는다
+        return Outcome(CHECK, ex.po_no, [f"사유: 다른 PO번호 {clash[-1].get('PO번호', '')} 의 서류와 파일 이름({xlsx.name})이 같아 만들지 않았습니다. "
+                                         "두 PO번호를 확인하고 대표에게 알려 주세요"])
+    was = mine.get("PO번호", "") if mine.get("상태") == MADE and mine.get("PO번호", "") != ex.po_no else ""   # 다시 읽어 PO번호가 바뀜
     if others and not again:
         return Outcome(CHECK, ex.po_no, [f"사유: 같은 PO번호 {ex.po_no} 로 다른 파일({others[-1].get('원본파일', '')})에서 이미 만들었습니다. "
                                          f"이 파일(수정본 등)로 바꾸려면 「PO번호 {ex.po_no} 고객PO기반 CIDN 다시 만들어 줘」라고 하세요"])
@@ -119,6 +139,8 @@ def make(repo: Path, extraction: Path, now: datetime, again: bool = False) -> Ou
         check_writable(data, PO_BASED)
     except AccumError as e:
         return Outcome(HOLD, ex.po_no, [f"사유: {e}(아무것도 만들지 않았습니다)"])
+    if is_locked(Path(data) / RECORD_FILE):
+        return Outcome(HOLD, ex.po_no, [f"사유: {RECORD_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 말씀해 주세요(아무것도 만들지 않았습니다)"])
     settings = load_settings(data)
     template = data / settings.cidn.template
     if not template.is_file():
@@ -126,23 +148,44 @@ def make(repo: Path, extraction: Path, now: datetime, again: bool = False) -> Ou
     if not cidn.excel_available():
         return Outcome(CHECK, ex.po_no, ["사유: 이 PC 에 엑셀이 없어 CI · DN 을 만들 수 없습니다"])
     notes: list[str] = []
+    moved: list[tuple[Path, Path]] = []
+    kept = "예전 파일은 그대로 두었습니다"
     try:
-        plan = cidn.build_plan(ex, {}, None, settings.cidn.vat)
-        moved = _put_aside(data, now, ex.po_no) if (xlsx.exists() or pdf.exists()) else []
-        if moved and not again and mine.get("상태") != MADE:
-            notes.append(f"기록 없이 남아 있던 파일({', '.join(moved)})을 백업 폴더로 옮기고 만들었습니다")
+        try:
+            plan = cidn.build_plan(ex, {}, None, settings.cidn.vat)
+        except cidn.CidnError as e:
+            if "나눠서" in str(e):       # 고객PO기반은 PO 전체로 한 장이라 나눠 만들 수 없다
+                raise cidn.CidnError(f"품목이 {len(ex.lines)}줄인데 CI · DN 양식은 {cidn.MAX_LINES}줄까지라 고객PO기반 CI · DN 을 "
+                                     "만들 수 없습니다(PO 전체로 한 장만 만듭니다). 대표에게 알려 주세요") from None
+            raise
         address, more = cidn.resolve_address(data, template, ex)
+        moved = _put_aside(data, now, ex.po_no)
+        if was:
+            moved += _put_aside(data, now, was)
+        if moved and not again and mine.get("상태") != MADE:
+            notes.append(f"기록 없이 남아 있던 파일({_names(moved)})을 백업 폴더로 옮기고 만들었습니다")
         notes = list(plan.notes) + more + notes
         cidn.render(template, xlsx, pdf, plan, ex, address, notes)
     except cidn.CidnError as e:
+        if moved:                        # 다시 만들다 실패: 예전 서류를 제자리에 되돌린다(누적 · 기록은 아직 바꾸지 않았다)
+            for path in (xlsx, pdf):
+                path.unlink(missing_ok=True)
+            _put_back(moved)
+            return Outcome(CHECK, ex.po_no, [f"사유: {e}", f"알림: {kept}({_names(moved)})"])
         return Outcome(CHECK, ex.po_no, [f"사유: {e}"])
     try:
         rows = cidn.accum_rows(data, ex, plan, None, xlsx.name, now)
+        if was:
+            remove_rows(data, PO_BASED, now, was)      # 다시 읽어 PO번호가 바뀌었다: 예전 번호의 줄을 뺀다
         add_rows(data, PO_BASED, now, rows)            # 같은 PO번호의 예전 줄은 바뀐다
     except AccumError as e:
         for path in (xlsx, pdf):
             path.unlink(missing_ok=True)
-        return Outcome(HOLD, ex.po_no, [f"사유: {e}(만든 파일을 지웠습니다. 아무것도 남기지 않았습니다)"])
+        _put_back(moved)
+        return Outcome(HOLD, ex.po_no, [f"사유: {e}(만든 파일을 지웠습니다. {kept})" if moved
+                                        else f"사유: {e}(만든 파일을 지웠습니다. 아무것도 남기지 않았습니다)"])
+    if was:
+        notes.append(f"전에는 PO번호 {was} 로 만들었습니다. 그 서류는 백업 폴더로 옮기고 누적 파일의 그 줄을 뺐습니다")
     for other in others:                               # 같은 PO번호의 먼저 파일은 이 파일로 바뀌었다
         _record(data, now, other.get("원본파일", ""), other.get("원본지문", ""), ex.po_no, xlsx.name, REPLACED)
     _record(data, now, ex.source, ex.fingerprint, ex.po_no, xlsx.name, MADE)
@@ -169,15 +212,18 @@ def cancel(repo: Path, po_no: str, now: datetime) -> str:
     made = [r for r in _latest(data).values() if r.get("상태") == MADE and r.get("PO번호") == po_no]
     if not made:
         raise cidn.CidnError(f"PO번호 {po_no} 로 고객PO기반 CI · DN 을 만든 기록이 없습니다")
-    try:
+    held = [path.name for path in _paths(data, po_no) if path.exists() and is_locked(path)]
+    if held or is_locked(Path(data) / RECORD_FILE):
+        raise cidn.CidnError(f"{', '.join(held) or RECORD_FILE} 가 열려 있습니다. 닫고 다시 말씀해 주세요(취소하지 않았습니다)")
+    try:                                 # 누적을 먼저 고친다 — 못 고치면 파일을 옮기지 않은 채 멈춘다
         check_writable(data, PO_BASED)
+        taken = remove_rows(data, PO_BASED, now, po_no)
     except AccumError as e:
         raise cidn.CidnError(f"{e}(취소하지 않았습니다)") from None
     moved = _put_aside(data, now, po_no)
-    taken = remove_rows(data, PO_BASED, now, po_no)
     for row in made:
         _record(data, now, row.get("원본파일", ""), row.get("원본지문", ""), po_no, row.get("파일", ""), CANCELLED)
-    return (f"PO {po_no} 의 고객PO기반 CI · DN 을 취소했습니다(파일 {', '.join(moved) or '없음'} → 백업 폴더 · "
+    return (f"PO {po_no} 의 고객PO기반 CI · DN 을 취소했습니다(파일 {_names(moved) or '없음'} → 백업 폴더 · "
             f"{PO_BASED.file} 에서 {taken}줄을 뺌). 다시 만들 수 있습니다")
 
 

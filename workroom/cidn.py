@@ -31,7 +31,7 @@ from workroom.extraction import SHORT_KEY, Extraction, Unreadable, load_extracti
 from workroom.juso import has_hangul, two_lines
 from workroom.markup import item_code, part_key
 from workroom.numbers import EXCEL_DIGITS, exact, significant_digits
-from workroom.cidn_accum import FACTORY, AccumError, AccumRow, add_rows, check_writable, remove_rows
+from workroom.cidn_accum import FACTORY, AccumError, AccumRow, add_rows, check_writable, remove_above, remove_rows, stray_rows
 from workroom.earlier import EarlierError, earlier
 from workroom.po_ledger import ACCUM_FILE, ledger_path, resync_po
 from workroom.records import append_record_csv, broken_record, read_record_csv, rewrite_record_csv, safe_name, success_by_po
@@ -742,6 +742,10 @@ def make_cidn(repo: Path, po_no: str, quantities: dict[str, Decimal] | None, now
             return _finish_round(data, now, ex, again, rounds, settings.cidn.file_name)
     plan = build_plan(ex, shipped, quantities, settings.cidn.vat)
     round_no = rounds + 1
+    try:                                # 출하기록에 없는 회차의 누적 줄(앞 실행이 누적까지 쓰고 꺼짐)은 남기지 않는다(검토 12-02)
+        remove_above(data, FACTORY, now, po_no, rounds)
+    except AccumError as e:
+        raise CidnError(f"{e}(아무것도 만들지 않았습니다)") from None
     stem = round_stem(settings.cidn.file_name, po_no, round_no)
     xlsx, pdf = data / CIDN_OUT / f"{stem}.xlsx", data / CIDN_OUT / f"{stem}.pdf"
     if is_locked(data / SHIP_FILE):
@@ -818,11 +822,16 @@ def render(template: Path, xlsx: Path, pdf: Path, plan: CidnPlan, ex: Extraction
 
 def accum_rows(data: Path, ex: Extraction, plan: CidnPlan, round_no: "int | None", file_name: str, now: datetime) -> list[AccumRow]:
     """만든 서류의 품목마다 누적 파일 한 줄. 고객은 고객표의 약칭(없으면 PO 의 고객 이름), 날짜는 만든 날."""
-    from workroom.customers import CUSTOMER_FILE, load_customers, short_name
+    from workroom.customers import CUSTOMER_FILE, load_customers, short_name, similar_name
     try:
-        short = short_name(load_customers(Path(data) / CUSTOMER_FILE), ex.customer)
+        table = Path(data) / CUSTOMER_FILE
+        short = short_name(load_customers(table), ex.customer)
+        english = " ".join(ex.extra.get("고객영문명", "").split())
+        if short and similar_name(table, ex.customer, english) is not None:
+            short = None                # 짧은 글자에만 맞은 다른 회사일 수 있다 — 그 약칭을 쓰지 않는다(CI · DN 주소와 같은 판단)
     except Exception:
         short = None
+    short = short or planned_short(ex)
     return [AccumRow(now.date(), short or ex.customer, ex.po_no, round_no, line.part, line.desc, line.qty, line.price, line.amount, file_name)
             for line in plan.lines]
 
@@ -924,14 +933,24 @@ def cancel_last_cidn(repo: Path, po_no: str, now: datetime) -> str:
     locked = [p.name for p in list(files) + [path, ledger_path(data), data / FACTORY_RECORD] if is_locked(p)]
     if locked:
         raise CidnError(f"열려 있는 파일이 있어 취소하지 못했습니다: {', '.join(sorted(locked))}. 닫고 다시 하세요")
-    try:
+    try:                                # 누적을 먼저 고친다 — 못 고치면 아무것도 지우지 않은 채 멈춘다(검토 12-02)
         check_writable(data, FACTORY)
+        stray = stray_rows(data, FACTORY, po_no, last)       # 출하기록에 없는 회차(만들다 멈춤)의 줄
+        orphans = [p for name in dict.fromkeys(r.file for r in stray) if name
+                   for p in (made_path(data, name), made_path(data, name).with_suffix(".pdf")) if p.exists()]
+        held = [p.name for p in orphans if is_locked(p)]
+        if held:
+            raise CidnError(f"열려 있는 파일이 있어 취소하지 못했습니다: {', '.join(sorted(held))}. 닫고 다시 하세요")
+        taken = remove_rows(data, FACTORY, now, po_no, last)  # 예전에 만든 회차는 누적에 없다(뺄 것이 없으면 0)
+        taken += remove_above(data, FACTORY, now, po_no, last)
     except AccumError as e:
         raise CidnError(f"{e}(취소하지 않았습니다)") from None
     backup_copy(path, data / "백업", now)
     for file in sorted(files):
         file.unlink(missing_ok=True)
-    taken = remove_rows(data, FACTORY, now, po_no, last)      # 예전에 만든 회차는 누적에 없다(뺄 것이 없으면 0)
+    for file in orphans:                # 만들다 멈춘 회차가 남긴 파일은 백업 폴더로
+        backup_copy(file, data / "백업", now)
+        file.unlink(missing_ok=True)
     lines = [f"PO {po_no} 의 {last}회차 CI · DN 을 취소했습니다(파일을 지우고 출하기록에서 뺌, 출하기록 백업: 백업 폴더). "
              "이제 다시 만들 수 있습니다"]
     if taken:
