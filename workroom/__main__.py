@@ -16,6 +16,7 @@
   check-factory           공장코드표 점검
   markup-add 코드=율[:분류] ... [--source 출처]   마크업표에 없는 품목을 새 줄로 넣기(있는 값은 바꾸지 않음, 넣기 전 백업)
   factory-add 품목코드=공장코드[:사양코드] ... [--source 출처]   공장코드표에 없는 품목을 넣고 키인 파일 · PO누적의 빈 칸도 채우기(있는 값은 바꾸지 않음, 백업 후)
+  factory-items           공장코드표의 빈 Item 칸을 지금까지 정리한 PO 에 적힌 품목으로 채움(품목코드 칸에 붙어 온 것 · 품명 칸의 첫 낱말). 적혀 있는 Item 은 바꾸지 않음(백업 뒤)
   factory-drop <품목코드> ...   공장코드표에서 그 품목코드의 줄을 지움(백업 뒤 · 사용자가 「지워」라고 한 줄만 — check-factory 의 「지울 수 있는 줄」). 그 공장코드가 PO누적에 적힌 PO 를 알려 줌
   factory-missing         키인 파일 · PO누적에서 「공장코드 없음」인 품목코드 목록(품목마다 한 줄 · 어느 PO 인지)
   factory-history [--count 10] [--odd]   T&C이력 파일의 품목코드 중 공장코드표에 없는 것(최근 PO 순 · 이번 묶음). --odd 면 모양이 애매해 뺀 것
@@ -238,6 +239,7 @@ def _parser() -> argparse.ArgumentParser:
     cidn = sub.add_parser("cidn")
     cidn.add_argument("po_no")
     cidn.add_argument("--qty", nargs="*", default=None, metavar="품목코드=수량")
+    sub.add_parser("factory-items")
     fdrop = sub.add_parser("factory-drop")
     fdrop.add_argument("codes", nargs="+", metavar="품목코드")
     sub.add_parser("po-cidn-pending")
@@ -486,8 +488,8 @@ def _factory_add(repo: Path, args, now: datetime) -> int:
     # ④-2 고객 PO 에 「품목-품목코드」로 적혀 온 품목(Item): 공장코드를 나중에 넣은 줄에도 적는다(PO누적에 적힌 글에서)
     try:
         from workroom.factory_codes import note_items
-        from workroom.markup import item_prefix
-        pairs = [(item_prefix(row.part), row.part) for row in read_ledger(data) if item_code(row.part) in keys and item_prefix(row.part)]
+        from workroom.items import known_items       # PO누적의 글 + 정리한 PO 의 읽어 둔 내용(품명 칸)
+        pairs = [(item, part) for item, part in known_items(data) if item_code(part) in keys]
         written: list[str] = []
         for line in note_items(factory_path, pairs, now, data / "백업", written):
             print(f"알림: {line}")
@@ -765,6 +767,27 @@ def _run(args) -> int:
             if len(differ) > 20:
                 print(f"  외 {len(differ) - 20}줄")
         return 0
+    if args.command == "factory-items":
+        from workroom.factory_codes import keeps_old_shape, note_items
+        from workroom.items import known_items
+        data = data_folder(repo)
+        load_factory(data / FACTORY_FILE)          # 고쳐야 할 표면 여기서 멈춘다
+        written: list[str] = []
+        told = note_items(data / FACTORY_FILE, known_items(data), now, data / "백업", written)
+        if written:
+            print(f"결과: {len(written)}줄의 Item 칸을 채웠습니다")
+            print("  " + ", ".join(written))
+            print(f"지금까지 정리한 PO 에 적힌 품목입니다. 고치기 전 표는 백업 폴더에 있습니다({FACTORY_FILE})")
+        elif any("열려" in line or "쓰지 못했습니다" in line for line in told):
+            print("결과: Item 칸을 채우지 못했습니다")
+        else:
+            print("결과: 채울 Item 칸이 없습니다")
+        for line in told:
+            print(f"알림: {line}")
+        why = keeps_old_shape(data / FACTORY_FILE)
+        if why:
+            print(f"알림: {FACTORY_FILE} 에 {' · '.join(why)}이(가) 있어 표의 모양은 그대로 두었습니다. 그런 표에는 Item 칸을 넣지 않습니다")
+        return 1 if (not written and any("열려" in line or "쓰지 못했습니다" in line for line in told)) else 0
     if args.command == "factory-drop":
         from workroom.factory_codes import drop_codes
         from workroom.markup import item_code

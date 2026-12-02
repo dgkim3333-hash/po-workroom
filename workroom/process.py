@@ -462,8 +462,8 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
         notes.append(f"{ACCUM_FILE} 에 이 PO 의 품목 {len(new_rows)}줄을 더했습니다")
         try:        # PO 에 「품목-품목코드」로 적혀 온 품목(Item)을 공장코드표의 Item 칸에 적어 둔다(빈 칸일 때만 · 설계 「코드 이름」)
             from workroom.factory_codes import note_items
-            from workroom.markup import item_prefix
-            pairs = [(item_prefix(d.line.part), d.line.part) for d in result.deducted if item_prefix(d.line.part)]
+            from workroom.markup import item_from       # 품목코드 칸에 붙어 온 것, 없으면 품명 칸의 첫 낱말에서
+            pairs = [(item_from(d.line.part, d.line.desc), d.line.part) for d in result.deducted if item_from(d.line.part, d.line.desc)]
             written: list[str] = []
             notes.extend(note_items(data / FACTORY_FILE, pairs, now, data / "백업", written))
             if written:

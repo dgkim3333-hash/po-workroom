@@ -83,6 +83,21 @@ def item_prefix(value) -> str:
     return ""
 
 
+def item_from(part, desc) -> str:
+    """그 줄의 품목(Item): 품목코드 칸에 「품목-품목코드」로 붙어 왔으면 그 앞부분, 아니면 품명 칸의 첫 낱말에서 찾는다.
+
+    고객 PO 가 품명 칸을 「품목-품목코드 설명」으로 적고 규격 칸에 품목코드만 적는 경우가 있다(2026-12-02 대표 PC 의 실제 PO).
+    품명 칸의 첫 낱말이 「품목-품목코드」 모양이고 그 품목코드가 이 줄의 품목코드와 같을 때만 본다(다르면 다른 물건의 이름일 수 있다).
+    없으면 빈 글자."""
+    found = item_prefix(part)
+    if found:
+        return found
+    words = str(desc).split() if desc is not None and not isinstance(desc, bool) else []
+    if words and item_prefix(words[0]) and item_code(words[0]) == item_code(part):
+        return item_prefix(words[0])
+    return ""
+
+
 def _looks_like_code(text: str) -> bool:
     return len(text) == CODE_LENGTH and any(ch.isdigit() for ch in text)
 
