@@ -12,8 +12,9 @@ from datetime import datetime
 from pathlib import Path
 
 import openpyxl
+from openpyxl.cell.cell import MergedCell
 from openpyxl.styles import Font
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 
 from workroom.backup import backup_copy
 from workroom.markup import AddReport, item_code
@@ -97,6 +98,10 @@ def load_factory(path: Path) -> dict[str, FactoryCode]:
     header = [canon(_text(v)) for v in (rows[0] if rows else [])]      # 옛 칸 이름의 표도 읽는다
     if CUSTOMER_COLUMN not in header or FACTORY_COLUMN not in header:
         raise FactoryError(f"{FACTORY_FILE} 첫 줄(머리글)에 '{CUSTOMER_COLUMN}' 와 '{FACTORY_COLUMN}' 열이 있어야 합니다.")
+    twice = [name for name in (CUSTOMER_COLUMN, FACTORY_COLUMN, SPEC_COLUMN) if header.count(name) > 1]
+    if twice:        # 옛 이름과 새 이름의 칸이 함께 있으면 어느 칸이 맞는지 알 수 없다
+        raise FactoryError(f"{FACTORY_FILE} 첫 줄(머리글)에 같은 뜻의 칸이 둘 있습니다({', '.join(twice)} — 옛 이름의 칸과 새 이름의 칸이 "
+                           "함께 있는지 보세요). 한 칸만 남기고 다시 하세요")
     cust_at, fact_at = header.index(CUSTOMER_COLUMN), header.index(FACTORY_COLUMN)
     spec_at = header.index(SPEC_COLUMN) if SPEC_COLUMN in header else None
 
@@ -209,39 +214,107 @@ def _locked(path: Path) -> bool:
     return excel_out.is_locked(path)
 
 
+def _special(ws) -> list[str]:
+    """칸을 끼워 넣으면 어긋나는 엑셀 기능이 이 통합 문서에 있는지. 있으면 그 이름들(없으면 빈 목록).
+
+    openpyxl 의 칸 끼워 넣기는 값만 옮긴다. 표 서식의 범위 · 병합 · 필터 · 데이터 유효성 · 조건부 서식 · 수식은 옛 자리에 남아
+    엑셀에서 열리지 않거나(표 서식) 다른 칸에 걸린다(검토 2026-12-02). 그런 표는 모양을 바꾸지 않는다.
+    """
+    found: list[str] = []
+    if ws.tables:
+        found.append("표 서식")
+    if ws.merged_cells.ranges:
+        found.append("병합한 칸")
+    if ws.auto_filter.ref:
+        found.append("필터")
+    if ws.data_validations is not None and ws.data_validations.dataValidation:
+        found.append("데이터 유효성")
+    if len(ws.conditional_formatting):
+        found.append("조건부 서식")
+    book = ws.parent
+    if any(cell.data_type == "f" for sheet in book.worksheets for row in sheet.iter_rows() for cell in row):
+        found.append("수식")
+    if len(book.defined_names) or any(sheet.print_area for sheet in book.worksheets):
+        found.append("이름 정의 · 인쇄 영역")
+    return found
+
+
+def _is_new_shape(ws) -> bool:
+    raw = [str(c.value).strip() for c in ws[1] if c.value is not None]
+    return ITEM_COLUMN in raw and FACTORY_ITEM_COLUMN in raw and all(canon(name) == name for name in raw)
+
+
+def keeps_old_shape(path: Path) -> list[str]:
+    """이 표가 옛 모양인데 엑셀 기능 때문에 새 모양으로 바꾸지 않는 표면 그 까닭들(아니면 빈 목록). 읽기만 한다."""
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(Path(path).read_bytes()))
+    except Exception:
+        return []
+    try:
+        ws = wb.worksheets[0]
+        return [] if _is_new_shape(ws) else _special(ws)
+    finally:
+        wb.close()
+
+
+def _insert_column(ws, at: int, name: str) -> None:
+    """at 자리에 빈 칸을 끼워 넣고 머리글을 적는다. 칸 너비 · 숨김 · 틀 고정이 제 칸을 따라가게 한다."""
+    dims: dict[int, tuple] = {}
+    last = max(ws.max_column, at) + 1
+    for key, dim in list(ws.column_dimensions.items()):
+        low = dim.min or column_index_from_string(key)
+        for n in range(low, min(dim.max or low, last) + 1):      # 엑셀이 저장한 표는 같은 너비의 칸이 한 묶음(min~max)이다
+            dims[n] = (dim.width, bool(dim.hidden))
+    ws.insert_cols(at)
+    for key in list(ws.column_dimensions.keys()):
+        del ws.column_dimensions[key]
+    for n, (width, hidden) in dims.items():
+        dim = ws.column_dimensions[get_column_letter(n + 1 if n >= at else n)]
+        if width is not None:
+            dim.width = width
+        dim.hidden = hidden
+    ws.column_dimensions[get_column_letter(at)].width = _WIDTHS[name]
+    ws.cell(1, at, name).font = Font(bold=True)
+    pane = ws.freeze_panes
+    if pane:
+        letters = "".join(ch for ch in pane if ch.isalpha())
+        frozen = column_index_from_string(letters)
+        if at < frozen:                                 # 고정한 칸들 사이에 끼워 넣었으면 고정 자리를 한 칸 민다
+            ws.freeze_panes = f"{get_column_letter(frozen + 1)}{pane[len(letters):]}"
+
+
 def _upgrade(ws) -> dict[str, int]:
     """시트를 지금 모양으로 맞추고 칸 이름 → 칸 번호를 돌려준다(쓰기 전에 부른다 · 설계 「코드 이름」).
 
     옛 칸 이름을 새 이름으로 바꾸고, 없으면 Item 칸(Item Code 바로 앞) · Factory Item 칸(Factory Code 바로 앞)을 끼워 넣고,
     Spec Code · 출처 · 넣은 날 · 확인 칸을 끝에 더한다. Factory Item 은 Factory Code 로 다시 채운다(계산되는 칸).
+
+    표 서식 · 병합 · 필터 · 수식 같은 엑셀 기능이 있는 표(_special)는 머리글도 칸 자리도 바꾸지 않는다 — 옛 이름 그대로 읽고 쓴다.
+    그때 돌려주는 것에는 Item · Factory Item 칸이 없을 수 있다(쓰는 쪽이 있을 때만 쓴다).
     """
     def header() -> list[str]:
         return [canon(c.value) for c in ws[1]]
 
-    for cell in ws[1]:
-        if cell.value is not None and canon(cell.value) != str(cell.value):
-            cell.value = canon(cell.value)
-    for new, before in ((ITEM_COLUMN, CUSTOMER_COLUMN), (FACTORY_ITEM_COLUMN, FACTORY_COLUMN)):
-        if new in header():
-            continue
-        at = header().index(before) + 1
-        widths = {n: ws.column_dimensions[get_column_letter(n)].width for n in range(at, ws.max_column + 1)}
-        ws.insert_cols(at)
-        for n, width in widths.items():                # 끼워 넣은 칸 뒤의 너비를 한 칸씩 민다
-            ws.column_dimensions[get_column_letter(n + 1)].width = width
-        ws.column_dimensions[get_column_letter(at)].width = _WIDTHS[new]
-        ws.cell(1, at, new).font = Font(bold=True)
+    if not _special(ws):
+        for cell in ws[1]:
+            if cell.value is not None and canon(cell.value) != str(cell.value):
+                cell.value = canon(cell.value)
+        for new, before in ((ITEM_COLUMN, CUSTOMER_COLUMN), (FACTORY_ITEM_COLUMN, FACTORY_COLUMN)):
+            if new not in header():
+                _insert_column(ws, header().index(before) + 1, new)
     names_now = header()
-    for column in (SPEC_COLUMN, SOURCE_COLUMN, DATE_COLUMN, NOTE_COLUMN):
+    for column in (SPEC_COLUMN, DESC_COLUMN, SOURCE_COLUMN, DATE_COLUMN, NOTE_COLUMN):      # 보관 서류 읽기와 같은 칸들
         if column not in names_now:
             names_now.append(column)
             ws.cell(1, len(names_now), column).font = Font(bold=True)
     at = {column: names_now.index(column) + 1 for column in names_now if column}
-    for r in range(2, ws.max_row + 1):
-        code = _text(ws.cell(r, at[FACTORY_COLUMN]).value)
-        if code or ws.cell(r, at[FACTORY_ITEM_COLUMN]).value not in (None, ""):
-            cell = ws.cell(r, at[FACTORY_ITEM_COLUMN], factory_item(code) or None)
-            cell.number_format = "@"
+    if FACTORY_ITEM_COLUMN in at:
+        for r in range(2, ws.max_row + 1):
+            code = _text(ws.cell(r, at[FACTORY_COLUMN]).value)
+            cell = ws.cell(r, at[FACTORY_ITEM_COLUMN])
+            if code or cell.value not in (None, ""):
+                cell.value = factory_item(code) or None       # `-` 가 없는 공장코드면 비운다
+                cell.number_format = "@"
     return at
 
 
@@ -313,8 +386,10 @@ def note_items(path: Path, pairs: "list[tuple[str, str]]", now: datetime, backup
     try:
         wb, ws, at = _open_for_write(path)
     except FactoryError as e:
-        return told + [f"{e}({FACTORY_FILE} 의 Item 칸에 품목을 적지 못했습니다. 다음에 그 PO 를 정리할 때 적습니다)"]
+        return told + [f"{e}({FACTORY_FILE} 의 Item 칸에 품목을 적지 못했습니다. 다음에 같은 품목이 든 PO 를 정리할 때 적습니다)"]
     try:
+        if ITEM_COLUMN not in at:                   # 표 서식 · 병합 · 수식이 있어 모양을 바꾸지 않는 표: Item 칸이 없다
+            return told
         keys = {item_code(code): item for code, item in todo}
         for r in range(2, ws.max_row + 1):
             item = keys.get(item_code(_text(ws.cell(r, at[CUSTOMER_COLUMN]).value)))
@@ -338,9 +413,11 @@ def droppable_rows(path: Path) -> list[tuple[str, str, str, str]]:
 
 
 def drop_codes(path: Path, codes: list[str], now: datetime, backup_dir: Path) -> list[tuple[str, str]]:
-    """사용자가 고른 품목코드의 줄을 표에서 지운다(백업 뒤). 지운 (품목코드, 공장코드)들.
+    """사용자가 고른 품목코드의 「지울 수 있는 줄」을 표에서 지운다(백업 뒤). 지운 (품목코드, 공장코드)들.
 
-    표에 없는 품목코드가 하나라도 있으면 아무것도 지우지 않고 FactoryError. 엑셀에 열려 있어도 FactoryError.
+    지울 수 있는 줄 = 출처가 「캡처」이고 「확인」 칸에 「확인 필요」가 남은 줄(droppable_rows 와 같은 조건). 사람이 확인한 줄 · 서류로
+    넣은 줄은 이 명령으로 지우지 않는다(품목코드를 한 글자 잘못 말해 진짜 줄이 사라지지 않게 — 검토 2026-12-02).
+    표에 없거나 지울 수 있는 줄이 없는 품목코드가 하나라도 있으면 아무것도 지우지 않고 FactoryError. 엑셀에 열려 있어도 FactoryError.
     """
     path = Path(path)
     table = load_factory(path)
@@ -350,11 +427,26 @@ def drop_codes(path: Path, codes: list[str], now: datetime, backup_dir: Path) ->
         raise FactoryError(f"{FACTORY_FILE} 에 없는 품목코드입니다: {', '.join(missing)}. 아무것도 지우지 않았습니다")
     wb, ws, at = _open_for_write(path)
     try:
-        gone: list[tuple[str, str]] = []
-        for r in range(ws.max_row, 1, -1):
+        hits: dict[str, list[int]] = {key: [] for key in keys}
+        for r in range(2, ws.max_row + 1):
             code = _text(ws.cell(r, at[CUSTOMER_COLUMN]).value)
-            if code and item_code(code) in keys:
-                gone.append((code, _text(ws.cell(r, at[FACTORY_COLUMN]).value)))
+            key = item_code(code) if code else None
+            if key in hits and _text(ws.cell(r, at[SOURCE_COLUMN]).value) == "캡처" and UNCONFIRMED in _text(ws.cell(r, at[NOTE_COLUMN]).value):
+                hits[key].append(r)
+        kept = [code for code in dict.fromkeys(codes) if not hits[item_code(code)]]
+        if kept:
+            raise FactoryError(f"지울 수 있는 줄이 아닙니다: {', '.join(kept)} (출처가 「캡처」이고 「확인」 칸에 「확인 필요」가 남은 줄만 "
+                               f"지웁니다). 아무것도 지우지 않았습니다. 그 줄을 정말 지우려면 엑셀에서 {FACTORY_FILE} 를 열어 직접 지우세요")
+        gone: list[tuple[str, str]] = []
+        special = bool(_special(ws))
+        for r in sorted((r for rows in hits.values() for r in rows), reverse=True):
+            gone.append((_text(ws.cell(r, at[CUSTOMER_COLUMN]).value), _text(ws.cell(r, at[FACTORY_COLUMN]).value)))
+            if special:                                 # 줄을 빼면 표 서식의 범위 · 병합 · 유효성이 어긋난다: 그 줄의 칸만 비운다
+                for c in range(1, ws.max_column + 1):
+                    cell = ws.cell(r, c)
+                    if not isinstance(cell, MergedCell):
+                        cell.value = None
+            else:
                 ws.delete_rows(r)
         backup_copy(path, backup_dir, now)
         _save_table(wb, path)
@@ -417,14 +509,28 @@ def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now:
         ws.freeze_panes = "A2"
     try:
         at = _upgrade(ws)                              # 옛 칸 이름 · 옛 순서의 표는 여기서 새 모양이 된다
-        last = max((r for r in range(1, ws.max_row + 1)
-                    if any(ws.cell(r, at[c]).value not in (None, "") for c in (CUSTOMER_COLUMN, FACTORY_COLUMN))), default=1)
-        for offset, (customer, factory, spec) in enumerate(fresh, start=1):
-            row_no = last + offset
+        last = max((r for r in range(1, ws.max_row + 1)      # 메모만 있는 줄도 표의 줄이다: 새 줄은 그 아래에 적는다
+                    if any(ws.cell(r, c).value not in (None, "") for c in range(1, ws.max_column + 1))), default=1)
+        waiting: dict[str, int] = {}                    # 품목코드만 적어 두고 공장코드는 빈 줄: 그 줄을 채운다(줄을 또 만들지 않는다)
+        for r in range(2, last + 1):
+            code = _text(ws.cell(r, at[CUSTOMER_COLUMN]).value)
+            if code and not _text(ws.cell(r, at[FACTORY_COLUMN]).value):
+                waiting.setdefault(item_code(code), r)
+        offset = 0
+        for customer, factory, spec in fresh:
+            row_no = waiting.pop(item_code(customer), None)
+            fill_only = row_no is not None
+            if row_no is None:
+                offset += 1
+                row_no = last + offset
             for column, value in ((CUSTOMER_COLUMN, customer), (FACTORY_ITEM_COLUMN, factory_item(factory) or None),
                                   (FACTORY_COLUMN, factory), (SPEC_COLUMN, spec or None),
                                   (SOURCE_COLUMN, source), (DATE_COLUMN, f"{now:%Y-%m-%d}"),
                                   (NOTE_COLUMN, note if note is not None else f"자동 입력({source}) {now:%Y-%m-%d}, 확인 필요")):
+                if column not in at:                # 모양을 바꾸지 않는 표에는 Factory Item 칸이 없다
+                    continue
+                if fill_only and (column == CUSTOMER_COLUMN or _text(ws.cell(row_no, at[column]).value)):
+                    continue                        # 기다리던 줄: 있는 글은 그대로 둔다
                 cell = ws.cell(row_no, at[column], value)
                 if column in _CODE_COLUMNS:
                     cell.number_format = "@"          # 글자 칸: 앞자리 0 이 지켜진다

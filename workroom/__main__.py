@@ -15,11 +15,11 @@
   check-markup            마크업표 점검
   check-factory           공장코드표 점검
   markup-add 코드=율[:분류] ... [--source 출처]   마크업표에 없는 품목을 새 줄로 넣기(있는 값은 바꾸지 않음, 넣기 전 백업)
-  factory-add 고객코드=공장코드[:사양코드] ... [--source 출처]   공장코드표에 없는 품목을 넣고 키인 파일 · PO누적의 빈 칸도 채우기(있는 값은 바꾸지 않음, 백업 후)
+  factory-add 품목코드=공장코드[:사양코드] ... [--source 출처]   공장코드표에 없는 품목을 넣고 키인 파일 · PO누적의 빈 칸도 채우기(있는 값은 바꾸지 않음, 백업 후)
   factory-drop <품목코드> ...   공장코드표에서 그 품목코드의 줄을 지움(백업 뒤 · 사용자가 「지워」라고 한 줄만 — check-factory 의 「지울 수 있는 줄」). 그 공장코드가 PO누적에 적힌 PO 를 알려 줌
   factory-missing         키인 파일 · PO누적에서 「공장코드 없음」인 품목코드 목록(품목마다 한 줄 · 어느 PO 인지)
   factory-history [--count 10] [--odd]   T&C이력 파일의 품목코드 중 공장코드표에 없는 것(최근 PO 순 · 이번 묶음). --odd 면 모양이 애매해 뺀 것
-  factory-notfound <고객품목코드> ... --reason 이유   회사 시스템에 없다고 사용자가 말한 코드를 공장코드못찾음.csv 에 기록(factory-history 에서 뺌)
+  factory-notfound <품목코드> ... --reason 이유   회사 시스템에 없다고 사용자가 말한 코드를 공장코드못찾음.csv 에 기록(factory-history 에서 뺌)
   po-cidn-pending         PO입력 의 PDF 가운데 아직 고객PO기반 CI · DN 을 만들지 않은 것(JSON: 읽을파일 · 추출파일 · 읽은내용있음) + 「대기 n건」
   po-cidn <추출JSON> [--again]   고객 PO 만으로 고객 CI · DN 을 만듦(회사 안에서 쓰는 서류 · PO 전체 수량 · 고객PO기반 CIDN출력 + 고객PO기반 CIDN누적). 첫 줄 「결과: 만듦|건너뜀|확인필요|보류」. PO누적 · 출하기록은 건드리지 않음
   po-cidn-cancel <PO번호>  그 PO 의 고객PO기반 CI · DN 을 취소(파일은 백업 폴더로 · 누적의 줄을 뺌)
@@ -184,7 +184,7 @@ def _parser() -> argparse.ArgumentParser:
     fh.add_argument("--count", type=int, default=10)
     fh.add_argument("--odd", action="store_true")
     fnf = sub.add_parser("factory-notfound")
-    fnf.add_argument("codes", nargs="+", metavar="고객품목코드")
+    fnf.add_argument("codes", nargs="+", metavar="품목코드")
     fnf.add_argument("--reason", required=True)
     sub.add_parser("mail-take")
     mr = sub.add_parser("mail-read")
@@ -233,7 +233,7 @@ def _parser() -> argparse.ArgumentParser:
     smr.add_argument("--reason", default="")
     sub.add_parser("site-wait")
     fadd = sub.add_parser("factory-add")
-    fadd.add_argument("entries", nargs="+", metavar="고객코드=공장코드[:사양코드]")
+    fadd.add_argument("entries", nargs="+", metavar="품목코드=공장코드[:사양코드]")
     fadd.add_argument("--source", default="직접 입력")
     cidn = sub.add_parser("cidn")
     cidn.add_argument("po_no")
@@ -483,6 +483,18 @@ def _factory_add(repo: Path, args, now: datetime) -> int:
 
         update_ledger(data, now, fill)
         print(f"{ACCUM_FILE}: {count}줄의 공장코드 · 사양 코드를 채웠습니다")
+    # ④-2 고객 PO 에 「품목-품목코드」로 적혀 온 품목(Item): 공장코드를 나중에 넣은 줄에도 적는다(PO누적에 적힌 글에서)
+    try:
+        from workroom.factory_codes import note_items
+        from workroom.markup import item_prefix
+        pairs = [(item_prefix(row.part), row.part) for row in read_ledger(data) if item_code(row.part) in keys and item_prefix(row.part)]
+        written: list[str] = []
+        for line in note_items(factory_path, pairs, now, data / "백업", written):
+            print(f"알림: {line}")
+        if written:
+            print(f"{FACTORY_FILE} 의 Item 칸에 품목을 적었습니다: {', '.join(written)}")
+    except Exception:       # Item 칸은 덤이다. 못 적어도 공장코드 넣기는 끝난 것이다
+        pass
     # ⑤ 사양 칸만 빈 줄을 채우고, 그래서 이제 맞는 기다리던 TP 를 넣는다(검증2 P4 — 다시 처리 없이, T&C 는 그대로)
     from workroom.tp import refresh_and_retry
     for line in refresh_and_retry(data, now):
@@ -728,7 +740,11 @@ def _run(args) -> int:
             shown = ", ".join(f"{customer} → {factory}" for customer, factory, _, _ in loose[:10])
             print("  " + shown + (f" 외 {len(loose) - 10}개" if len(loose) > 10 else ""))
             print("  회사 시스템의 값과 같은지 확인한 줄은 엑셀에서 「확인」 칸의 글을 지우세요. 시험용으로 넣은 값이면 그 줄을 지우세요.")
-        from workroom.factory_codes import droppable_rows
+        from workroom.factory_codes import droppable_rows, keeps_old_shape
+        why = keeps_old_shape(data_folder(repo) / FACTORY_FILE)
+        if why:         # 엑셀 기능이 있는 옛 모양 표: 칸을 끼워 넣으면 어긋나므로 모양을 바꾸지 않는다(읽고 쓰는 데는 문제없다)
+            print(f"알림: {FACTORY_FILE} 에 {' · '.join(why)}이(가) 있어 표의 모양(머리글 · 칸 자리)은 그대로 두었습니다. Item · Factory Item "
+                  "칸은 넣지 않습니다. 읽고 쓰는 데는 문제없습니다")
         fake = droppable_rows(data_folder(repo) / FACTORY_FILE)
         if fake:        # 출처가 캡처이고 아직 확인하지 않은 줄: 시험 때 넣은 가짜 값이면 지운다(사용자가 고른 것만 · factory-drop)
             print(f"지울 수 있는 줄 {len(fake)}개(출처가 「캡처」이고 아직 확인하지 않은 줄 — 시험용 가짜 값이면 지우세요. 진짜 값이면 "

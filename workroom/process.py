@@ -613,11 +613,13 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
         except LedgerError as e:
             return f"{e}. 아무것도 바꾸지 않았습니다"
     accum_removed = 0
+    orders: list[str] = []          # 그 PO 에 적혀 있던 공장 PO 번호: 줄과 함께 지워지므로 알려 준다
     if accum.exists():
         def drop(rows):
             kept = [r for r in rows if r.po_no != po_no]
             nonlocal accum_removed
             accum_removed = len(rows) - len(kept)
+            orders.extend(dict.fromkeys(r.factory_order for r in rows if r.po_no == po_no and r.factory_order))
             return kept
         try:
             update_ledger(data, now, drop)
@@ -654,4 +656,7 @@ def reprocess(repo: Path, po_no: str, now: datetime) -> str:
         done.append(f"이 PO 에 넣었던 TP {tp_back}건을 「아직 쓰지 않음」으로 되돌렸습니다(다시 정리하면 맞는 TP 를 다시 넣습니다)")
     if removed:
         done.append(f"장부에서 {removed}줄을 뺐습니다(장부 백업: 백업 폴더)")
+    if orders:
+        done.append(f"이 PO 에 적혀 있던 공장 PO 번호({', '.join(orders)})도 함께 지워졌습니다. 다시 정리한 뒤 "
+                    "「공장 PO넘버 입력해 줘」로 다시 넣으세요")
     return ". ".join(done) + ". 이제 PO 정리를 하면 다시 만듭니다"

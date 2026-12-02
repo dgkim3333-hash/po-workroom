@@ -205,8 +205,14 @@ def test_drop_codes_removes_only_the_named_rows_and_keeps_a_backup(tmp_path):
 
 def test_factory_drop_command_tells_where_the_dropped_code_is_still_written(work, capsys):
     repo, data = processed(work)                                                # 표의 네 코드가 키인 파일 · PO누적에 들어가 있다
+    wb = openpyxl.load_workbook(data / FACTORY_FILE)                            # 그 줄을 화면 캡처로 넣고 아직 확인하지 않은 줄로 만든다
+    ws = wb.worksheets[0]
+    for r in range(2, ws.max_row + 1):
+        if ws.cell(r, 2).value == "VTS-CDU-300":
+            ws.cell(r, 7).value, ws.cell(r, 9).value = "캡처", "자동 입력(캡처) 2026-11-17, 확인 필요"
+    wb.save(data / FACTORY_FILE)
     code, out = run(capsys, "--repo", str(repo), "check-factory")
-    assert "지울 수 있는 줄" not in out or "VTS-CDU-300" in out
+    assert "지울 수 있는 줄 1개" in out and "VTS-CDU-300" in out
     code, out = run(capsys, "--repo", str(repo), "factory-drop", "VTS-CDU-300")
     assert code == 0 and out.splitlines()[0] == "결과: 1줄을 지웠습니다", out
     assert "VTS-CDU-300" in out and "PO-1001" in out and "다시 처리" in out
