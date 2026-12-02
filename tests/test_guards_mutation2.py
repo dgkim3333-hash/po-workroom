@@ -264,7 +264,7 @@ def test_retry_waiting_does_nothing_while_tp_record_is_open(work, monkeypatch):
     assert len(tp_records(data)) == before
 
 
-# K02: 키인 파일의 빈 사양 칸은 공장 품목코드가 공장코드표와 같을 때만 채운다. 키인의 공장 코드가 표와 다르면
+# K02: 키인 파일의 빈 사양 칸은 공장코드가 공장코드표와 같을 때만 채운다. 키인의 공장 코드가 표와 다르면
 # (공장코드표를 나중에 다른 코드로 고침) 다른 품목의 사양 코드를 넣게 되므로 그대로 둔다.
 def test_keyin_blank_spec_is_not_filled_when_factory_code_differs(work):
     from tests.test_tp import CODES

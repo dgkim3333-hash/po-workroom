@@ -1,4 +1,4 @@
-"""keyin-paste: 키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 복사 상자로 보여 줄 글(11-29 대표 요청).
+"""keyin-paste: 키인 파일의 품목마다 품목코드 · 공장코드 · 사양 코드를 복사 상자로 보여 줄 글(11-29 대표 요청).
 
 회사 주문 화면에 사용자가 손으로 붙여 넣을 값이다. 프로그램은 키인 파일을 읽기만 한다.
 """
@@ -52,11 +52,11 @@ def test_keyin_paste_prints_three_values_per_line(work, capsys):
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "키인 파일: 키인_PO-1001.xlsx | PO번호 PO-1001 | 고객 ACME Cooling | 품목 4줄"
     assert out[1].startswith("1번 | 수량 10 | ")
-    assert out[2:5] == ["고객 품목코드: VTS-CDU-300", "공장 품목코드: ACMEMODEL1-00000001", "공장 사양 코드: ACMEMODEL1/A"]
+    assert out[2:5] == ["품목코드: VTS-CDU-300", "공장코드: ACMEMODEL1-00000001", "사양 코드: ACMEMODEL1/A"]
     assert out[5].startswith("2번 | 수량 4 | ")
-    assert out[6:9] == ["고객 품목코드: VTS-MFD-12", "공장 품목코드: ACMEPART2-00000002", "공장 사양 코드: 없음"]
+    assert out[6:9] == ["품목코드: VTS-MFD-12", "공장코드: ACMEPART2-00000002", "사양 코드: 없음"]
     assert not any(line.startswith("알림: 공장코드가 없는") for line in out)
-    assert sum(line.startswith("고객 품목코드: ") for line in out) == 4
+    assert sum(line.startswith("품목코드: ") for line in out) == 4
 
 
 def test_keyin_paste_warns_when_factory_code_is_missing(work, capsys):
@@ -64,7 +64,7 @@ def test_keyin_paste_warns_when_factory_code_is_missing(work, capsys):
     put_keyin(data, "PO-1001", CDU)
     assert run(repo) == 0
     out = capsys.readouterr().out.splitlines()
-    assert "공장 품목코드: 없음" in out and "공장 품목코드: 공장코드 없음" not in out
+    assert "공장코드: 없음" in out and "공장코드: 공장코드 없음" not in out
     note = next(line for line in out if line.startswith("알림: 공장코드가 없는 품목 3줄"))
     assert "2번 VTS-MFD-12" in note and "4번 VTS-SENS-LEAK" in note and "공장코드 사이트에서 찾아 줘" in note
 
@@ -155,4 +155,4 @@ def test_keyin_paste_reads_a_file_without_the_name_column(work, capsys):
     wb.save(path)
     assert run(repo) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out[1] == "1번 | 수량 10 | " and out[2] == "고객 품목코드: VTS-CDU-300"
+    assert out[1] == "1번 | 수량 10 | " and out[2] == "품목코드: VTS-CDU-300"

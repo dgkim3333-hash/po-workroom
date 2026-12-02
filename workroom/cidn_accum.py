@@ -18,12 +18,13 @@ from openpyxl.styles import Font
 from workroom.backup import backup_copy
 from workroom.config import CIDN_OUT, PO_CIDN_OUT
 from workroom.excel_out import _fit, _plain, _save, is_locked
+from workroom.names import ITEM_CODE, canon
 from workroom.numbers import DATE_FORMAT, decimal_places, display_format
 
 SHEET = "CIDN누적"
 ROUND = "회차"
-_COLUMNS = ["날짜", "고객", "PO번호", ROUND, "품목코드", "품명", "수량", "단가", "금액", "파일 이름"]
-TEXT = {"고객", "PO번호", "품목코드", "품명", "파일 이름"}
+_COLUMNS = ["날짜", "고객", "PO번호", ROUND, ITEM_CODE, "품명", "수량", "단가", "금액", "파일 이름"]
+TEXT = {"고객", "PO번호", ITEM_CODE, "품명", "파일 이름"}
 MONEY = {"단가", "금액"}
 
 
@@ -84,7 +85,7 @@ def _read(path: Path, kind: Kind) -> list[AccumRow]:
         header = [c.value for c in ws[1]]
         while header and header[-1] is None:
             header.pop()
-        if header != kind.columns:
+        if [canon(h) for h in header] != kind.columns:      # 옛 칸 이름(품목코드)의 파일도 읽는다
             raise AccumError(f"{kind.file} 의 머리글이 달라졌습니다. 이 파일은 프로그램만 고칩니다. 머리글을 되돌려 주세요")
         rows: list[AccumRow] = []
         for no, r in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
@@ -93,7 +94,7 @@ def _read(path: Path, kind: Kind) -> list[AccumRow]:
             v = dict(zip(kind.columns, list(r) + [None] * len(kind.columns)))
             try:
                 day = v["날짜"].date() if isinstance(v["날짜"], datetime) else v["날짜"]
-                rows.append(AccumRow(day, _text(v["고객"]), _text(v["PO번호"]), int(v[ROUND]) if kind.rounds else None, _text(v["품목코드"]),
+                rows.append(AccumRow(day, _text(v["고객"]), _text(v["PO번호"]), int(v[ROUND]) if kind.rounds else None, _text(v[ITEM_CODE]),
                                      _text(v["품명"]), Decimal(str(v["수량"])), Decimal(str(v["단가"])), Decimal(str(v["금액"])),
                                      _text(v["파일 이름"])))
             except (TypeError, ValueError, ArithmeticError):
@@ -123,7 +124,7 @@ def _write(path: Path, kind: Kind, rows: list[AccumRow]) -> None:
         ws.cell(1, c).value = head
         ws.cell(1, c).font = Font(bold=True)
     for i, row in enumerate(rows, start=2):
-        values = {"날짜": row.day, "고객": row.customer, "PO번호": row.po_no, ROUND: row.round_no, "품목코드": row.part, "품명": row.name,
+        values = {"날짜": row.day, "고객": row.customer, "PO번호": row.po_no, ROUND: row.round_no, ITEM_CODE: row.part, "품명": row.name,
                   "수량": row.qty, "단가": row.price, "금액": row.amount, "파일 이름": row.file}
         for c, head in enumerate(kind.columns, start=1):
             cell, value = ws.cell(i, c), values[head]

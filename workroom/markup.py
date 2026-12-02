@@ -72,6 +72,17 @@ def item_code(value) -> str:
     return key
 
 
+def item_prefix(value) -> str:
+    """품목 글이 「품목-품목코드」(예 ACMEITEM0X-0120A001)일 때 앞의 품목(Item)을 적힌 글자 그대로. 그 모양이 아니면 빈 글자.
+
+    「품목코드--설명」처럼 앞쪽이 품목코드인 글 · 품목코드만 적힌 글에는 품목이 없다."""
+    text = str(value).strip() if value is not None and not isinstance(value, bool) else ""
+    joined = _JOINED.match(text.casefold())
+    if joined and _looks_like_code(joined.group(2)):
+        return text[:len(joined.group(1))]
+    return ""
+
+
 def _looks_like_code(text: str) -> bool:
     return len(text) == CODE_LENGTH and any(ch.isdigit() for ch in text)
 

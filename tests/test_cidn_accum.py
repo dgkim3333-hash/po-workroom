@@ -30,8 +30,8 @@ def row(po="PO-1", round_no=1, part="0120A001", qty="6", price="9700000", name="
 def test_paths_and_columns(tmp_path):
     assert accum_path(tmp_path, FACTORY) == tmp_path / "Factory CIDN출력" / "Factory CIDN누적.xlsx"
     assert accum_path(tmp_path, PO_BASED) == tmp_path / "고객PO기반 CIDN출력" / "고객PO기반 CIDN누적.xlsx"
-    assert FACTORY.columns == ["날짜", "고객", "PO번호", "회차", "품목코드", "품명", "수량", "단가", "금액", "파일 이름"]
-    assert PO_BASED.columns == ["날짜", "고객", "PO번호", "품목코드", "품명", "수량", "단가", "금액", "파일 이름"]
+    assert FACTORY.columns == ["날짜", "고객", "PO번호", "회차", "Item Code", "품명", "수량", "단가", "금액", "파일 이름"]
+    assert PO_BASED.columns == ["날짜", "고객", "PO번호", "Item Code", "품명", "수량", "단가", "금액", "파일 이름"]
 
 
 def test_add_rows_appends_one_line_per_item_and_keeps_leading_zeros(tmp_path):

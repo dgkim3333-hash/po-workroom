@@ -21,7 +21,7 @@ def test_write_keyin_layout(tmp_path):
     assert ws["A1"].value == "키인 파일"
     assert ws["B2"].value == "PO-1001" and ws["B3"].value == "ACME Cooling"
     assert ws["A7"].value == "줄" and ws["B8"].value == "VTS-CDU-300"
-    assert ws["C7"].value == "공장 품목코드" and ws["D7"].value == "공장 사양 코드" and ws["E7"].value == "품명"
+    assert ws["C7"].value == "Factory Code" and ws["D7"].value == "Spec Code" and ws["E7"].value == "품명"
     assert ws["C8"].value == "ACMEMODEL1-00000001" and ws["D8"].value == "ACMEMODEL1/A"
     assert ws["C9"].value == MISSING == "공장코드 없음"
     assert missing == ["VTS-MFD-12", "VTS-QD-DN25", "VTS-SENS-LEAK"]
@@ -103,12 +103,12 @@ def test_fill_factory_locked_raises_and_keeps_file(tmp_path, monkeypatch):
 
 
 # ---- 설계 24.4: 옛 칸 순서로 만든 키인 파일도 읽고 고친다 ----
-OLD_COLUMNS = ["줄", "고객 품목코드", "품명", "수량", "고객 단가", "고객 금액", "마크업%", "마크업 뺀 단가", "마크업 뺀 금액",
-               "공장 품목코드", "공장 사양 코드", "TP 단가(EUR)", "TP 금액(EUR)", "메모"]
+OLD_COLUMNS = ["줄", "Item Code", "품명", "수량", "고객 단가", "고객 금액", "마크업%", "마크업 뺀 단가", "마크업 뺀 금액",
+               "Factory Code", "Spec Code", "TP 단가(EUR)", "TP 금액(EUR)", "메모"]
 
 
 def _old_layout(tmp_path):
-    """2026-11-17 전 순서(공장 품목코드가 J열)의 키인 파일."""
+    """2026-11-17 전 순서(공장코드가 J열)의 키인 파일."""
     path = tmp_path / "키인_PO-OLD.xlsx"
     wb = openpyxl.Workbook()
     ws = wb.active

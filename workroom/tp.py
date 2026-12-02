@@ -61,7 +61,7 @@ class TpUnreadable(TpError):
 
 @dataclass
 class TpLine:
-    spec: str        # 공장 사양 코드(서류에 적힌 그대로)
+    spec: str        # 사양 코드(서류에 적힌 그대로)
     qty: Decimal
     total: Decimal   # 승인 TP 줄 합계
 
@@ -231,9 +231,9 @@ def match_tp(tp: TpDoc, ledger: list[LedgerRow], today: date, allow_expired: boo
         elif {s for s, _ in have} & {s for s, _ in want}:
             only_tp, only_po = sum((want - have).values()), sum((have - want).values())
             near.append(f"{po_no}: 일부 품목만 맞습니다(TP 에만 있는 줄 {only_tp}개 · PO 에만 있는 줄 {only_po}개)")
-    tail = f" 공장 사양 코드가 없는 품목이 있어 맞춰 볼 수 없는 PO: {', '.join(blank)}." if blank else ""
+    tail = f" 사양 코드가 없는 품목이 있어 맞춰 볼 수 없는 PO: {', '.join(blank)}." if blank else ""
     if len(full) == 1:
-        return TpMatch(full[0], f"공장 사양 코드 · 수량이 모두 같고 요청일이 발주일 이후입니다({tp.q_no})", USED)
+        return TpMatch(full[0], f"사양 코드 · 수량이 모두 같고 요청일이 발주일 이후입니다({tp.q_no})", USED)
     if len(full) > 1:
         return TpMatch(None, f"맞는 PO 가 둘 이상입니다: {', '.join(full)}. 어느 PO 의 TP 인지 알 수 없어 넣지 않았습니다.{tail}", CHECK,
                        full)
@@ -243,7 +243,7 @@ def match_tp(tp: TpDoc, ledger: list[LedgerRow], today: date, allow_expired: boo
 
 
 def tp_fill(tp: TpDoc, rows: list[LedgerRow], note: str = "") -> TpFill:
-    """맞은 PO 의 줄마다 (단가 · 금액 · 반올림했나). 열쇠는 고객 품목코드(item_code)."""
+    """맞은 PO 의 줄마다 (단가 · 금액 · 반올림했나). 열쇠는 품목코드(item_code)."""
     pool = list(tp.lines)
     lines: dict[str, tuple[Decimal, Decimal, bool]] = {}
     for row in rows:
@@ -609,10 +609,10 @@ def spec_fill_targets(data: Path, table: dict) -> tuple[bool, list[Path]]:
 
 
 def fill_blank_specs(data: Path, now: datetime) -> tuple[list[str], list[str]]:
-    """PO누적 · 키인 파일에서 공장 품목코드는 공장코드표와 같은데 사양 코드 칸만 빈 줄을 표의 사양 코드로 채운다.
+    """PO누적 · 키인 파일에서 공장코드는 공장코드표와 같은데 사양 코드 칸만 빈 줄을 표의 사양 코드로 채운다.
 
     공장코드표를 사람이 엑셀에서 고쳤거나 factory-add 로 빈 사양 칸을 채운 뒤에 부른다. 있는 값은 바꾸지 않는다.
-    (채운 고객 품목코드, 알림). 엑셀에 열려 있는 파일은 건드리지 않고 알림만.
+    (채운 품목코드, 알림). 엑셀에 열려 있는 파일은 건드리지 않고 알림만.
     """
     from workroom.keyin import fill_factory
     data = Path(data)

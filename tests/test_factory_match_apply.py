@@ -37,7 +37,7 @@ def po(work):                     # 공장코드표에 짝이 없는 채로 PO-1
 def table_rows(data):
     ws = openpyxl.load_workbook(data / FACTORY_FILE).worksheets[0]
     head = [c.value for c in ws[1]]
-    return [dict(zip(head, [c.value for c in row])) for row in ws.iter_rows(min_row=2) if row[0].value]
+    return [dict(zip(head, [c.value for c in row])) for row in ws.iter_rows(min_row=2) if row[1].value]
 
 
 def test_unknown_codes_are_proposed_not_made(po, capsys, monkeypatch):
@@ -47,7 +47,7 @@ def test_unknown_codes_are_proposed_not_made(po, capsys, monkeypatch):
     before = (data / FACTORY_FILE).read_bytes()
     code, out = run(capsys, "--repo", str(repo), "factory-apply", ci(data, FOUR))
     assert code == 0 and out.splitlines()[0] == "결과: 확인필요" and calls == []
-    assert "제안: 공장 번호 DN-0001 (공장 주문번호 ACME-ORD-7 · 공장 주문일 2026-11-05) — 공장코드표에 없는 품목 4가지" in out
+    assert "제안: 공장 번호 DN-0001 (공장 PO 번호 ACME-ORD-7 · 공장 주문일 2026-11-05) — 공장코드표에 없는 품목 4가지" in out
     assert "후보 1: PO PO-1001 | 발주일 2026-11-03 | 품목 4가지 · 수량이 남은 수량에 들어맞음 · 공장 주문일(2026-11-05)이 발주일(2026-11-03) 뒤" in out
     assert f"짝: {A} | 수량 10 | 1번 VTS-CDU-300 | 남은 수량 10 | 수량" in out
     assert f"짝: {D} | 수량 1 | 4번 VTS-SENS-LEAK | 남은 수량 1 | 수량" in out
@@ -71,7 +71,7 @@ def test_confirmed_match_makes_and_learns_the_pairs(po, capsys, monkeypatch):
     table = load_factory(data / FACTORY_FILE)
     assert [(table[k].factory, table[k].spec) for k in ("vts-cdu-300", "vts-mfd-12", "vts-qd-dn25", "vts-sens-leak")] == [
         (A, "ACMEA/X/1"), (B, "ACMEB/Y"), (C, ""), (D, "")]
-    mine = [r for r in table_rows(data) if r["공장 품목코드"] == A][0]
+    mine = [r for r in table_rows(data) if r["Factory Code"] == A][0]
     assert mine["출처"] == "공장 서류 DN-0001" and mine["확인"].startswith("공장 서류로 맞춤(PO PO-1001 · 수량)")
     assert not [r for r in unconfirmed_rows(data / FACTORY_FILE) if r[1] in (A, B, C, D)]     # 사용자가 확인한 짝이다
     assert list((data / "백업").glob("공장코드_*.xlsx"))
@@ -260,7 +260,7 @@ def test_pair_with_a_wrong_code_or_line_makes_nothing(po, capsys, monkeypatch):
     fake_cidn(monkeypatch, calls)
     js = ci(data, FOUR)
     code, out = run(capsys, "--repo", str(repo), "factory-apply", js, "--po", "PO-1001", "--match", "--pair", "ACMEZZ-99999999=1")
-    assert out.splitlines()[0] == "결과: 확인필요" and "--pair 에 적은 공장 품목코드(ACMEZZ-99999999)" in out and calls == []
+    assert out.splitlines()[0] == "결과: 확인필요" and "--pair 에 적은 공장코드(ACMEZZ-99999999)" in out and calls == []
     code, out = run(capsys, "--repo", str(repo), "factory-apply", js, "--po", "PO-1001", "--match", "--pair", f"{A}=9")
     assert out.splitlines()[0] == "결과: 확인필요" and f"{A}=9" in out and "들어갈 수 없습니다" in out and calls == []
     code, out = run(capsys, "--repo", str(repo), "factory-apply", js, "--po", "PO-1001", "--match", "--pair", f"{A}=2")

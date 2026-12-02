@@ -1,4 +1,4 @@
-"""공장 주문번호를 주문 넣은 직후 PO누적에 적어 두기(factory-order) → 그 번호의 공장 서류는 묻지 않고 그 PO 로(설계 25.10)."""
+"""공장 PO 번호를 주문 넣은 직후 PO누적에 적어 두기(factory-order) → 그 번호의 공장 서류는 묻지 않고 그 PO 로(설계 25.10)."""
 from decimal import Decimal
 
 import pytest
@@ -19,18 +19,18 @@ def orders(data, po_no="PO-1001"):
 def test_factory_order_is_written_on_every_line_of_the_po(po, capsys):
     repo, data = po
     code, out = run(capsys, "--repo", str(repo), "factory-order", "PO-1001", " 140000000001 ")
-    assert code == 0 and out.strip() == "PO누적.xlsx 에 넣었습니다: PO PO-1001 의 공장 주문번호 = 140000000001 (4줄)"
+    assert code == 0 and out.strip() == "PO누적.xlsx 에 넣었습니다: PO PO-1001 의 공장 PO 번호 = 140000000001 (4줄)"
     assert orders(data) == ["140000000001"] * 4
     assert list((data / "백업").glob("PO누적_*.xlsx"))                              # 고치기 전 사본
     code, out = run(capsys, "--repo", str(repo), "factory-order", "PO-1001", "140000000001")
-    assert code == 0 and "이미 공장 주문번호 140000000001 가 적혀 있습니다" in out
+    assert code == 0 and "이미 공장 PO 번호 140000000001 가 적혀 있습니다" in out
 
 
 def test_factory_order_never_overwrites_or_reuses_a_number(work, capsys):
     repo, data = work
     two_pos(repo, data)
     assert "넣었습니다" in set_factory_order(data, PO_NOW, "PO-A", "ORD-1")
-    with pytest.raises(LedgerError, match="이미 다른 공장 주문번호\\(ORD-1\\)"):
+    with pytest.raises(LedgerError, match="이미 다른 공장 PO 번호\\(ORD-1\\)"):
         set_factory_order(data, PO_NOW, "PO-A", "ORD-2")
     with pytest.raises(LedgerError, match="이미 PO PO-A 에 적혀 있습니다"):
         set_factory_order(data, PO_NOW, "PO-B", "ord-1")                            # 대소문자만 다른 같은 번호
@@ -60,7 +60,7 @@ def test_shipment_with_the_written_order_number_is_made_without_asking(po, capsy
     assert code == 0 and out.splitlines()[0] == "결과: 만듦", out
     assert calls == [("PO-1001", {"VTS-CDU-300": Decimal(10), "VTS-MFD-12": Decimal(4), "VTS-QD-DN25": Decimal(6),
                                   "VTS-SENS-LEAK": Decimal(1)})]
-    assert "공장 주문번호 ACME-ORD-7 가 PO PO-1001 에 적혀 있어 확인 없이 그 PO 로 만듭니다" in out and "제안:" not in out
+    assert "공장 PO 번호 ACME-ORD-7 가 PO PO-1001 에 적혀 있어 확인 없이 그 PO 로 만듭니다" in out and "제안:" not in out
     assert "공장코드표에 4개를 넣었습니다(수량)" in out
     assert load_factory(data / FACTORY_FILE)["vts-cdu-300"].factory == A
     assert [r["상태"] for r in records(data)] == ["만듦"]
@@ -103,7 +103,7 @@ def test_order_number_alone_does_not_decide_ambiguous_lines(work, capsys, monkey
     fake_cidn(monkeypatch, calls)
     code, out = run(capsys, "--repo", str(repo), "factory-apply", ci(data, [(A, "4", "")], order="ORD-A"))
     assert out.splitlines()[0] == "결과: 확인필요" and calls == []                # 4개는 8개 줄의 일부일 수도, 4개 줄 전부일 수도 있다
-    assert "같은 공장 주문번호가 이 PO 에 적혀 있음" in out and "수량(남은 수량과 같음)" in out
+    assert "같은 공장 PO 번호가 이 PO 에 적혀 있음" in out and "수량(남은 수량과 같음)" in out
     code, out = run(capsys, "--repo", str(repo), "factory-apply", ci(data, [(B, "2", ""), (C, "2", "")], name="c2.pdf",
                                                                     number="DN-0002", order="ORD-A"))
     assert out.splitlines()[0] == "결과: 확인필요" and "줄을 정해야 함" in out and calls == []

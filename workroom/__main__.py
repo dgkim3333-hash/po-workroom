@@ -16,8 +16,9 @@
   check-factory           공장코드표 점검
   markup-add 코드=율[:분류] ... [--source 출처]   마크업표에 없는 품목을 새 줄로 넣기(있는 값은 바꾸지 않음, 넣기 전 백업)
   factory-add 고객코드=공장코드[:사양코드] ... [--source 출처]   공장코드표에 없는 품목을 넣고 키인 파일 · PO누적의 빈 칸도 채우기(있는 값은 바꾸지 않음, 백업 후)
-  factory-missing         키인 파일 · PO누적에서 「공장코드 없음」인 고객 품목코드 목록(품목마다 한 줄 · 어느 PO 인지)
-  factory-history [--count 10] [--odd]   T&C이력 파일의 고객 품목코드 중 공장코드표에 없는 것(최근 PO 순 · 이번 묶음). --odd 면 모양이 애매해 뺀 것
+  factory-drop <품목코드> ...   공장코드표에서 그 품목코드의 줄을 지움(백업 뒤 · 사용자가 「지워」라고 한 줄만 — check-factory 의 「지울 수 있는 줄」). 그 공장코드가 PO누적에 적힌 PO 를 알려 줌
+  factory-missing         키인 파일 · PO누적에서 「공장코드 없음」인 품목코드 목록(품목마다 한 줄 · 어느 PO 인지)
+  factory-history [--count 10] [--odd]   T&C이력 파일의 품목코드 중 공장코드표에 없는 것(최근 PO 순 · 이번 묶음). --odd 면 모양이 애매해 뺀 것
   factory-notfound <고객품목코드> ... --reason 이유   회사 시스템에 없다고 사용자가 말한 코드를 공장코드못찾음.csv 에 기록(factory-history 에서 뺌)
   po-cidn-pending         PO입력 의 PDF 가운데 아직 고객PO기반 CI · DN 을 만들지 않은 것(JSON: 읽을파일 · 추출파일 · 읽은내용있음) + 「대기 n건」
   po-cidn <추출JSON> [--again]   고객 PO 만으로 고객 CI · DN 을 만듦(회사 안에서 쓰는 서류 · PO 전체 수량 · 고객PO기반 CIDN출력 + 고객PO기반 CIDN누적). 첫 줄 「결과: 만듦|건너뜀|확인필요|보류」. PO누적 · 출하기록은 건드리지 않음
@@ -32,8 +33,8 @@
   freight-code <고객명> [코드]   그 고객이 고른 운임 코드와 마크업표의 운송 코드 목록 / 코드를 주면 고객메모에 기억
   customers-import <CIDN파일> [--short "영문 상호=약칭" ...] [--write]   CIDN 숨은 시트(Sheet1)로 고객표 만들기·더하기(--write 없으면 미리보기)
   customer-address <고객명>  그 고객의 영문 주소가 이미 있는지(주소 있음 … / 비슷한 이름 …(일부만 맞음 · 확인) / 주소 없음)
-  keyin-paste [PO번호]       키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 적어 냄(읽기만 · 복사 상자용. PO번호가 없으면 가장 최근에 정리한 PO)
-  factory-order <PO번호> <공장주문번호>   주문을 넣은 뒤 알게 된 공장 주문번호(공장 서류의 Customer PO Number)를 PO누적의 그 PO 에 적음. 그 번호의 공장 서류가 오면 묻지 않고 그 PO 로 만든다(다른 번호가 있으면 바꾸지 않음)
+  keyin-paste [PO번호]       키인 파일의 품목마다 품목코드 · 공장코드 · 사양 코드를 적어 냄(읽기만 · 복사 상자용. PO번호가 없으면 가장 최근에 정리한 PO)
+  factory-order <PO번호> <공장주문번호>   주문을 넣은 뒤 알게 된 공장 PO 번호(공장 서류의 Customer PO Number)를 PO누적의 그 PO 에 적음. 그 번호의 공장 서류가 오면 묻지 않고 그 PO 로 만든다(다른 번호가 있으면 바꾸지 않음)
   keyin-customer [--write]   이미 만든 키인 파일의 「고객」 칸을 같은 PO 의 T&C 묶음 고객 이름과 견줌(--write 면 다른 것만 백업 후 고침)
   customers-list          고객표의 약칭 · 영문 상호 · 주소 1 목록(처음 보는 고객이 이미 있는 회사인지 볼 때)
   customer-link <약칭> <고객명>   그 고객명을 고객표의 그 약칭 줄에 잇기(백업 후)
@@ -237,6 +238,8 @@ def _parser() -> argparse.ArgumentParser:
     cidn = sub.add_parser("cidn")
     cidn.add_argument("po_no")
     cidn.add_argument("--qty", nargs="*", default=None, metavar="품목코드=수량")
+    fdrop = sub.add_parser("factory-drop")
+    fdrop.add_argument("codes", nargs="+", metavar="품목코드")
     sub.add_parser("po-cidn-pending")
     pc = sub.add_parser("po-cidn")
     pc.add_argument("extraction")
@@ -324,7 +327,7 @@ def _factory_missing(repo: Path) -> int:
 
 
 def _keyin_paste(repo: Path, po_no: "str | None") -> int:
-    """키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 적어 낸다(읽기만 — 복사 상자용)."""
+    """키인 파일의 품목마다 품목코드 · 공장코드 · 사양 코드를 적어 낸다(읽기만 — 복사 상자용)."""
     from workroom.config import KEYIN_OUT
     from workroom.keyin_paste import keyin_files, paste_lines, short_list, unreadable_note
     from workroom.records import SUCCESS, po_key, read_records
@@ -479,7 +482,7 @@ def _factory_add(repo: Path, args, now: datetime) -> int:
             return rows
 
         update_ledger(data, now, fill)
-        print(f"{ACCUM_FILE}: {count}줄의 공장 품목코드 · 사양 코드를 채웠습니다")
+        print(f"{ACCUM_FILE}: {count}줄의 공장코드 · 사양 코드를 채웠습니다")
     # ⑤ 사양 칸만 빈 줄을 채우고, 그래서 이제 맞는 기다리던 TP 를 넣는다(검증2 P4 — 다시 처리 없이, T&C 는 그대로)
     from workroom.tp import refresh_and_retry
     for line in refresh_and_retry(data, now):
@@ -663,7 +666,7 @@ def _run(args) -> int:
         for what, reason in result.checks:
             print(f"확인필요: {what} — {reason}")
         for proposal in result.proposals:
-            about = " · ".join(part for part in (f"공장 주문번호 {proposal.factory_order}" if proposal.factory_order else "",
+            about = " · ".join(part for part in (f"공장 PO 번호 {proposal.factory_order}" if proposal.factory_order else "",
                                                  f"공장 주문일 {proposal.order_date}" if proposal.order_date else "") if part)
             print(f"제안: 공장 번호 {proposal.numbers}" + (f" ({about})" if about else "")
                   + f" — 공장코드표에 없는 품목 {len(proposal.codes)}가지")
@@ -725,6 +728,13 @@ def _run(args) -> int:
             shown = ", ".join(f"{customer} → {factory}" for customer, factory, _, _ in loose[:10])
             print("  " + shown + (f" 외 {len(loose) - 10}개" if len(loose) > 10 else ""))
             print("  회사 시스템의 값과 같은지 확인한 줄은 엑셀에서 「확인」 칸의 글을 지우세요. 시험용으로 넣은 값이면 그 줄을 지우세요.")
+        from workroom.factory_codes import droppable_rows
+        fake = droppable_rows(data_folder(repo) / FACTORY_FILE)
+        if fake:        # 출처가 캡처이고 아직 확인하지 않은 줄: 시험 때 넣은 가짜 값이면 지운다(사용자가 고른 것만 · factory-drop)
+            print(f"지울 수 있는 줄 {len(fake)}개(출처가 「캡처」이고 아직 확인하지 않은 줄 — 시험용 가짜 값이면 지우세요. 진짜 값이면 "
+                  "엑셀에서 「확인」 칸의 글을 지우세요):")
+            for customer, factory, _, day in fake:
+                print(f"  {customer} | {factory} | {day or '날짜 없음'}")
         from workroom.factory_codes import factory_for
         from workroom.po_ledger import read_ledger
         squash = lambda text: "".join(str(text or "").split()).upper()     # noqa: E731
@@ -738,6 +748,29 @@ def _run(args) -> int:
                 print(f"  PO {row.po_no} | {row.part} | 표 {listed.factory} | PO누적 {row.factory}")
             if len(differ) > 20:
                 print(f"  외 {len(differ) - 20}줄")
+        return 0
+    if args.command == "factory-drop":
+        from workroom.factory_codes import drop_codes
+        from workroom.markup import item_code
+        from workroom.po_ledger import read_ledger
+        data = data_folder(repo)
+        gone = drop_codes(data / FACTORY_FILE, args.codes, now, data / "백업")
+        print(f"결과: {len(gone)}줄을 지웠습니다")
+        flat = lambda text: "".join(str(text or "").split()).upper()     # noqa: E731
+        try:
+            ledger = read_ledger(data)
+        except LedgerError:
+            ledger = []
+        used = False
+        for customer, factory in gone:
+            pos = list(dict.fromkeys(row.po_no for row in ledger
+                                     if item_code(row.part) == item_code(customer) and flat(row.factory) == flat(factory)))
+            print(f"  {customer} | {factory}" + (f" — PO누적 · 키인 파일에 이 공장코드가 적힌 PO: {', '.join(pos)}" if pos else ""))
+            used = used or bool(pos)
+        print(f"지우기 전 표는 백업 폴더에 있습니다({FACTORY_FILE})")
+        if used:
+            print("알림: PO누적 · 키인 파일의 그 칸은 지우지 않았습니다. 그 PO 의 공장코드가 틀렸으면 「PO번호 ○○ 다시 처리해 줘」 뒤 "
+                  "「PO 정리해 줘」로 다시 만드세요(출하 서류가 있는 PO 는 먼저 취소해야 합니다)")
         return 0
     if args.command == "markup-add":
         from workroom.markup import add_parts, parse_entry
@@ -1256,10 +1289,10 @@ def _run(args) -> int:
                 if not found:
                     unknown.append(code)
                     continue
-                key = tuple(entry.customer for entry in found)     # 공장 품목코드 하나 → 고객 품목코드(하나 또는 여럿)
+                key = tuple(entry.customer for entry in found)     # 공장코드 하나 → 품목코드(하나 또는 여럿)
                 needs[key] = needs.get(key, 0) + qty
         if unknown:
-            print(f"공장코드표에 없는 공장 품목코드: {', '.join(dict.fromkeys(unknown))} — 캡처로 공장코드를 넣은 뒤 다시 하세요")
+            print(f"공장코드표에 없는 공장코드: {', '.join(dict.fromkeys(unknown))} — 캡처로 공장코드를 넣은 뒤 다시 하세요")
         needs = {codes: qty for codes, qty in needs.items() if not any(_item_code(c) in open_parts for c in codes)}
         if not needs:
             print("후보 없음: 이 공장 서류의 품목은 PO누적에 이미 남은 수량이 있습니다. 「공장 CI 왔어」로 그대로 만드세요")

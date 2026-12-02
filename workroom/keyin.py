@@ -1,4 +1,4 @@
-"""키인 파일 `키인_{PO번호}.xlsx`: 품목마다 고객 품목코드 바로 옆에 공장 품목코드 · 사양 코드를 적는다(23.4 · 24.4).
+"""키인 파일 `키인_{PO번호}.xlsx`: 품목마다 품목코드 바로 옆에 공장코드 · 사양 코드를 적는다(23.4 · 24.4).
 
 읽고 고칠 때는 칸 위치가 아니라 7행 머리글 이름으로 칸을 찾는다(옛 순서로 만든 파일도 그대로 읽고 고친다).
 1행 제목 · 2~5행 A 이름 / B 값(PO번호 · 고객 · 발주일 · TP) · 7행 머리글 · 8행부터 품목 ·
@@ -18,6 +18,7 @@ from workroom.backup import backup_copy
 from workroom.compute import Result
 from workroom.excel_out import FEE_DESC, _save
 from workroom.factory_codes import FactoryCode, FactoryError, factory_for
+from workroom.names import FACTORY_CODE, ITEM_CODE, SPEC_CODE, canon
 from workroom.markup import item_code
 from workroom.numbers import DATE_FORMAT, decimal_places, exact
 
@@ -27,7 +28,7 @@ MISSING = "공장코드 없음"
 TITLE = "키인 파일"
 HEADER_ROW = 7
 FIRST_ROW = 8
-NO, PART, FACTORY, SPEC, DESC = "줄", "고객 품목코드", "공장 품목코드", "공장 사양 코드", "품명"
+NO, PART, FACTORY, SPEC, DESC = "줄", ITEM_CODE, FACTORY_CODE, SPEC_CODE, "품명"       # 코드 칸은 영어 이름(설계 「코드 이름」)
 QTY, PRICE, AMOUNT, RATE = "수량", "고객 단가", "고객 금액", "마크업%"
 NET_PRICE, NET_AMOUNT, TP_UNIT, TP_AMOUNT, MEMO = "마크업 뺀 단가", "마크업 뺀 금액", "TP 단가(EUR)", "TP 금액(EUR)", "메모"
 COLUMNS = [NO, PART, FACTORY, SPEC, DESC, QTY, PRICE, AMOUNT, RATE, NET_PRICE, NET_AMOUNT, TP_UNIT, TP_AMOUNT, MEMO]
@@ -44,7 +45,7 @@ class KeyinError(Exception):
 @dataclass
 class TpFill:
     label: str   # B5 에 적는 글(Q 번호 · 요청일 · 유효기간)
-    lines: dict[str, tuple[Decimal, Decimal, bool]]   # item_code(고객 품목코드) → (TP 단가, TP 금액, 반올림했나)
+    lines: dict[str, tuple[Decimal, Decimal, bool]]   # item_code(품목코드) → (TP 단가, TP 금액, 반올림했나)
     total: "Decimal | None" = None   # TP 서류의 합계 글자 그대로(있으면 Total 줄에 이 값을 쓴다. 줄을 더하지 않음)
 
 
@@ -96,7 +97,17 @@ def _same_tp(ws, at: dict[str, int], rows: dict[str, list[int]], fill: TpFill) -
 
 def _columns(ws, path: Path) -> dict[str, int]:
     """7행 머리글 이름 → 칸 번호. 옛 순서 파일도 이름으로 찾는다. 꼭 있어야 할 칸이 없으면 KeyinError."""
-    found = {str(c.value).strip(): c.column for c in ws[HEADER_ROW] if c.value is not None}
+    found = {}
+    for c in ws[HEADER_ROW]:
+        if c.value is None:
+            continue
+        name = canon(c.value)
+        if name != str(c.value):            # 옛 칸 이름의 키인 파일: 이 파일을 고쳐 쓸 때 새 이름이 되게 머리글을 바꿔 둔다
+            try:
+                c.value = name
+            except (AttributeError, TypeError):
+                pass
+        found[name] = c.column
     absent = [name for name in (NO, PART, FACTORY, SPEC, QTY, AMOUNT, NET_AMOUNT, TP_UNIT, TP_AMOUNT, MEMO) if name not in found]
     if absent:
         raise KeyinError(f"{Path(path).name} 의 7행 머리글에 {', '.join(absent)} 칸이 없습니다. 키인 파일 모양이 바뀌었는지 확인하세요")
@@ -120,7 +131,7 @@ def _num(ws, row: int, col: int, value: Decimal) -> None:
 
 def write_keyin(path: Path, result: Result, factory: dict[str, FactoryCode], tp: "TpFill | None",
                 now: datetime, customer: "str | None" = None) -> list[str]:
-    """키인 파일을 쓰고, 공장코드가 없는 고객 품목코드(PO 에 적힌 대로, 중복 없이)를 돌려준다.
+    """키인 파일을 쓰고, 공장코드가 없는 품목코드(PO 에 적힌 대로, 중복 없이)를 돌려준다.
 
     customer: 맨 위 「고객」 칸에 적을 이름 — T&C 묶음 · PO누적과 같은 약칭(24.13). 없으면 PO 에 적힌 대로."""
     ex = result.ex
@@ -195,7 +206,7 @@ def write_keyin(path: Path, result: Result, factory: dict[str, FactoryCode], tp:
 
 
 def read_keyin(path: Path) -> KeyinFile:
-    """키인 파일에서 PO번호와 품목 줄(고객 품목코드 · 수량 · 공장 코드 · 사양)을 읽는다."""
+    """키인 파일에서 PO번호와 품목 줄(품목코드 · 수량 · 공장 코드 · 사양)을 읽는다."""
     wb = _load(path, KeyinError, data_only=True)
     try:
         ws = wb[KEYIN_SHEET]
@@ -215,10 +226,10 @@ def read_keyin(path: Path) -> KeyinFile:
 
 
 def fill_factory(path: Path, table: dict[str, FactoryCode], backup_dir: Path, now: datetime) -> list[str]:
-    """키인 파일에서 공장 칸이 「공장코드 없음」인 줄 가운데 표에 이제 생긴 품목의 공장 품목코드 · 사양 코드 칸을 채운다.
+    """키인 파일에서 공장 칸이 「공장코드 없음」인 줄 가운데 표에 이제 생긴 품목의 공장코드 · 사양 코드 칸을 채운다.
     공장 코드가 표와 같은데 사양 칸만 빈 줄도 표의 사양 코드로 채운다.
 
-    고친 고객 품목코드(PO 에 적힌 대로, 중복 없이)를 돌려준다. 고칠 것이 없으면 파일을 건드리지 않는다.
+    고친 품목코드(PO 에 적힌 대로, 중복 없이)를 돌려준다. 고칠 것이 없으면 파일을 건드리지 않는다.
     고치기 전에 백업하고, 엑셀에 열려 있으면 아무것도 쓰지 않고 FactoryError.
     """
     from workroom import excel_out

@@ -22,7 +22,7 @@ def stuck(repo, data, capsys):
     assert process_one(repo, put_po(data)[1], PO_NOW).status == "성공"
     _, tpjs = put_tp(data)
     code, out = run(capsys, "--repo", str(repo), "tp-apply", str(tpjs))
-    assert out.splitlines()[0] == "결과: 아직 쓰지 않음" and "공장 사양 코드가 없는" in out, out
+    assert out.splitlines()[0] == "결과: 아직 쓰지 않음" and "사양 코드가 없는" in out, out
     tc = data / "T&C출력" / "T&C_PO-1001.xlsx"
     return tpjs, tc, tc.read_bytes()
 
@@ -32,8 +32,8 @@ def put_spec_by_hand(data, spec="ACMEMODEL4/D"):
     ws = wb.worksheets[0]
     header = [c.value for c in ws[1]]
     for r in range(2, ws.max_row + 1):
-        if ws.cell(r, header.index("고객 품목코드") + 1).value == "VTS-SENS-LEAK":
-            ws.cell(r, header.index("공장 사양 코드") + 1).value = spec
+        if ws.cell(r, header.index("Item Code") + 1).value == "VTS-SENS-LEAK":
+            ws.cell(r, header.index("Spec Code") + 1).value = spec
     wb.save(data / FACTORY_FILE)
 
 

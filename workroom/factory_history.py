@@ -1,4 +1,4 @@
-"""T&C 이력의 고객 품목코드 가운데 공장코드표에 없는 것을 10개씩 골라 준다(설계 24.16).
+"""T&C 이력의 품목코드 가운데 공장코드표에 없는 것을 10개씩 골라 준다(설계 24.16).
 
 Claude 가 그 코드들을 복사 상자로 보여 주고, 친구가 회사 시스템에서 검색한 화면을 캡처해 주면 `factory-add` 로 넣는다.
 어디까지 했는지는 공장코드표가 기억한다(넣은 코드는 다음 묶음에서 빠진다). 회사 시스템에 없는 코드는 친구가 말할 때만
@@ -87,7 +87,7 @@ def history_codes(pos: list[HistoryPo], table: dict[str, FactoryCode], skipped: 
 
 
 def read_notfound(data: Path) -> set[str]:
-    """못 찾음으로 기록한 고객 품목코드(item_code 열쇠)."""
+    """못 찾음으로 기록한 품목코드(item_code 열쇠)."""
     from workroom.records import read_record_csv
     path = Path(data) / NOTFOUND_FILE
     if not path.exists() or path.stat().st_size == 0:
@@ -103,7 +103,7 @@ def add_notfound(data: Path, codes: list[str], reason: str, now: datetime) -> li
         raise NotFoundError("이유를 적어 주세요(예: --reason \"회사 시스템에 없음\")")
     codes = [str(c).strip() for c in codes if str(c).strip()]
     if not codes:
-        raise NotFoundError("기록할 고객 품목코드를 적어 주세요")
+        raise NotFoundError("기록할 품목코드를 적어 주세요")
     path = Path(data) / NOTFOUND_FILE
     have = read_notfound(data)
     lines: list[str] = []

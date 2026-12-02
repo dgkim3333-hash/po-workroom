@@ -474,7 +474,7 @@ def test_broken_factory_file_holds_po(work):
     (data / "공장코드.xlsx").write_bytes(b"not excel")
     _, js = put_po(data)
     outcome = process_one(repo, js, NOW)
-    assert outcome.status == "보류" and "공장코드" in outcome.reasons[0]
+    assert outcome.status == "보류" and "공장코드.xlsx" in outcome.reasons[0]
     assert not (data / "키인파일출력" / "키인_PO-1001.xlsx").exists()
 
 

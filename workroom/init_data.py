@@ -49,7 +49,7 @@ def init_workroom(repo: Path, data: Path) -> str:
         notes.append(f"{CUSTOMER_FILE} 를 가짜 예시로 만들었습니다. 고객 약칭을 직접 채우세요: {data / CUSTOMER_FILE}")
     if not (data / FACTORY_FILE).exists():
         write_example_factory(data / FACTORY_FILE)
-        notes.append(f"{FACTORY_FILE} 를 가짜 예시로 만들었습니다. 고객 품목코드 · 공장 품목코드를 직접 채우세요: {data / FACTORY_FILE}")
+        notes.append(f"{FACTORY_FILE} 를 가짜 예시로 만들었습니다. 품목코드 · 공장코드를 직접 채우세요: {data / FACTORY_FILE}")
     ensure_inbox(data)
     (repo / LOCATION_FILE).write_text(str(data) + "\n", encoding="utf-8")
     _allow_folder(repo, data)

@@ -1,6 +1,6 @@
 """공장 서류를 공장코드표 없이 PO 에 맞추기(설계 25절). 여기는 계산만 한다 — 파일을 읽거나 쓰지 않는다.
 
-공장 서류에 적힌 번호 · 코드는 고객 PO · T&C 어디에도 없다(공장 품목코드의 「-」 뒤 숫자 · 사내 주문번호 모두).
+공장 서류에 적힌 번호 · 코드는 고객 PO · T&C 어디에도 없다(공장코드의 「-」 뒤 숫자 · 사내 주문번호 모두).
 그래서 공장코드표에 짝이 없는 품목은 **단서**(품목 수 · 수량 · 날짜 순서)로 PO 를 찾아 제안하고, 사용자가 한 번 확인하면
 그 짝을 배워 둔다. 확인 없이는 아무것도 만들지 않는다.
 """
@@ -48,7 +48,7 @@ class Candidate:
     pairs: list[Pair]
     why: list[str]
     problem: str = ""                  # 이대로는 만들 수 없는 까닭(줄을 골라야 함). 비면 확인만 받으면 만든다
-    by_order: bool = False             # 그 PO 에 같은 공장 주문번호가 이미 적혀 있다
+    by_order: bool = False             # 그 PO 에 같은 공장 PO 번호가 이미 적혀 있다
 
     @property
     def learn(self) -> list[Pair]:
@@ -124,10 +124,10 @@ def propose(unknowns: list[Unknown], ledger: list[LedgerRow], factory_order: str
 
     단서(모두 맞아야 후보): ① 품목 가짓수 = 그 PO 의 아직 짝이 없는 남은 줄 수(사용자가 PO 를 고른 chosen 이면 보지 않는다)
     ② 품목마다 서로 다른 줄에 들어감(출하 수량 ≤ 남은 수량) ③ 공장 주문일이 발주일과 같거나 뒤(둘 다 알 때).
-    같은 공장 주문번호가 적힌 PO 가 PO누적에 있으면 그 PO 만 본다(사용자가 다른 PO 를 골라도). 다른 번호가 적힌 PO 는 후보가 아니다.
+    같은 공장 PO 번호가 적힌 PO 가 PO누적에 있으면 그 PO 만 본다(사용자가 다른 PO 를 골라도). 다른 번호가 적힌 PO 는 후보가 아니다.
     only_pos: 같은 서류의 표에 있는 품목이 가리키는 PO 들(있으면 그 안에서만). taken: 그 품목들이 차지한 (PO, 줄).
     picks: 사용자가 정한 품목코드 → 줄 번호. 들어갈 수 없는 줄이면 그 후보는 problem 으로 알린다(조용히 다른 줄로 돌리지 않는다).
-    widen: 공장 품목코드가 채워져 있어도 아직 한 번도 출하하지 않은 줄까지 후보 줄로 본다(설계 25.11 — 부르는 쪽이 후보가
+    widen: 공장코드가 채워져 있어도 아직 한 번도 출하하지 않은 줄까지 후보 줄로 본다(설계 25.11 — 부르는 쪽이 후보가
     하나도 없을 때만 켠다). 그런 줄에 짝지어지면 Pair.old 에 그 줄의 옛 코드가 담긴다. 이미 출하한 줄은 넓히지 않고,
     품목 하나라도 그런 줄(남은 수량이 있는)에 들어갈 수 있으면 그 PO 는 후보로 내지 않는다(다른 줄로 돌려 틀린 서류가 나가지 않게).
     """
@@ -177,7 +177,7 @@ def propose(unknowns: list[Unknown], ledger: list[LedgerRow], factory_order: str
         mine = {item.code: picks[item.code] for item in unknowns if item.code in picks}
         why = [f"품목 {len(unknowns)}가지", "수량이 남은 수량에 들어맞음"]
         if by_order:
-            why.insert(0, "같은 공장 주문번호가 이 PO 에 적혀 있음")
+            why.insert(0, "같은 공장 PO 번호가 이 PO 에 적혀 있음")
         if ordered_at and placed:
             why.append(f"공장 주문일({ordered_at})이 발주일({placed}) 뒤")
         bad = [f"{code}={line}" for code, line in mine.items() if line not in lines]

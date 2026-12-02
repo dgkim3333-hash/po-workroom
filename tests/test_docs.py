@@ -89,7 +89,7 @@ def test_factory_lookup_searches_slowly_and_asks_once():
 def test_factory_capture_shows_copy_boxes_and_asks_once():
     _, body = frontmatter(SKILLS / "factory-capture" / "SKILL.md")
     for word in ("factory-history", "--odd", "factory-missing", "factory-notfound", "factory-add", "--source 캡처",
-                 "```text", "10개", "한 번", "검색한 고객 품목코드", "짐작하지 않는다", "키인 파일",
+                 "```text", "10개", "한 번", "검색한 품목코드", "짐작하지 않는다", "키인 파일",
                  "공장코드못찾음.csv"):
         assert word in body, word
     for word in ("한 장씩", "캡처 번호", "같은 캡처", "한글"):     # 캡처 경계가 섞인 실수(2026-11-21 시험)
@@ -545,13 +545,13 @@ def test_field_survey_guide_only_looks_and_asks_where_factory_codes_come_from():
 
 
 def test_factory_order_number_skill_reads_confirms_then_writes():
-    """설계 25.10: 주문을 넣은 뒤의 화면 · 접수 서류에서 공장 주문번호를 읽어 확인받고 factory-order 로만 넣는다."""
+    """설계 25.10: 주문을 넣은 뒤의 화면 · 접수 서류에서 공장 PO 번호를 읽어 확인받고 factory-order 로만 넣는다."""
     path = SKILLS / "screen-update" / "SKILL.md"
     head = path.read_text(encoding="utf-8").split("---")[1]
-    for said in ("공장 PO넘버 입력해 줘", "공장 주문번호 넣어 줘", "주문 접수 서류 왔어"):
+    for said in ("공장 PO넘버 입력해 줘", "공장 PO 번호 넣어 줘", "주문 접수 서류 왔어"):
         assert said in head, said
     _, body = frontmatter(path)
-    part = body[body.index("### 공장 주문번호(공장 PO 번호)를 넣을 때"):]
+    part = body[body.index("### 공장 PO 번호를 넣을 때"):]
     for word in ("factory-order", "Customer PO Number", "고객의 PO번호가 아니다", "글자 그대로", "짐작하지 않고", "확인받는다",
                  "「네」를 들은 뒤", "바꾸지 않았습니다", "대신 고르지 않는다", "주문 접수 확인 서류", "PO 하나에 번호 하나"):
         assert word in part, word

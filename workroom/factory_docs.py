@@ -74,11 +74,11 @@ class FactoryDocUnreadable(FactoryDocError):
 
 @dataclass
 class DocLine:
-    code: str                    # 공장 품목코드(서류에 적힌 그대로)
+    code: str                    # 공장코드(서류에 적힌 그대로)
     qty: "Decimal | None"        # CI 수량
     shipped: "Decimal | None"    # DN 출하 수량
     left: "Decimal | None"       # DN 남은 수량
-    spec: str = ""               # 공장 사양 코드(서류에 적힌 그대로, 없으면 빈 글자) — 짝을 배울 때 공장코드표에 함께 넣는다
+    spec: str = ""               # 사양 코드(서류에 적힌 그대로, 없으면 빈 글자) — 짝을 배울 때 공장코드표에 함께 넣는다
     price: "Decimal | None" = None   # 공장 CI 의 단가. 수량이 같은 줄의 짝을 제안할 때만 쓰고 어디에도 적지 않는다(설계 25절)
 
 
@@ -123,14 +123,14 @@ class FactoryDoc:
 class Shipment:
     number: str
     factory_order: str
-    lines: dict[str, Decimal]    # 공장 품목코드 → 출하 수량
+    lines: dict[str, Decimal]    # 공장코드 → 출하 수량
     packages: list[Package]
     totals: "Totals | None"
     date: str = ""               # 마지막 출하일 = 공장 DN 날짜, 없으면 CI 날짜
     ship_from: str = ""          # 공장 PL 의 SHIP FROM(고객 PL 에 그대로)
     old_pl: tuple = ()           # 공장 PL 추출 파일에 없던 칸(옛 모양) — 결과에 알린다
-    specs: dict = field(default_factory=dict)     # 공장 품목코드 열쇠 → 사양 코드
-    prices: dict = field(default_factory=dict)    # 공장 품목코드 열쇠 → 공장 단가(서류마다 같을 때만)
+    specs: dict = field(default_factory=dict)     # 공장코드 열쇠 → 사양 코드
+    prices: dict = field(default_factory=dict)    # 공장코드 열쇠 → 공장 단가(서류마다 같을 때만)
     order_date: str = ""                          # 공장 주문일(서류마다 같을 때만)
 
 
@@ -306,7 +306,7 @@ def docs_by_number(docs: list[FactoryDoc]) -> dict[str, list[FactoryDoc]]:
 
 
 def _sum_lines(docs: list[FactoryDoc], kind: str) -> dict[str, tuple[str, Decimal]]:
-    """공장 품목코드 열쇠 → (서류에 적힌 코드, 수량 합). CI 는 수량, DN 은 출하 수량."""
+    """공장코드 열쇠 → (서류에 적힌 코드, 수량 합). CI 는 수량, DN 은 출하 수량."""
     total: dict[str, tuple[str, Decimal]] = {}
     for doc in docs:
         if doc.kind != kind:
@@ -347,7 +347,7 @@ def group_number(docs: list[FactoryDoc]) -> Shipment:
         if doc.factory_order.strip():
             orders.setdefault(_key(doc.factory_order), doc.factory_order.strip())
     if len(orders) > 1:
-        raise FactoryDocError(f"번호 {number}: 서류마다 공장 주문번호가 다릅니다: {', '.join(orders.values())}")
+        raise FactoryDocError(f"번호 {number}: 서류마다 공장 PO 번호가 다릅니다: {', '.join(orders.values())}")
     days = [d.date for d in docs if d.kind == "DN" and d.date] or [d.date for d in docs if d.kind == "CI" and d.date]
     packages = [p for d in docs if d.kind == "PL" for p in d.packages]
     pl_totals = [d.totals for d in docs if d.kind == "PL" and d.totals is not None]
@@ -387,7 +387,7 @@ class _Hit:
 def _row_with_code(ledger: list[LedgerRow], code: str, order: str) -> "LedgerRow | None":
     """공장코드표에는 없지만 PO누적의 줄에 그 공장 코드가 적혀 있는, 남은 수량이 있는 줄(설계 25.11 — 앞 출하 때 그 PO 에만 적은 코드).
 
-    공장 주문번호가 있으면 같은 번호가 적힌 줄만(없으면 번호가 빈 줄만) 본다. 하나로 정해질 때만 돌려준다.
+    공장 PO 번호가 있으면 같은 번호가 적힌 줄만(없으면 번호가 빈 줄만) 본다. 하나로 정해질 때만 돌려준다.
     """
     rows = [row for row in ledger if row.left > 0 and _key(code) and _key(row.factory) == _key(code)]
     if _key(order):
@@ -399,7 +399,7 @@ def _resolve(shipment: Shipment, factory: dict[str, FactoryCode], ledger: list[L
              direct: "dict[str, tuple[str, int]] | None" = None) -> list[_Hit]:
     """출하 하나의 줄마다 PO누적의 줄 하나를 찾는다(못 찾거나 둘 이상이면 FactoryDocError).
 
-    direct: 공장 품목코드 열쇠 → (PO번호, 줄 번호). 표를 거치지 않고 그 줄로 곧바로 잇는 짝(설계 25.11 — 표와 다른 코드).
+    direct: 공장코드 열쇠 → (PO번호, 줄 번호). 표를 거치지 않고 그 줄로 곧바로 잇는 짝(설계 25.11 — 표와 다른 코드).
 
     chosen: PO 가 둘 이상인 줄에서 사용자가 고른 PO. 그 줄의 후보 가운데 있을 때만 쓴다(후보가 아닌 PO 로 돌리지 않는다).
     """
@@ -411,39 +411,39 @@ def _resolve(shipment: Shipment, factory: dict[str, FactoryCode], ledger: list[L
         if at is not None:
             here = [row for row in ledger if (row.po_no, row.line) == at and row.left > 0]
             if len(here) != 1:
-                raise FactoryDocError(f"공장 품목코드 {code} 를 맞춘 PO {at[0]} 의 {at[1]}번 줄에 남은 수량이 없습니다. 만들지 않았습니다")
+                raise FactoryDocError(f"공장코드 {code} 를 맞춘 PO {at[0]} 의 {at[1]}번 줄에 남은 수량이 없습니다. 만들지 않았습니다")
             hits.append(_Hit(here[0], qty))
             continue
         found = customers_for(factory, code)
         if not found:
-            raise FactoryDocError(f"공장 품목코드 {code} 가 공장코드표에 없습니다. 캡처로 넣은 뒤(factory-add) 다시 하세요")
+            raise FactoryDocError(f"공장코드 {code} 가 공장코드표에 없습니다. 캡처로 넣은 뒤(factory-add) 다시 하세요")
         keys = {item_code(entry.customer) for entry in found}
         rows = [row for row in ledger if row.left > 0 and item_code(row.part) in keys]
         mine = [row for row in rows if not _key(row.factory) or _key(row.factory) == _key(code)]
         rows = mine or rows                             # 다른 공장 코드가 적힌 줄(다른 주문의 것, 설계 25.11)보다 이 코드 · 빈 줄이 먼저
-        if order_pos:                                   # 공장 주문번호가 PO누적의 PO 와 맞으면 그 PO 만 쓴다(다른 PO 로 돌리지 않음)
+        if order_pos:                                   # 공장 PO 번호가 PO누적의 PO 와 맞으면 그 PO 만 쓴다(다른 PO 로 돌리지 않음)
             rows_here = [row for row in rows if row.po_no in order_pos]
             if not rows_here:
                 others = ', '.join(dict.fromkeys(r.po_no for r in rows)) or '없음'
-                raise FactoryDocError(f"공장 주문번호 {shipment.factory_order} 는 PO {', '.join(sorted(order_pos))} 의 것인데 그 PO 에는 "
-                                      f"공장 품목코드 {code} 의 남은 수량이 없습니다. 다른 PO({others})로 돌리지 않고 만들지 않았습니다")
+                raise FactoryDocError(f"공장 PO 번호 {shipment.factory_order} 는 PO {', '.join(sorted(order_pos))} 의 것인데 그 PO 에는 "
+                                      f"공장코드 {code} 의 남은 수량이 없습니다. 다른 PO({others})로 돌리지 않고 만들지 않았습니다")
             rows = rows_here
         pos = list(dict.fromkeys(row.po_no for row in rows))
         if not pos:
-            raise FactoryDocError(f"공장 품목코드 {code} 에 맞는 PO 가 없습니다(PO누적에 남은 수량이 있는 줄이 없음)")
+            raise FactoryDocError(f"공장코드 {code} 에 맞는 PO 가 없습니다(PO누적에 남은 수량이 있는 줄이 없음)")
         if len(pos) > 1 and chosen:
             from workroom.records import po_key
             picked = [p for p in pos if po_key(p) == po_key(chosen)]
             if not picked:
-                raise FactoryDocError(f"고른 PO {chosen} 는 공장 품목코드 {code} 의 후보({', '.join(pos)})가 아닙니다. "
+                raise FactoryDocError(f"고른 PO {chosen} 는 공장코드 {code} 의 후보({', '.join(pos)})가 아닙니다. "
                                       "다른 PO 로 돌리지 않고 만들지 않았습니다")
             rows = [row for row in rows if row.po_no == picked[0]]
             pos = picked
         if len(pos) > 1:
-            raise FactoryDocError(f"공장 품목코드 {code} 에 맞는 PO 가 둘 이상입니다: {', '.join(pos)}. "
+            raise FactoryDocError(f"공장코드 {code} 에 맞는 PO 가 둘 이상입니다: {', '.join(pos)}. "
                                   "어느 PO 인지 알 수 없어 만들지 않았습니다(사용자가 PO 를 정하면 같은 서류로 --po <PO번호> 를 붙여 다시)")
         if len(rows) > 1:
-            raise FactoryDocError(f"PO {pos[0]} 에 공장 품목코드 {code} 에 맞는 줄이 둘 이상입니다. 대표에게 알려 주세요")
+            raise FactoryDocError(f"PO {pos[0]} 에 공장코드 {code} 에 맞는 줄이 둘 이상입니다. 대표에게 알려 주세요")
         hits.append(_Hit(rows[0], qty))
     return hits
 
@@ -476,7 +476,7 @@ def _combine(items: list[tuple[Shipment, list[_Hit]]]) -> tuple[list[CustomerShi
 
 def plan_customer_docs(shipments: list[Shipment], factory: dict[str, FactoryCode], ledger: list[LedgerRow],
                        chosen: str = "") -> list[CustomerShipment]:
-    """공장 품목코드 → 고객 품목코드(공장코드표를 거꾸로) → PO. 같은 PO 끼리 합친다. 만들 수 없으면 FactoryDocError(이유)."""
+    """공장코드 → 품목코드(공장코드표를 거꾸로) → PO. 같은 PO 끼리 합친다. 만들 수 없으면 FactoryDocError(이유)."""
     plans, errors = _combine([(s, _resolve(s, factory, ledger, chosen)) for s in shipments])
     if errors:
         raise FactoryDocError(next(iter(errors.values())))
@@ -608,7 +608,7 @@ class Proposal:
     numbers: str                 # 공장 번호들
     factory_order: str
     order_date: str
-    codes: list[str]             # 표에 없는 공장 품목코드
+    codes: list[str]             # 표에 없는 공장코드
     candidates: list            # factory_match.Candidate
 
 
@@ -734,16 +734,16 @@ def _match_unknown(data: Path, grouped: list, factory: dict[str, FactoryCode], l
             fixed.setdefault(candidate.po_no, []).extend(other)
             return True
 
-        # 그 PO 에 같은 공장 주문번호가 적혀 있으면 어느 PO 인지는 확실하다(주문을 넣고 적어 둔 번호 · 앞 출하 때 적힌 번호).
+        # 그 PO 에 같은 공장 PO 번호가 적혀 있으면 어느 PO 인지는 확실하다(주문을 넣고 적어 둔 번호 · 앞 출하 때 적힌 번호).
         # 줄 짝이 고객 서류를 바꾸지 않을 때만 묻지 않고 만든다: 수량으로 하나로 정해졌거나, 못 가리지만 그 줄들이 전부 다 온 경우(설계 25.10)
         sure = [c for c in candidates if c.by_order and not c.problem and all(
             pair.how == HOW_QTY or (pair.how in (HOW_PRICE, HOW_ANY) and pair.qty == pair.left) for pair in c.pairs)]
         if not match and not stray and len(candidates) == 1 and sure:
             if accept(sure[0], confirmed=False):
-                result.notes.append(f"공장 번호 {numbers}: 공장 주문번호 {order} 가 PO {sure[0].po_no} 에 적혀 있어 확인 없이 그 PO 로 만듭니다")
+                result.notes.append(f"공장 번호 {numbers}: 공장 PO 번호 {order} 가 PO {sure[0].po_no} 에 적혀 있어 확인 없이 그 PO 로 만듭니다")
             continue
         if match and stray:
-            hold(f"{head}. --pair 에 적은 공장 품목코드({', '.join(stray)})가 이 서류의 표에 없는 품목이 아닙니다. 코드를 다시 보세요. "
+            hold(f"{head}. --pair 에 적은 공장코드({', '.join(stray)})가 이 서류의 표에 없는 품목이 아닙니다. 코드를 다시 보세요. "
                  "만들지 않았습니다")
             continue
         if not match:
@@ -978,7 +978,7 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chose
     """이번에 들어온 공장 서류 추출 JSON 모두로 고객 CI · DN 을 만들고 PO누적을 고친다.
 
     chosen: 품목이 열린 PO 둘 이상에 있어 멈췄을 때 사용자가 고른 PO(그 품목의 후보일 때만 쓴다).
-    match: 공장코드표에 없는 품목을, 사용자가 확인한 PO(chosen)에 단서로 맞춰 만든다(설계 25절). picks 는 공장 품목코드 → PO 줄 번호.
+    match: 공장코드표에 없는 품목을, 사용자가 확인한 PO(chosen)에 단서로 맞춰 만든다(설계 25절). picks 는 공장코드 → PO 줄 번호.
     """
     data = data_folder(repo)
     locked = [name for name, path in ((ACCUM_FILE, ledger_path(data)), (SHIP_FILE, data / SHIP_FILE),
@@ -1239,7 +1239,7 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chose
                                f"{pair.code} 입니다. 표는 그대로 두고 PO누적의 PO {plan.po_no} {pair.line}번 줄에만 {pair.code} 로 적었습니다")
 
         def touch(row: LedgerRow, quantities=plan.quantities, days=days, orders=orders, taught=taught, other=other) -> None:
-            if row.part in quantities:                 # 이번 출하 품목: 마지막 출하 = 공장 DN 날짜, 공장 주문번호
+            if row.part in quantities:                 # 이번 출하 품목: 마지막 출하 = 공장 DN 날짜, 공장 PO 번호
                 if days:
                     row.last_ship = max(days)
                 if orders:
@@ -1265,7 +1265,7 @@ def apply_factory(repo: Path, extraction_paths: list[Path], now: datetime, chose
             entry.left = {row.part: row.left for row in rows if row.left > 0}
         except Exception as e:
             entry.notes.append(f"고객 CI · DN 은 만들었지만 {ACCUM_FILE} 를 고치지 못했습니다({e}). {sync_hint(plan.po_no)}"
-                               " 마지막 출하 · 공장 주문번호 칸은 비어 있을 수 있습니다")
+                               " 마지막 출하 · 공장 PO 번호 칸은 비어 있을 수 있습니다")
         with_pl = [s for s in plan.shipments if has_pl.get(id(s))]
         usable = []
         for s in with_pl:

@@ -44,7 +44,7 @@ def test_load_factory_missing_file_is_empty(tmp_path):
 
 
 def test_load_factory_needs_first_two_columns(tmp_path):
-    with pytest.raises(FactoryError, match="고객 품목코드"):
+    with pytest.raises(FactoryError, match="Item Code"):
         load_factory(make(tmp_path, [("a", "b")], header=("가", "나")))
 
 
@@ -144,8 +144,8 @@ def test_add_codes_adds_new_and_keeps_existing(tmp_path):
     assert table["01234567"].factory == "ACMEMODEL1-00000001"          # 바뀌지 않음
     assert table["00123456"] == FactoryCode("00123456", "ACMEMODEL2-00000002", "ACMEMODEL2/X")
     ws = openpyxl.load_workbook(path).worksheets[0]
-    assert ws["A3"].value == "00123456" and ws["A3"].number_format == "@"   # 앞자리 0 이 지켜진다
-    assert ws["B3"].number_format == "@"
+    assert ws["B3"].value == "00123456" and ws["B3"].number_format == "@"   # 앞자리 0 이 지켜진다(Item Code 칸)
+    assert ws["D3"].number_format == "@" and ws["C3"].value == "ACMEMODEL2"   # Factory Code 칸 · Factory Item 은 저절로
     assert "캡처" in " ".join(str(c.value) for c in ws[3])
 
 
@@ -201,7 +201,7 @@ def test_unconfirmed_rows_lists_auto_added_lines(tmp_path):
     path = tmp_path / "공장코드.xlsx"
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.append(["고객 품목코드", "공장 품목코드", "공장 사양 코드", "품명", "출처", "넣은 날", "확인", "메모"])
+    ws.append(["Item Code", "Factory Code", "Spec Code", "품명", "출처", "넣은 날", "확인", "메모"])
     ws.append(["01234567", "ACMEMODEL1-00000001", "ACMEMODEL1/A", None, "캡처", "2026-11-17", "자동 입력(캡처) 2026-11-17, 확인 필요", None])
     ws.append(["01234568", "ACMEMODEL2-00000002", None, None, "사이트(크롬확장)", "2026-11-18", "자동 입력(사이트(크롬확장)) 2026-11-18, 확인 필요", None])
     ws.append(["01234569", "ACMEMODEL3-00000003", None, None, "캡처", "2026-11-17", None, None])          # 사람이 확인하고 지운 줄

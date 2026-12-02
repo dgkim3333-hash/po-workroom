@@ -1,4 +1,4 @@
-"""keyin-paste: 키인 파일의 품목마다 고객 품목코드 · 공장 품목코드 · 공장 사양 코드를 한 줄씩 적어 낸다.
+"""keyin-paste: 키인 파일의 품목마다 품목코드 · 공장코드 · 사양 코드를 한 줄씩 적어 낸다.
 
 회사 주문 화면에 사용자가 손으로 붙여 넣을 값이다. Claude 는 이 출력의 값을 글자 그대로 복사 상자에 옮긴다(스킬 keyin-paste).
 키인 파일은 읽기만 한다(고치지 않고, 잠금 · 사본도 만들지 않는다).
@@ -103,13 +103,13 @@ def paste_lines(shown: PasteFile, others: list[str], unreadable: "list[str] | No
     missing: list[str] = []
     for line in shown.lines:
         out.append(f"{line.no}번 | 수량 {line.qty} | {line.desc}")
-        out.append(f"{PART}: {line.part or NONE}")
-        out.append(f"{FACTORY}: {line.factory or NONE}")
-        out.append(f"{SPEC}: {line.spec or NONE}")
+        out.append(f"품목코드: {line.part or NONE}")          # 글 속에서는 한국어 짧은 이름(표의 칸 이름은 Item Code …)
+        out.append(f"공장코드: {line.factory or NONE}")
+        out.append(f"사양 코드: {line.spec or NONE}")
         if not line.factory:
             missing.append(f"{line.no}번 {line.part}")
     if missing:
-        out.append(f"알림: 공장코드가 없는 품목 {len(missing)}줄({' · '.join(missing)}). 주문은 공장 품목코드로 넣습니다 — "
+        out.append(f"알림: 공장코드가 없는 품목 {len(missing)}줄({' · '.join(missing)}). 주문은 공장코드로 넣습니다 — "
                    f"먼저 공장코드를 찾아 넣으세요({HOW_TO_FIND}).")
     if unreadable:
         out.append(f"알림: {unreadable_note(unreadable)}. 보여 드린 PO 가 맞는지 첫 줄의 PO번호를 확인하세요.")

@@ -1,7 +1,7 @@
-"""공장코드.xlsx: 고객 품목코드 → 공장 품목코드 · 공장 사양 코드.
+"""공장코드.xlsx: 품목코드 → 공장코드 · 사양 코드.
 
 회사가 사람이 관리하는 표다. 프로그램은 읽기만 한다(줄을 더하는 일은 확인을 받은 뒤 다른 명령이 한다).
-첫 시트 1행 머리글에 '고객 품목코드' 와 '공장 품목코드' 가 꼭 있어야 하고 나머지 열은 없어도 된다.
+첫 시트 1행 머리글에 'Item Code' 와 'Factory Code'(옛 이름 '고객 품목코드' · '공장 품목코드' 도 읽음) 가 꼭 있어야 하고 나머지 열은 없어도 된다.
 찾는 열쇠는 마크업표와 같은 같은 품목 규칙(markup.item_code): '모델-코드' 로 적어도 코드만 적어도 같은 품목.
 """
 import io
@@ -13,14 +13,18 @@ from pathlib import Path
 
 import openpyxl
 from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
 
 from workroom.backup import backup_copy
 from workroom.markup import AddReport, item_code
+from workroom.names import FACTORY_CODE, FACTORY_ITEM, ITEM, ITEM_CODE, SPEC_CODE, canon, factory_item
 
 FACTORY_FILE = "공장코드.xlsx"
-CUSTOMER_COLUMN = "고객 품목코드"
-FACTORY_COLUMN = "공장 품목코드"
-SPEC_COLUMN = "공장 사양 코드"
+ITEM_COLUMN = ITEM                      # 품목(고객 PO 에 「품목-품목코드」로 적혔을 때의 앞부분). 모르면 빈 칸
+CUSTOMER_COLUMN = ITEM_CODE             # 품목코드
+FACTORY_ITEM_COLUMN = FACTORY_ITEM      # 공장 품목(공장코드의 - 앞부분). 프로그램이 채운다
+FACTORY_COLUMN = FACTORY_CODE           # 공장코드
+SPEC_COLUMN = SPEC_CODE                 # 사양 코드
 DESC_COLUMN = "품명"
 SOURCE_COLUMN = "출처"
 DATE_COLUMN = "넣은 날"
@@ -28,10 +32,13 @@ NOTE_COLUMN = "확인"
 MEMO_COLUMN = "메모"
 
 # 가짜 예시. 친구가 자기 품목으로 바꾼다
-EXAMPLE_ROWS = [["01234567", "ACMEMODEL1-00000001", "ACMEMODEL1/A/B/C", "가짜 예시 품목", None, None,
+EXAMPLE_ROWS = [[None, "01234567", "ACMEMODEL1", "ACMEMODEL1-00000001", "ACMEMODEL1/A/B/C", "가짜 예시 품목", None, None,
                  "가짜 예시입니다. 지우고 실제 코드를 적으세요", None]]
-_ALL_COLUMNS = [CUSTOMER_COLUMN, FACTORY_COLUMN, SPEC_COLUMN, DESC_COLUMN, SOURCE_COLUMN, DATE_COLUMN,
-                NOTE_COLUMN, MEMO_COLUMN]
+_ALL_COLUMNS = [ITEM_COLUMN, CUSTOMER_COLUMN, FACTORY_ITEM_COLUMN, FACTORY_COLUMN, SPEC_COLUMN, DESC_COLUMN, SOURCE_COLUMN,
+                DATE_COLUMN, NOTE_COLUMN, MEMO_COLUMN]
+_WIDTHS = {ITEM_COLUMN: 16, CUSTOMER_COLUMN: 18, FACTORY_ITEM_COLUMN: 16, FACTORY_COLUMN: 26, SPEC_COLUMN: 26, DESC_COLUMN: 20,
+           SOURCE_COLUMN: 12, DATE_COLUMN: 12, NOTE_COLUMN: 34, MEMO_COLUMN: 20}
+_CODE_COLUMNS = (ITEM_COLUMN, CUSTOMER_COLUMN, FACTORY_ITEM_COLUMN, FACTORY_COLUMN, SPEC_COLUMN)
 
 
 class FactoryError(Exception):
@@ -40,9 +47,9 @@ class FactoryError(Exception):
 
 @dataclass(frozen=True)
 class FactoryCode:
-    customer: str   # 고객 품목코드(표에 적힌 그대로)
-    factory: str    # 공장 품목코드
-    spec: str       # 공장 사양 코드(없으면 빈 글자)
+    customer: str   # 품목코드(표에 적힌 그대로)
+    factory: str    # 공장코드
+    spec: str       # 사양 코드(없으면 빈 글자)
 
 
 def _text(value) -> str:
@@ -71,7 +78,7 @@ def spec_key(text: str) -> str:
 
 
 def load_factory(path: Path) -> dict[str, FactoryCode]:
-    """공장코드표를 읽는다. 열쇠는 item_code(고객 품목코드). 파일이 없으면 빈 표."""
+    """공장코드표를 읽는다. 열쇠는 item_code(품목코드). 파일이 없으면 빈 표."""
     path = Path(path)
     try:
         data = path.read_bytes()
@@ -87,7 +94,7 @@ def load_factory(path: Path) -> dict[str, FactoryCode]:
         rows = list(wb.worksheets[0].iter_rows(values_only=True))
     finally:
         wb.close()
-    header = [_text(v) for v in (rows[0] if rows else [])]
+    header = [canon(_text(v)) for v in (rows[0] if rows else [])]      # 옛 칸 이름의 표도 읽는다
     if CUSTOMER_COLUMN not in header or FACTORY_COLUMN not in header:
         raise FactoryError(f"{FACTORY_FILE} 첫 줄(머리글)에 '{CUSTOMER_COLUMN}' 와 '{FACTORY_COLUMN}' 열이 있어야 합니다.")
     cust_at, fact_at = header.index(CUSTOMER_COLUMN), header.index(FACTORY_COLUMN)
@@ -124,7 +131,7 @@ UNCONFIRMED = "확인 필요"
 
 
 def unconfirmed_rows(path: Path) -> list[tuple[str, str, str, str]]:
-    """「확인」 칸에 「확인 필요」가 남은 줄: (고객 품목코드, 공장 품목코드, 출처, 넣은 날). 자동으로 넣고 사람이 아직 확인하지 않은 줄이다.
+    """「확인」 칸에 「확인 필요」가 남은 줄: (품목코드, 공장코드, 출처, 넣은 날). 자동으로 넣고 사람이 아직 확인하지 않은 줄이다.
 
     시험 때 넣은 가짜 값이 실제 표에 남아 있지 않은지 볼 때 쓴다. 파일이 없거나 읽을 수 없으면 빈 목록(읽기 오류는 load_factory 가 알린다)."""
     try:
@@ -135,7 +142,7 @@ def unconfirmed_rows(path: Path) -> list[tuple[str, str, str, str]]:
         rows = list(wb.worksheets[0].iter_rows(values_only=True))
     finally:
         wb.close()
-    header = [_text(v) for v in (rows[0] if rows else [])]
+    header = [canon(_text(v)) for v in (rows[0] if rows else [])]      # 옛 칸 이름의 표도 읽는다
     if CUSTOMER_COLUMN not in header or FACTORY_COLUMN not in header or NOTE_COLUMN not in header:
         return []
     at = {name: header.index(name) for name in (CUSTOMER_COLUMN, FACTORY_COLUMN, SOURCE_COLUMN, DATE_COLUMN, NOTE_COLUMN)
@@ -158,7 +165,7 @@ def factory_for(table: dict[str, FactoryCode], part: str) -> FactoryCode | None:
 
 
 def customers_for(table: dict[str, FactoryCode], factory_code: str) -> list[FactoryCode]:
-    """공장 품목코드(대소문자 · 공백 무시)가 같은 줄들."""
+    """공장코드(대소문자 · 공백 무시)가 같은 줄들."""
     want = _squash(str(factory_code or ""))
     return [entry for entry in table.values() if _squash(entry.factory) == want]
 
@@ -173,26 +180,26 @@ def write_example_factory(path: Path) -> None:
         ws.append(row)
     for cell in ws[1]:
         cell.font = Font(bold=True)
-    for letter, width in zip("ABCDEFGH", (18, 26, 26, 20, 12, 12, 34, 20)):
-        ws.column_dimensions[letter].width = width
+    for n, column in enumerate(_ALL_COLUMNS, start=1):
+        ws.column_dimensions[get_column_letter(n)].width = _WIDTHS[column]
     ws.freeze_panes = "A2"
-    for row in ws.iter_rows(min_row=2, max_col=2):
+    for row in ws.iter_rows(min_row=2, max_col=len(_CODE_COLUMNS)):
         for c in row:
             c.number_format = "@"
     wb.save(path)
 
 
 def parse_factory_entry(text: str) -> tuple[str, str, str]:
-    """「고객코드=공장코드」 또는 「고객코드=공장코드:사양코드」를 (고객 품목코드, 공장 품목코드, 사양 코드)로."""
+    """「고객코드=공장코드」 또는 「고객코드=공장코드:사양코드」를 (품목코드, 공장코드, 사양 코드)로."""
     code, sep, rest = str(text).partition("=")
     factory, _, spec = rest.partition(":")
     code, factory, spec = code.strip(), factory.strip(), spec.strip()
     if not sep or not code or not factory:
         raise FactoryError(f"'{text}' 는 고객코드=공장코드 모양이 아닙니다(예: 01234567=ACMEMODEL1-00000001:ACMEMODEL1/A)")
-    # 공장 품목코드 · 사양 코드는 영문 · 숫자 · 기호뿐이다. 한글 · 전각 글자는 캡처를 잘못 읽은 것(옆 캡처 글이 붙음 등)
+    # 공장코드 · 사양 코드는 영문 · 숫자 · 기호뿐이다. 한글 · 전각 글자는 캡처를 잘못 읽은 것(옆 캡처 글이 붙음 등)
     odd = [ch for ch in factory + spec if not 32 <= ord(ch) < 127]
     if odd:
-        raise FactoryError(f"'{text}' 의 공장 품목코드 · 사양 코드에 영문 · 숫자 · 기호가 아닌 글자('{''.join(odd)}')가 있습니다. "
+        raise FactoryError(f"'{text}' 의 공장코드 · 사양 코드에 영문 · 숫자 · 기호가 아닌 글자('{''.join(odd)}')가 있습니다. "
                            "캡처를 다시 보고 글자 확인 뒤 넣으세요(아무것도 넣지 않았습니다)")
     return code, factory, spec
 
@@ -200,6 +207,160 @@ def parse_factory_entry(text: str) -> tuple[str, str, str]:
 def _locked(path: Path) -> bool:
     from workroom import excel_out
     return excel_out.is_locked(path)
+
+
+def _upgrade(ws) -> dict[str, int]:
+    """시트를 지금 모양으로 맞추고 칸 이름 → 칸 번호를 돌려준다(쓰기 전에 부른다 · 설계 「코드 이름」).
+
+    옛 칸 이름을 새 이름으로 바꾸고, 없으면 Item 칸(Item Code 바로 앞) · Factory Item 칸(Factory Code 바로 앞)을 끼워 넣고,
+    Spec Code · 출처 · 넣은 날 · 확인 칸을 끝에 더한다. Factory Item 은 Factory Code 로 다시 채운다(계산되는 칸).
+    """
+    def header() -> list[str]:
+        return [canon(c.value) for c in ws[1]]
+
+    for cell in ws[1]:
+        if cell.value is not None and canon(cell.value) != str(cell.value):
+            cell.value = canon(cell.value)
+    for new, before in ((ITEM_COLUMN, CUSTOMER_COLUMN), (FACTORY_ITEM_COLUMN, FACTORY_COLUMN)):
+        if new in header():
+            continue
+        at = header().index(before) + 1
+        widths = {n: ws.column_dimensions[get_column_letter(n)].width for n in range(at, ws.max_column + 1)}
+        ws.insert_cols(at)
+        for n, width in widths.items():                # 끼워 넣은 칸 뒤의 너비를 한 칸씩 민다
+            ws.column_dimensions[get_column_letter(n + 1)].width = width
+        ws.column_dimensions[get_column_letter(at)].width = _WIDTHS[new]
+        ws.cell(1, at, new).font = Font(bold=True)
+    names_now = header()
+    for column in (SPEC_COLUMN, SOURCE_COLUMN, DATE_COLUMN, NOTE_COLUMN):
+        if column not in names_now:
+            names_now.append(column)
+            ws.cell(1, len(names_now), column).font = Font(bold=True)
+    at = {column: names_now.index(column) + 1 for column in names_now if column}
+    for r in range(2, ws.max_row + 1):
+        code = _text(ws.cell(r, at[FACTORY_COLUMN]).value)
+        if code or ws.cell(r, at[FACTORY_ITEM_COLUMN]).value not in (None, ""):
+            cell = ws.cell(r, at[FACTORY_ITEM_COLUMN], factory_item(code) or None)
+            cell.number_format = "@"
+    return at
+
+
+def _open_for_write(path: Path):
+    """쓰려고 표를 연다. (통합 문서, 첫 시트, 칸 이름 → 칸 번호). 엑셀에 열려 있거나 열 수 없으면 FactoryError."""
+    if _locked(path):
+        raise FactoryError(f"{FACTORY_FILE} 가 엑셀에 열려 있습니다. 닫고 다시 하세요")
+    try:
+        wb = openpyxl.load_workbook(path)
+    except Exception as e:
+        raise FactoryError(f"{FACTORY_FILE} 를 열지 못했습니다(엑셀 통합 문서 .xlsx 인지 확인): {e}") from None
+    ws = wb.worksheets[0]
+    return wb, ws, _upgrade(ws)
+
+
+def _save_table(wb, path: Path) -> None:
+    temp = path.with_name(path.name + ".tmp")
+    try:
+        wb.save(temp)
+        os.replace(temp, path)
+    except OSError as e:
+        temp.unlink(missing_ok=True)
+        raise FactoryError(f"{FACTORY_FILE} 에 쓰지 못했습니다: {e}") from None
+
+
+def note_items(path: Path, pairs: "list[tuple[str, str]]", now: datetime, backup_dir: Path,
+               filled: "list[str] | None" = None) -> list[str]:
+    """고객 PO 에 「품목-품목코드」로 적혀 온 품목(Item)을 표의 그 품목코드 줄 Item 칸에 적는다(빈 칸일 때만).
+
+    pairs: (품목, 품목코드 글). 표에 없는 품목코드는 건너뛴다. 이미 다른 품목이 적혀 있으면 바꾸지 않고 그 사실을 글로 돌려준다.
+    적을 것이 없으면 파일을 건드리지 않는다. 표가 없으면 빈 목록. 엑셀에 열려 있으면 적지 않고 그 사실을 돌려준다.
+    filled: 준 목록이 있으면 새로 적은 「품목(품목코드)」를 담는다.
+    """
+    path = Path(path)
+    wanted: dict[str, str] = {}
+    for item, code in pairs:
+        if str(item or "").strip():
+            wanted.setdefault(item_code(code), str(item).strip())
+    if not wanted or not path.exists():
+        return []
+    try:
+        wb = openpyxl.load_workbook(path)
+    except Exception:
+        return []
+    try:
+        ws = wb.worksheets[0]
+        header = [canon(c.value) for c in ws[1]]
+        if CUSTOMER_COLUMN not in header:
+            return []
+        code_at = header.index(CUSTOMER_COLUMN) + 1
+        item_at = header.index(ITEM_COLUMN) + 1 if ITEM_COLUMN in header else None
+        todo: list[tuple[str, str]] = []            # (품목코드 글, 품목)
+        told: list[str] = []
+        for r in range(2, ws.max_row + 1):
+            code = _text(ws.cell(r, code_at).value)
+            item = wanted.get(item_code(code)) if code else None
+            if item is None:
+                continue
+            have = _text(ws.cell(r, item_at).value) if item_at else ""
+            if not have:
+                todo.append((code, item))
+            elif _squash(have) != _squash(item):
+                told.append(f"{FACTORY_FILE} 의 품목코드 {code} 줄에는 품목(Item)이 {have} 로 적혀 있는데 이 PO 에는 {item} 로 "
+                            "적혀 있습니다. 표는 바꾸지 않았습니다")
+        if not todo:
+            return told
+    finally:
+        wb.close()
+    try:
+        wb, ws, at = _open_for_write(path)
+    except FactoryError as e:
+        return told + [f"{e}({FACTORY_FILE} 의 Item 칸에 품목을 적지 못했습니다. 다음에 그 PO 를 정리할 때 적습니다)"]
+    try:
+        keys = {item_code(code): item for code, item in todo}
+        for r in range(2, ws.max_row + 1):
+            item = keys.get(item_code(_text(ws.cell(r, at[CUSTOMER_COLUMN]).value)))
+            if item is not None and not _text(ws.cell(r, at[ITEM_COLUMN]).value):
+                ws.cell(r, at[ITEM_COLUMN], item).number_format = "@"
+        backup_copy(path, backup_dir, now)
+        try:
+            _save_table(wb, path)
+        except FactoryError as e:
+            return told + [str(e)]
+    finally:
+        wb.close()
+    if filled is not None:
+        filled.extend(f"{item}({code})" for code, item in todo)
+    return told
+
+
+def droppable_rows(path: Path) -> list[tuple[str, str, str, str]]:
+    """지울 수 있는 줄: 출처가 「캡처」이고 「확인」 칸에 「확인 필요」가 남은 줄(시험 때 넣은 가짜 값일 수 있다)."""
+    return [row for row in unconfirmed_rows(path) if row[2].strip() == "캡처"]
+
+
+def drop_codes(path: Path, codes: list[str], now: datetime, backup_dir: Path) -> list[tuple[str, str]]:
+    """사용자가 고른 품목코드의 줄을 표에서 지운다(백업 뒤). 지운 (품목코드, 공장코드)들.
+
+    표에 없는 품목코드가 하나라도 있으면 아무것도 지우지 않고 FactoryError. 엑셀에 열려 있어도 FactoryError.
+    """
+    path = Path(path)
+    table = load_factory(path)
+    keys = list(dict.fromkeys(item_code(code) for code in codes))
+    missing = [code for code in codes if item_code(code) not in table]
+    if missing:
+        raise FactoryError(f"{FACTORY_FILE} 에 없는 품목코드입니다: {', '.join(missing)}. 아무것도 지우지 않았습니다")
+    wb, ws, at = _open_for_write(path)
+    try:
+        gone: list[tuple[str, str]] = []
+        for r in range(ws.max_row, 1, -1):
+            code = _text(ws.cell(r, at[CUSTOMER_COLUMN]).value)
+            if code and item_code(code) in keys:
+                gone.append((code, _text(ws.cell(r, at[FACTORY_COLUMN]).value)))
+                ws.delete_rows(r)
+        backup_copy(path, backup_dir, now)
+        _save_table(wb, path)
+    finally:
+        wb.close()
+    return list(reversed(gone))
 
 
 def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now: datetime,
@@ -222,7 +383,7 @@ def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now:
     table = load_factory(path)                # 고쳐야 할 표에는 넣지 않는다
     report = AddReport()
     fresh: list[tuple[str, str, str]] = []
-    fills: dict[str, tuple[str, str]] = {}     # item_code → (고객 품목코드, 사양 코드): 공장 코드가 같고 표의 사양 칸만 빈 줄
+    fills: dict[str, tuple[str, str]] = {}     # item_code → (품목코드, 사양 코드): 공장 코드가 같고 표의 사양 칸만 빈 줄
     for customer, factory, spec in entries:
         old = table.get(item_code(customer))
         if old is None:
@@ -250,24 +411,22 @@ def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now:
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "공장코드"
-        for c, head in enumerate((CUSTOMER_COLUMN, FACTORY_COLUMN), start=1):
+        for c, head in enumerate(_ALL_COLUMNS, start=1):
             ws.cell(1, c, head).font = Font(bold=True)
+            ws.column_dimensions[get_column_letter(c)].width = _WIDTHS[head]
+        ws.freeze_panes = "A2"
     try:
-        header = [str(c.value).strip() if c.value is not None else "" for c in ws[1]]
-        for column in (SPEC_COLUMN, SOURCE_COLUMN, DATE_COLUMN, NOTE_COLUMN):
-            if column not in header:
-                header.append(column)
-                ws.cell(1, len(header), column).font = Font(bold=True)
-        at = {column: header.index(column) + 1 for column in header if column}
+        at = _upgrade(ws)                              # 옛 칸 이름 · 옛 순서의 표는 여기서 새 모양이 된다
         last = max((r for r in range(1, ws.max_row + 1)
                     if any(ws.cell(r, at[c]).value not in (None, "") for c in (CUSTOMER_COLUMN, FACTORY_COLUMN))), default=1)
         for offset, (customer, factory, spec) in enumerate(fresh, start=1):
             row_no = last + offset
-            for column, value in ((CUSTOMER_COLUMN, customer), (FACTORY_COLUMN, factory), (SPEC_COLUMN, spec or None),
+            for column, value in ((CUSTOMER_COLUMN, customer), (FACTORY_ITEM_COLUMN, factory_item(factory) or None),
+                                  (FACTORY_COLUMN, factory), (SPEC_COLUMN, spec or None),
                                   (SOURCE_COLUMN, source), (DATE_COLUMN, f"{now:%Y-%m-%d}"),
                                   (NOTE_COLUMN, note if note is not None else f"자동 입력({source}) {now:%Y-%m-%d}, 확인 필요")):
                 cell = ws.cell(row_no, at[column], value)
-                if column in (CUSTOMER_COLUMN, FACTORY_COLUMN, SPEC_COLUMN):
+                if column in _CODE_COLUMNS:
                     cell.number_format = "@"          # 글자 칸: 앞자리 0 이 지켜진다
             report.added.append(customer)
         for r in range(2, last + 1):

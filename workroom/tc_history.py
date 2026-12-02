@@ -1,7 +1,7 @@
 """T&C이력 폴더로 예전 PO 찾기 · 등록(설계 24.10).
 
 프로그램을 쓰기 전에 받은 PO 는 PO누적에 없어, 공장 CI 가 와도 고객 CI · DN · PL 을 만들 수 없다.
-그때 공장 품목코드 → (공장코드표) → 고객 품목코드로 바꿔 T&C 이력에서 그 PO 를 찾고, 사람이 맞다고 하면
+그때 공장코드 → (공장코드표) → 품목코드로 바꿔 T&C 이력에서 그 PO 를 찾고, 사람이 맞다고 하면
 PO누적에 올린다. 등록한 PO 는 다음부터 PO누적에서 바로 찾는다.
 
 T&C 이력 파일은 친구가 회사 공용 폴더에서 `T&C이력` 폴더로 복사해 둔 것이다. 읽기만 하고 고치지 않는다.
@@ -42,7 +42,7 @@ class HistoryError(Exception):
 
 @dataclass
 class HistoryLine:
-    part: str        # T&C 의 ITEM CODE(고객 품목코드) 글자 그대로
+    part: str        # T&C 의 ITEM CODE(품목코드) 글자 그대로
     desc: str
     qty: Decimal
     amount: Decimal  # Revenue Base Amt(통화) — 고객 금액(부가세 없음)
@@ -251,9 +251,9 @@ def zero_warning(pos: list[HistoryPo]) -> str:
 
 
 def find_candidates(pos: list[HistoryPo], needs: dict, registered: set[str]) -> list[HistoryPo]:
-    """needs(고객 품목코드 → 이번 출하 수량)를 모두 담고 수량이 넉넉한 PO. registered(po_key)는 뺀다. 날짜 순.
+    """needs(품목코드 → 이번 출하 수량)를 모두 담고 수량이 넉넉한 PO. registered(po_key)는 뺀다. 날짜 순.
 
-    열쇠는 고객 품목코드 하나이거나, 공장 품목코드 하나에 이어진 고객 품목코드가 여럿이면 그 묶음(tuple, 하나만 맞으면 됨).
+    열쇠는 품목코드 하나이거나, 공장코드 하나에 이어진 품목코드가 여럿이면 그 묶음(tuple, 하나만 맞으면 됨).
     """
     want = [(tuple(item_code(c) for c in (code if isinstance(code, tuple) else (code,))), qty) for code, qty in needs.items()]
     lengths = {len(k) for keys, _ in want for k in keys if k.isdigit()}

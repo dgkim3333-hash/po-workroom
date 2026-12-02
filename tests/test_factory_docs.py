@@ -376,7 +376,7 @@ def test_factory_pending_skips_done(work, capsys, monkeypatch):
     assert out.strip().splitlines()[-1] == "대기 1건" and "two.pdf" in out and "one.pdf" not in out
 
 
-# ---- 45-1: 같은 출하를 두 번 만들지 않음 · 공장 주문번호 PO 우선 엄격히 ----
+# ---- 45-1: 같은 출하를 두 번 만들지 않음 · 공장 PO 번호 PO 우선 엄격히 ----
 def test_failed_load_of_one_doc_blocks_the_whole_number(work, capsys, monkeypatch):
     repo, data = ready(work)
     calls = []

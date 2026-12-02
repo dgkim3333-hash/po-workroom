@@ -155,8 +155,8 @@ def test_cli_check_factory_shows_unconfirmed_rows(tmp_path, capsys):
     wb = openpyxl.load_workbook(path)
     ws = wb.worksheets[0]
     for n in range(12):
-        ws.append([f"0200{n:04d}", f"ACMEPART-{n:08d}", None, None, "캡처", "2026-11-17", "자동 입력(캡처) 2026-11-17, 확인 필요", None])
-    ws.append(["02009999", "ACMEPART-99999999", None, None, "사이트(크롬확장)", "2026-11-20", "자동 입력(사이트(크롬확장)) 2026-11-20, 확인 필요", None])
+        ws.append([None, f"0200{n:04d}", "ACMEPART", f"ACMEPART-{n:08d}", None, None, "캡처", "2026-11-17", "자동 입력(캡처) 2026-11-17, 확인 필요", None])
+    ws.append([None, "02009999", "ACMEPART", "ACMEPART-99999999", None, None, "사이트(크롬확장)", "2026-11-20", "자동 입력(사이트(크롬확장)) 2026-11-20, 확인 필요", None])
     wb.save(path)
     code, out = run(capsys, "--repo", str(repo), "check-factory")
     lines = out.splitlines()

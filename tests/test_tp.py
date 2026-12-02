@@ -155,7 +155,7 @@ def test_match_tp_skips_pos_that_already_have_tp():
 def test_match_tp_po_with_blank_spec_is_not_a_candidate():
     ledger = [lrow("PO-1", 1, "ACMEMODEL1/A", "10"), lrow("PO-1", 2, "", "4")]
     m = match_tp(doc(), ledger, TODAY)
-    assert m.po_no is None and m.state == WAIT and "공장 사양 코드가 없는 품목" in m.reason and "PO-1" in m.reason
+    assert m.po_no is None and m.state == WAIT and "사양 코드가 없는 품목" in m.reason and "PO-1" in m.reason
 
 
 def test_match_tp_repeated_lines_count_quantity_pairs():

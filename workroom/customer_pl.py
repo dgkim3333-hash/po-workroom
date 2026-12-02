@@ -3,7 +3,7 @@
 공장 PL 한 장(번호 하나)마다 고객 PL 한 장. 그대로 두는 것: 제목 · LOADING REFERENCE NUMBER(공장 번호) · SHIP FROM ·
 짐 줄(짐번호 · 설명 · 치수 · 부피 · 무게 · 적재) · 합계. 바꾸는 것: Print Date(만든 날) · Customer PO Number(고객 PO번호) ·
 Order acknowledgment ref.(빈칸) · SHIP TO · BILL TO(고객표 주소) · Incoterms(회사 CI · DN 양식의 Terms of Delivery) ·
-Remarks(빈칸) · REGISTERED OFFICE(회사 양식의 회사 정보). 회사 → 공장 주문번호 · 공장 본사 · 은행 정보는 넣지 않는다.
+Remarks(빈칸) · REGISTERED OFFICE(회사 양식의 회사 정보). 회사 → 공장 PO 번호 · 공장 본사 · 은행 정보는 넣지 않는다.
 숫자는 공장 PL 값 그대로(반올림 없음)이고 표시만 쉼표를 넣는다. 합계는 공장 PL 의 합계 값을 옮기고, 짐을 더한 값과 다르면
 만들지 않는다. 로고 · 회사 정보는 회사 양식(CIDN양식.xlsx)에서 가져온다(코드에 회사 정보를 적지 않는다).
 """

@@ -460,8 +460,18 @@ def process_one(repo: Path, extraction_path: Path, now: datetime) -> Outcome:
         moved: list[str] = []
         update_ledger(data, now, add)   # PO누적은 맨 마지막 쓰기: 앞에서 실패하면 쓰지 않는다
         notes.append(f"{ACCUM_FILE} 에 이 PO 의 품목 {len(new_rows)}줄을 더했습니다")
+        try:        # PO 에 「품목-품목코드」로 적혀 온 품목(Item)을 공장코드표의 Item 칸에 적어 둔다(빈 칸일 때만 · 설계 「코드 이름」)
+            from workroom.factory_codes import note_items
+            from workroom.markup import item_prefix
+            pairs = [(item_prefix(d.line.part), d.line.part) for d in result.deducted if item_prefix(d.line.part)]
+            written: list[str] = []
+            notes.extend(note_items(data / FACTORY_FILE, pairs, now, data / "백업", written))
+            if written:
+                notes.append(f"{FACTORY_FILE} 의 Item 칸에 이 PO 의 품목을 적었습니다: {', '.join(written)}")
+        except Exception as e:      # 표에 못 적어도 PO 정리는 끝난 것이다
+            notes.append(f"{FACTORY_FILE} 의 Item 칸에 품목을 적지 못했습니다({e}). PO 정리는 끝났습니다")
         if before.known:
-            notes.append(f"보관 서류로 {ACCUM_FILE} 에 넣었던 PO 입니다. 그 줄을 이 PO 의 줄로 바꾸고 공장 주문번호 · 공장 코드를 지켰습니다"
+            notes.append(f"보관 서류로 {ACCUM_FILE} 에 넣었던 PO 입니다. 그 줄을 이 PO 의 줄로 바꾸고 공장 PO 번호 · 공장 코드를 지켰습니다"
                          + (f". 예전 출하({', '.join(moved)})를 이어 적었습니다 — 이미 나간 수량은 CI · DN 에 다시 넣지 않습니다" if moved else ""))
         if stale:
             notes.append(f"{ACCUM_FILE} 에 남아 있던 이 PO 의 옛 줄 {stale}줄은 빼고 넣었습니다(백업: 백업 폴더)")
