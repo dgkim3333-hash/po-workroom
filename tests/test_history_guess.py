@@ -96,7 +96,7 @@ def test_history_find_guesses_when_the_factory_codes_are_not_in_the_table(work, 
     assert [line.split(" | ")[0] for line in guessed] == ["추정 후보 1: ACME-PO-77", "추정 후보 2: ACME-PO-55"], out
     assert "ACME | 2026-03-26 | 에이씨엠이 시험센터 | OPF-1 | 품목 VTS-CDU-300×10, VTS-MFD-12×4" in guessed[0]
     assert "수량이 같은 PO 가 1건 더 있습니다" in out
-    assert "ACME-PO-99" not in out and "ACME-PO-44" not in out
+    assert "ACME-PO-44" not in out and "뒤에 받은 PO 라 뺐습니다: ACME-PO-99(2026-04-09)" in out       # 날짜로 뺀 것은 까닭과 함께 알린다
     assert not any(line.startswith("후보: ") for line in lines)
 
 
@@ -161,4 +161,5 @@ def test_without_an_order_date_the_shipping_date_rules_out_later_pos(work, capsy
                               {"공장품목코드": "ACMEY-00000022", "수량": "4", "출하수량": "", "남은수량": ""}])
     code, out = run(capsys, "--repo", str(repo), "history-find", str(js))
     assert "공장 주문일 모름 · 출하일 2026-08-10" in out, out
-    assert "추정 후보 1: ACME-PO-77" in out and "ACME-PO-99" not in out and "더 있습니다" not in out
+    assert "추정 후보 1: ACME-PO-77" in out and "추정 후보 2" not in out and "더 있습니다" not in out
+    assert "출하일(2026-08-10)보다 뒤에 받은 PO 라 뺐습니다: ACME-PO-99(2026-10-30)" in out

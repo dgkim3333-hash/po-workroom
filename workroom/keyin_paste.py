@@ -97,7 +97,7 @@ def unreadable_note(unreadable: list[str]) -> str:
     return (f"읽지 못한 키인 파일 {len(unreadable)}개: {short_list(unreadable)} — 엑셀에 열려 있거나 망가졌을 수 있습니다")
 
 
-def paste_lines(shown: PasteFile, others: list[str], unreadable: "list[str] | None" = None) -> list[str]:
+def paste_lines(shown: PasteFile, others: list[str], unreadable: "list[str] | None" = None, table: "dict | None" = None) -> list[str]:
     """사용자에게 보일 줄들. 품목마다 머리 한 줄 + 값 세 줄(값이 없으면 「없음」)."""
     out = [f"키인 파일: {shown.name} | PO번호 {shown.po_no} | 고객 {shown.customer} | 품목 {len(shown.lines)}줄"]
     missing: list[str] = []
@@ -111,6 +111,17 @@ def paste_lines(shown: PasteFile, others: list[str], unreadable: "list[str] | No
     if missing:
         out.append(f"알림: 공장코드가 없는 품목 {len(missing)}줄({' · '.join(missing)}). 주문은 공장코드로 넣습니다 — "
                    f"먼저 공장코드를 찾아 넣으세요({HOW_TO_FIND}).")
+    if table is not None:       # 키인 파일에 적힌 공장코드가 지금 공장코드표와 다르면 알린다(표에서 지운 가짜 코드가 주문 화면에 붙지 않게)
+        from workroom.factory_codes import FACTORY_FILE, factory_for
+        flat = lambda text: "".join(str(text or "").split()).upper()     # noqa: E731
+        stray = []
+        for line in shown.lines:
+            entry = factory_for(table, line.part) if line.factory else None
+            if line.factory and (entry is None or flat(entry.factory) != flat(line.factory)):
+                stray.append(f"{line.no}번 {line.factory}" + (f"(표에는 {entry.factory})" if entry is not None else "(표에 없음)"))
+        if stray:
+            out.append(f"알림: 키인 파일의 공장코드가 지금 {FACTORY_FILE} 와 다릅니다 — {' · '.join(stray)}. 표에서 지운 코드일 수 있습니다. "
+                       "붙여 넣기 전에 확인하고, 틀렸으면 「PO번호 ○○ 다시 처리해 줘」 뒤 「PO 정리해 줘」로 다시 만드세요.")
     if unreadable:
         out.append(f"알림: {unreadable_note(unreadable)}. 보여 드린 PO 가 맞는지 첫 줄의 PO번호를 확인하세요.")
     if others:

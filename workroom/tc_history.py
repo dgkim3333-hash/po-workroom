@@ -115,12 +115,26 @@ def _number(value) -> "Decimal | None | str":
     return Decimal(text.replace(",", ""))
 
 
+_DAY_TEXT = re.compile(r"(\d{4})[-./]?(\d{2})[-./]?(\d{2})")
+
+
 def _day(value) -> "date | None":
+    """날짜 칸: 엑셀 날짜, 또는 숫자 · 글자로 적힌 YYYYMMDD · YYYY-MM-DD · YYYY.MM.DD. 그 밖은 날짜 없음."""
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
         return value
-    return None
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    found = _DAY_TEXT.fullmatch(str(value).strip())
+    if not found:
+        return None
+    try:
+        return date(int(found.group(1)), int(found.group(2)), int(found.group(3)))
+    except ValueError:
+        return None
 
 
 def read_history(path: Path) -> list[HistoryPo]:
@@ -271,6 +285,18 @@ def find_candidates(pos: list[HistoryPo], needs: dict, registered: set[str]) -> 
     return hits     # 품목코드 칸이 숫자인 PO 의 알림은 zero_warning(hits) 로 명령 쪽에서 찍는다
 
 
+def _seat(free: list, sure: list, lengths) -> bool:
+    """표가 아는 품목들(sure: (품목코드 열쇠들, 수량))을 PO 의 서로 다른 줄에 하나씩 앉힐 수 있는지. 차례를 바꿔 가며 본다."""
+    if not sure:
+        return True
+    keys, qty = sure[0]
+    for line in free:
+        if line.qty == qty and _keys(line.part, line.numeric, lengths) & set(keys):
+            if _seat([other for other in free if other is not line], sure[1:], lengths):
+                return True
+    return False
+
+
 def guess_candidates(pos: list[HistoryPo], lines: dict, known: dict, order_date: str, registered: set[str]) -> list[HistoryPo]:
     """공장코드표에 없는 공장코드가 섞인 공장 서류에 **수량으로** 들어맞는 PO 들(설계 「T&C 이력으로 추정」). 가장 그럴듯한 것이 맨 앞.
 
@@ -281,12 +307,7 @@ def guess_candidates(pos: list[HistoryPo], lines: dict, known: dict, order_date:
     차례: 날짜가 있는 PO 를 늦은 날짜부터(공장 주문일에 가장 가까운 앞 날짜가 맨 앞), 날짜 모르는 PO 는 뒤. 같으면 PO번호 순.
     """
     want = sorted(lines.values())
-    ordered = _day(order_date) if order_date else None
-    if ordered is None and order_date:
-        try:
-            ordered = date.fromisoformat(str(order_date).strip()[:10])
-        except ValueError:
-            ordered = None
+    ordered = _day(str(order_date).strip()[:10]) if order_date else None
     sure = [(tuple(item_code(c) for c in codes), lines[code]) for code, codes in known.items() if code in lines]
     lengths = {len(k) for keys, _ in sure for k in keys if k.isdigit()}
     hits = []
@@ -295,13 +316,7 @@ def guess_candidates(pos: list[HistoryPo], lines: dict, known: dict, order_date:
             continue
         if ordered is not None and po.date is not None and po.date > ordered:
             continue
-        free = list(po.lines)                          # 표가 아는 품목마다 서로 다른 줄 하나씩
-        for keys, qty in sure:
-            found = next((line for line in free if line.qty == qty and _keys(line.part, line.numeric, lengths) & set(keys)), None)
-            if found is None:
-                break
-            free.remove(found)
-        else:
+        if _seat(list(po.lines), sure, lengths):       # 표가 아는 품목마다 서로 다른 줄 하나씩
             hits.append(po)
     hits.sort(key=lambda p: (p.date is None, -(p.date.toordinal()) if p.date else 0, p.po_no))
     return hits

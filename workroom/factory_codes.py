@@ -350,9 +350,17 @@ def note_items(path: Path, pairs: "list[tuple[str, str]]", now: datetime, backup
     """
     path = Path(path)
     wanted: dict[str, str] = {}
+    clash: dict[str, list[str]] = {}                # 같은 품목코드에 PO 마다 다른 품목이 적혀 있다: 어느 것이 맞는지 모르니 적지 않는다
     for item, code in pairs:
-        if str(item or "").strip():
-            wanted.setdefault(item_code(code), str(item).strip())
+        item = str(item or "").strip()
+        if not item:
+            continue
+        key = item_code(code)
+        if key in wanted and _squash(wanted[key]) != _squash(item):
+            clash.setdefault(key, [wanted[key]])
+            if all(_squash(item) != _squash(seen) for seen in clash[key]):
+                clash[key].append(item)
+        wanted.setdefault(key, item)
     if not wanted or not path.exists():
         return []
     try:
@@ -374,10 +382,13 @@ def note_items(path: Path, pairs: "list[tuple[str, str]]", now: datetime, backup
             if item is None:
                 continue
             have = _text(ws.cell(r, item_at).value) if item_at else ""
-            if not have:
+            if not have and item_code(code) in clash:
+                told.append(f"품목코드 {code} 의 품목(Item)이 PO 마다 다르게 적혀 있습니다({' · '.join(clash[item_code(code)])}). "
+                            f"{FACTORY_FILE} 의 Item 칸에 적지 않았습니다 — 맞는 것을 엑셀에서 직접 적으세요")
+            elif not have:
                 todo.append((code, item))
             elif _squash(have) != _squash(item):
-                told.append(f"{FACTORY_FILE} 의 품목코드 {code} 줄에는 품목(Item)이 {have} 로 적혀 있는데 이 PO 에는 {item} 로 "
+                told.append(f"{FACTORY_FILE} 의 품목코드 {code} 줄에는 품목(Item)이 {have} 로 적혀 있는데 정리한 PO 에는 {item} 로 "
                             "적혀 있습니다. 표는 바꾸지 않았습니다")
         if not todo:
             return told
@@ -442,7 +453,7 @@ def drop_codes(path: Path, codes: list[str], now: datetime, backup_dir: Path) ->
         for r in sorted((r for rows in hits.values() for r in rows), reverse=True):
             gone.append((_text(ws.cell(r, at[CUSTOMER_COLUMN]).value), _text(ws.cell(r, at[FACTORY_COLUMN]).value)))
             if special:                                 # 줄을 빼면 표 서식의 범위 · 병합 · 유효성이 어긋난다: 그 줄의 칸만 비운다
-                for c in range(1, ws.max_column + 1):
+                for c in set(at.values()):               # 표의 칸만 — 표 옆에 사용자가 적어 둔 수식 · 글은 그대로 둔다
                     cell = ws.cell(r, c)
                     if not isinstance(cell, MergedCell):
                         cell.value = None
@@ -530,6 +541,9 @@ def add_codes(path: Path, entries: list[tuple[str, str, str]], source: str, now:
                 if column not in at:                # 모양을 바꾸지 않는 표에는 Factory Item 칸이 없다
                     continue
                 if fill_only and (column == CUSTOMER_COLUMN or _text(ws.cell(row_no, at[column]).value)):
+                    have = _text(ws.cell(row_no, at[column]).value)
+                    if column == NOTE_COLUMN and UNCONFIRMED in str(value) and UNCONFIRMED not in have:
+                        ws.cell(row_no, at[column]).value = f"{have} / {value}"      # 사람이 적어 둔 글 뒤에 붙인다(점검에 다시 보이게)
                     continue                        # 기다리던 줄: 있는 글은 그대로 둔다
                 cell = ws.cell(row_no, at[column], value)
                 if column in _CODE_COLUMNS:

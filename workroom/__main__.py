@@ -354,7 +354,11 @@ def _keyin_paste(repo: Path, po_no: "str | None") -> int:
         if shown is None:
             print(f"PO번호 {po_no.strip()} 의 키인 파일이 없습니다. 있는 PO: {short_list([f.po_no for f in files])}.{tail}")
             return 1
-    for line in paste_lines(shown, [f.po_no for f in files if f is not shown], unreadable):
+    try:
+        table = load_factory(data / FACTORY_FILE)
+    except Exception:
+        table = None                                # 표를 못 읽으면 견주지 않는다(점검은 check-factory 가 한다)
+    for line in paste_lines(shown, [f.po_no for f in files if f is not shown], unreadable, table):
         print(line)
     return 0
 
@@ -1320,28 +1324,43 @@ def _run(args) -> int:
             return 1
         print(f"T&C이력 파일: {path.name} (바뀐 날 {datetime.fromtimestamp(path.stat().st_mtime):%Y-%m-%d})")
         open_parts = {_item_code(row.part) for row in read_ledger(data) if row.left > 0}
+        def flat(text) -> str:                 # 공장코드 · 공장 PO 번호 견주기: 빈칸 · 대소문자를 무시한다
+            return "".join(str(text or "").split()).upper()
+
         needs: dict = {}
         unknown = []
-        guesses: dict[str, list] = {}       # 공장코드표에 없는 공장코드가 섞인 출하: 같은 공장 PO 번호끼리 한 묶음(없으면 공장 번호마다)
+        groups: dict[str, list] = {}           # 같은 공장 PO 번호끼리 한 묶음(번호가 없으면 공장 번호마다)
         for shipment in shipments:
-            missing = [code for code in shipment.lines if not customers_for(factory, code)]
-            if missing:
+            groups.setdefault(flat(shipment.factory_order) or f"\x00{shipment.number}", []).append(shipment)
+        guesses: list[list] = []
+        for group in groups.values():
+            missing = [code for shipment in group for code in shipment.lines if not customers_for(factory, code)]
+            if missing:                        # 모르는 코드가 하나라도 있으면 그 공장 PO 번호의 출하 전부를 함께 추정한다(검토 2026-12-02 A-1)
                 unknown += missing
-                guesses.setdefault(shipment.factory_order.strip() or f"\x00{shipment.number}", []).append(shipment)
+                guesses.append(group)
                 continue
-            for code, qty in shipment.lines.items():
-                found = customers_for(factory, code)
-                key = tuple(entry.customer for entry in found)     # 공장코드 하나 → 품목코드(하나 또는 여럿)
-                needs[key] = needs.get(key, 0) + qty
+            for shipment in group:
+                for code, qty in shipment.lines.items():
+                    found = customers_for(factory, code)
+                    key = tuple(entry.customer for entry in found)     # 공장코드 하나 → 품목코드(하나 또는 여럿)
+                    needs[key] = needs.get(key, 0) + qty
         if unknown:
             # 설계 「T&C 이력으로 추정」(2026-12-02): 표에 없어도 멈추지 않고 품목 수 · 수량이 꼭 같은 PO 를 추정 후보로 낸다
+            from workroom.markup import CODE_LENGTH
+            from workroom.records import po_key as _po_key
             print(f"공장코드표에 없는 공장코드: {', '.join(dict.fromkeys(unknown))} — T&C 이력에서 수량 · 날짜로 추정합니다")
             registered = registered_keys(data)
-            for group in guesses.values():
+            loose = [group for group in guesses if not flat(group[0].factory_order)]
+            if len(loose) > 1:
+                print(f"알림: 공장 PO 번호가 없는 서류가 {len(loose)}묶음입니다. 한 주문을 나눠 보낸 것이면 묶음마다 따로 추정한 후보가 "
+                      "틀릴 수 있습니다 — 고객 · 날짜 · 품목을 꼭 확인하세요")
+            for group in guesses:
                 lines: dict = {}
+                shown: dict[str, str] = {}
                 for shipment in group:
                     for code, qty in shipment.lines.items():
-                        lines[code] = lines.get(code, 0) + qty
+                        name = shown.setdefault(flat(code), code)         # 같은 공장코드를 다르게 적은 것(대소문자 · 빈칸)은 한 품목
+                        lines[name] = lines.get(name, 0) + qty
                 known = {code: tuple(entry.customer for entry in customers_for(factory, code)) for code in lines
                          if customers_for(factory, code)}
                 days = {shipment.order_date for shipment in group if shipment.order_date}
@@ -1353,7 +1372,35 @@ def _run(args) -> int:
                 # 공장 주문일을 모르면 출하일로 가른다: 출하한 뒤에 받은 PO 일 수는 없다(대표 PC 자료에서 틀린 후보가 나온 것을 막음)
                 about.append(f"공장 주문일 {order_day}" if order_day else "공장 주문일 모름" + (f" · 출하일 {shipped}" if shipped else ""))
                 print("추정: " + " · ".join(about) + f" (공장 번호 {', '.join(shipment.number for shipment in group)})")
-                found = guess_candidates(pos, lines, known, order_day or shipped, registered)
+                same = [(one.number, two.number) for i, one in enumerate(group) for two in group[i + 1:]
+                        if {flat(code): qty for code, qty in one.lines.items()} == {flat(code): qty for code, qty in two.lines.items()}]
+                if same:                       # 공장 CI 와 DN 의 번호를 다르게 읽으면 같은 출하가 둘로 세어져 수량이 두 배가 된다(A-3)
+                    print(f"추정하지 않음: 공장 번호 {same[0][0]} 와 {same[0][1]} 의 품목 · 수량이 꼭 같습니다. 같은 출하의 CI 와 DN 을 번호가 다르게 "
+                          "읽은 것이 아닌지 서류를 다시 보세요. 서로 다른 출하가 맞으면 PO번호를 알려 주세요")
+                    continue
+                bound = order_day or shipped
+                every = guess_candidates(pos, lines, known, bound, registered)
+                odd = [po for po in every if po.problems]
+                zero = [po for po in every if not po.problems and any(line.numeric and len(line.part) != CODE_LENGTH for line in po.lines)]
+                found, seen = [], set()
+                for po in every:
+                    if po in odd or po in zero or _po_key(po.po_no) in seen:
+                        continue               # 같은 PO 가 T&C 파일의 두 시트에 있으면 한 번만 보여 준다
+                    seen.add(_po_key(po.po_no))
+                    found.append(po)
+                if odd:
+                    print("알림: 줄을 정확히 읽지 못한 PO 는 추정 후보에서 뺐습니다(품목 수 · 수량을 믿을 수 없음): "
+                          + ", ".join(dict.fromkeys(po.po_no for po in odd)))
+                if zero:
+                    print("알림: 품목코드 칸이 숫자라 앞자리 0 이 빠졌을 수 있는 PO 는 추정 후보에서 뺐습니다: "
+                          + ", ".join(dict.fromkeys(po.po_no for po in zero))
+                          + " — 이 PO 가 맞으면 고객 PO PDF 를 PO입력 폴더에 넣고 「PO 정리해 줘」를 한 뒤 「공장 CI 왔어」를 다시 하세요")
+                if bound:
+                    late = [po for po in guess_candidates(pos, lines, known, "", registered) if po not in every]
+                    if late:
+                        print(f"알림: 품목 수 · 수량은 꼭 같지만 {'공장 주문일' if order_day else '출하일'}({bound})보다 뒤에 받은 PO 라 뺐습니다: "
+                              + ", ".join(dict.fromkeys(f"{po.po_no}({po.date})" for po in late))
+                              + ". T&C 이력의 날짜가 PO 받은 날이 아니면 PO번호를 알려 주세요")
                 if not found:
                     print("추정 후보 없음: T&C 이력에 품목 수 · 수량이 꼭 같은 PO 가 없습니다. 일부만 출하한 것이면 PO번호를 알려 주세요")
                     continue
@@ -1391,7 +1438,8 @@ def _run(args) -> int:
             print(f"결과: 등록하지 않음 — {e}")
             return 1
         print(f"결과: 등록 — {message}")
-        print("다음: 「공장 CI 왔어」를 다시 하면 이 PO 로 고객 CI · DN · PL 을 만듭니다")
+        print("다음: 「공장 CI 왔어」를 다시 하면 이 PO 로 고객 CI · DN · PL 을 만듭니다(공장코드표에 없는 품목이 있으면 같은 서류에 "
+              "--po 를 붙여 짝을 먼저 보여 주고, 확인받은 뒤 --match 로 만듭니다)")
         return 0
     if args.command == "freight-code":
         from workroom.freight import FreightError, remember, remembered, transport_codes

@@ -91,6 +91,8 @@ def test_install_script_uses_system_certs_and_python_313():
         assert f"$env:{name} = '1'" in text[:sync], name
         assert f"if (-not $env:{name})" in text[:sync], name   # 사용자가 이미 정해 둔 값은 건드리지 않는다
     assert (ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.13"
+    if not (ROOT / ".git").exists():
+        return                                                     # zip 으로 받은 폴더: 파일이 들어 있으면 된 것이다
     ignored = subprocess.run(["git", "check-ignore", "-q", ".python-version"], cwd=ROOT).returncode
     assert ignored == 1                                        # git 에 들어가야 zip 으로 받는 PC 에도 간다
 
